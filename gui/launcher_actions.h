@@ -1,0 +1,27 @@
+#ifndef PUBLISHER_LAUNCHER_ACTIONS_H
+#define PUBLISHER_LAUNCHER_ACTIONS_H
+
+#include "launcher_settings.h"
+
+struct pl_play_record;
+struct pl_catalog;
+
+publisher_status launcher_read_catalog(const launcher_settings *settings,
+	publisher_progress_fn progress, void *state, pl_catalog *out,
+	bool *cached, publisher_error *error);
+
+/* Online rows carry the source location. Cached rows carry its digest. */
+publisher_status launcher_update_channel(const launcher_settings *settings,
+	const char *alias, const char *observed_source,
+	const char *display_name, publisher_progress_fn progress, void *state,
+	publisher_error *error, bool cached = false,
+	bool *used_cache = nullptr);
+
+/* Verify and start the installed release using local state and literal args.
+	* Inputs are borrowed for the call.
+	*/
+publisher_status launcher_play_installed(const launcher_settings *settings,
+	const pl_play_record *expected, publisher_progress_fn progress,
+	void *state, publisher_error *error);
+
+#endif

@@ -1,0 +1,17 @@
+set(CMAKE_CXX_STANDARD 17)
+if(WIN32)
+	add_compile_definitions(NOMINMAX)
+endif()
+
+if(BUILD_UNIT_TESTS)
+	add_subdirectory(unit)
+	add_subdirectory(cli)
+	if(PUBLISHER_BUILD_GUI)
+		add_subdirectory(gui)
+	endif()
+endif()
+
+if(BUILD_ACCEPTANCE_TESTS)
+	add_subdirectory(acceptance)
+	add_subdirectory(infrastructure)
+endif()

@@ -1,0 +1,118 @@
+Feature: Install complete releases through the CLI launcher
+  Players explicitly choose a channel or snapshot and an installation directory.
+  The launcher verifies selected objects and builds their declared destinations.
+
+  Background:
+    Given a launcher release containing a loose file and an archived asset
+
+  Scenario: Install a local snapshot into its declared destinations
+    When I install the launcher snapshot from a local file
+    Then the launcher installs the selected loose and archived bytes
+    And the launcher creates the declared empty archive
+    And the launcher keeps its state in .launcher inside the installation
+
+  Scenario: Install through a directory link selected by the player
+    When I install the launcher snapshot through a linked install path
+    Then the launcher installs the selected loose and archived bytes
+    And the launcher can update the same installation by its resolved path
+
+  Scenario: Install through a link to a directory inside the installation
+    Given the launcher archive directory is linked inside the installation
+    When I install the launcher snapshot from a local file
+    Then the launcher installs the selected loose and archived bytes
+    And the launcher creates the declared empty archive
+    And the archive directory still links to the selected target
+
+  Scenario: Resolve a channel over HTTP
+    When I install the launcher channel over HTTP
+    Then the launcher installs the selected loose and archived bytes
+
+  @retained_hogg
+  Scenario: Switch back to an installed channel while disconnected
+    Given I have installed two indexed channels using the default options
+    When I switch back to the first channel after disconnecting the servers
+    Then the launcher installs the selected loose and archived bytes
+
+  Scenario: Install a named snapshot from a local launcher index
+    When I install the indexed launcher snapshot from a local index
+    Then the launcher installs the selected loose and archived bytes
+
+  Scenario: List and install a named channel from an HTTP launcher index
+    When I list and install the indexed launcher channel over HTTP
+    Then the launcher installs the selected loose and archived bytes
+
+  Scenario: Combine the selected channel and file repositories across indexes
+    When I install the first indexed channel using a second index's repository
+    Then the launcher installs the selected loose and archived bytes
+
+  Scenario: Defer consumption of channel display declarations
+    Given the launcher channel declares literal and remote display content
+    When I install the launcher channel over HTTP
+    Then the launcher installs the selected loose and archived bytes
+    And the launcher does not display channel presentation content
+
+  Scenario: Use a downloaded snapshot with an arbitrary filename
+    When I install a renamed copy of the launcher snapshot
+    Then the launcher installs the selected loose and archived bytes
+
+  Scenario: Reject a corrupt object before installing its bytes
+    Given the launcher release's loose object is corrupt
+    When I install the launcher snapshot from a local file
+    Then the launcher reports an integrity failure without success output
+    And the corrupt loose file has not been installed
+
+  Scenario: Repeat an explicit installation without repository access
+    When I install the launcher snapshot from a local file
+    And I install that launcher snapshot again without repository roots
+    Then the launcher installs the selected loose and archived bytes
+    And the launcher leaves the accepted inventory untouched
+
+  Scenario: Move an installed archive to a new path without repository access
+    When I install the launcher snapshot from a local file
+    And I update offline to a release that moves the asset HOGG
+    Then the archived asset is available at the new HOGG path only
+
+  Scenario: Repair an installed HOGG missing its recorded entry
+    Given an installed launcher release whose asset HOGG is empty
+    When I install the launcher snapshot from a local file
+    Then the launcher installs the selected loose and archived bytes
+
+  Scenario: Append an asset to an installed HOGG
+    When I install the launcher snapshot from a local file
+    And I update the installation with an additional archived asset
+    Then the HOGG contains the original and appended assets
+
+  Scenario: Reuse a nested PIGG when updating a HOGG
+    When I install the launcher snapshot from a local file
+    And I update with a new asset available only in a nested PIGG
+    Then the HOGG contains the original and appended assets
+    And the launcher preserves the source PIGG
+
+  Scenario: Replace and remove assets in an installed HOGG
+    Given the launcher snapshot also contains an obsolete archived asset
+    When I install the launcher snapshot from a local file
+    And I update the installation with a replacement and removal
+    Then the HOGG contains only the updated asset
+
+  Scenario: Install loose and archive destinations from split source HOGGs
+    Given the launcher release is available in multiple source HOGGs
+    When I install the launcher snapshot from those HOGGs with two workers
+    Then the launcher installs the selected loose and archived bytes
+    And the launcher creates the declared empty archive
+
+  Scenario: Decode a compressed loose destination from a source HOGG
+    Given the launcher snapshot also contains a compressed loose file
+    And the launcher release is available in multiple source HOGGs
+    When I install the launcher snapshot from those HOGGs with two workers
+    Then the compressed loose file is installed as its decoded bytes
+
+  Scenario Outline: Explain why a host that ignores byte ranges cannot be used
+    Given the launcher release is available in multiple source HOGGs
+    When I install from a host that ignores HOGG ranges with <format> output
+    Then the launcher reports one ignored range error in <format> output
+    And the launcher installs no game files
+
+    Examples:
+      | format |
+      | text   |
+      | JSON   |

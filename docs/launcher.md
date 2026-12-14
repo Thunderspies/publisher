@@ -1,0 +1,330 @@
+# Install and play releases with the launcher
+
+`publisher-launcher` downloads and verifies a complete channel or snapshot,
+packs its assets into HOGG10 archives through piggle, and writes its loose files.
+This guide is for people installing content from a maintainer's publication.
+First [build and install Publisher](../README.md#build-and-install), then obtain
+an index or the individual release and file-repository locations from the
+maintainer. The CLI installs content without starting the game; the desktop
+interface can update and play a selected channel.
+
+Channels can include optional [display metadata](repository-format.md#7-channel-document).
+The desktop launcher displays literal or fetched channel names and PNG icons,
+and refreshes remote name/icon content according to its declared interval.
+The CLI does not fetch presentation URLs.
+
+## Install a release
+
+Run the command from the directory where you want to create `game`. Replace
+these example URLs with your maintainer's locations:
+
+```sh
+publisher-launcher install \
+  https://example.org/mod/releases/channels/live.json \
+  --install ./game \
+  --file-repository https://example.org/mod/files \
+  --file-repository https://example.org/i24/files
+```
+
+The command creates the installation directory and a sibling
+`game.publisher-launcher` directory for its private state. Success reports the
+selected release name, file count, and archive count. A channel is resolved once
+for the entire operation. The selected snapshot supplies the complete layout:
+loose names are relative to `game`, and asset names are entries inside their
+declared archives beneath `game`. Declared empty archives are created too.
+
+Unpacked file repositories contain `versions/` and `objects/`; packed ones
+contain `catalog.json` and `packs/`. Both use the same version identities.
+HTTP packed repositories must support exact identity-encoded byte-range requests
+and 206 responses with matching Content-Range. The release collection contains
+`channels/` and `snapshots/`. Releases contain exact identities without
+provider URLs. Supply file roots in lookup order in an index or through
+`--file-repository`.
+When a resource must be fetched, metadata, payloads, and headers use independent
+lookups starting at the first root. Only absence permits fallback; corrupt
+content, authorization errors, and transport failures stop the operation. See the
+[federation contract](repository-specification.md#11-federated-distribution).
+
+## Choose a URL or local document
+
+`SOURCE` is one JSON document at an HTTP(S) URL or native file path. Use native
+paths for local files, rather than `file://` URLs. Relative paths resolve from
+the command's working directory. The document's schema determines whether it is
+a channel or snapshot.
+
+To install the publication from the [README](../README.md), run from the parent
+of `mymod` and `published-files`:
+
+```sh
+publisher-launcher install mymod/releases/channels/test.json \
+  --install ./game --file-repository published-files
+```
+
+For a fixed snapshot instead of the channel's current selection:
+
+```sh
+publisher-launcher install mymod/releases/snapshots/mymod001.json \
+  --install ./game --file-repository published-files
+```
+
+A conventional `snapshots/NAME.json` source must contain release name `NAME`.
+A downloaded snapshot elsewhere can have any filename, such as
+`downloaded-release.json`.
+
+For `channels/NAME.json`, the launcher infers the release collection root and
+reads `snapshots/RELEASE.json` there. A copied channel outside that layout needs
+an explicit root containing `snapshots/`:
+
+```sh
+publisher-launcher install downloaded-channel.json \
+  --release-root https://example.org/mod/releases \
+  --install ./game \
+  --file-repository https://example.org/mod/files \
+  --file-repository https://example.org/i24/files
+```
+
+`--release-root` can also override an inferred channel root. It does not select
+file repositories. Local documents can use remote file roots, and remote
+documents can use local file roots.
+
+## List and install from indexes
+
+An index is launcher configuration you can write by hand as JSON. To try one
+with the bundled fixture, save the following as `launcher-index.json` in the
+repository root.
+
+```json
+{
+  "schema": "publisher.launcher-index/1",
+  "file_repositories": ["docs/examples/repository/files"],
+  "channels": {
+    "test": "docs/examples/repository/releases/channels/test.json"
+  },
+  "snapshots": {
+    "bundled": "docs/examples/repository/releases/snapshots/example.json"
+  }
+}
+```
+
+From the repository root, list the available entries and install the `test`
+channel into an unused directory.
+
+```sh
+publisher-launcher list launcher-index.json
+publisher-launcher install --index launcher-index.json --channel test \
+  --install ./example-game
+```
+
+To select the fixed snapshot, use `--snapshot bundled` in place of
+`--channel test`. For a channel outside the conventional `channels/NAME.json`
+layout, add `--release-root ROOT` as in a direct channel install.
+
+Use `publisher.launcher-index/1` as the `schema` value. `file_repositories`
+lists directory roots in lookup order. `channels` and `snapshots` map names to
+document locations. The names follow the [release and channel identifier
+rules](repository-format.md#release-and-channel-identifiers) and can differ
+from the document names. An omitted collection is empty. Use unique JSON keys
+and the fields shown in the example.
+
+The index argument accepts an HTTP(S) URL or a native file path. A relative
+index path is relative to the command's working directory. Entries in a local
+index can be relative to its directory, absolute native paths, or HTTP(S) URLs.
+Entries in an HTTP(S) index are HTTP(S) URLs or references resolved against the
+final index URL after redirects. HTTP(S) file-repository roots are directory
+URLs without query strings or fragments.
+
+`list` shows resolved entry locations without fetching those destinations. Add
+`--json` for an object with `ok`, `file_repositories`, `channels`, and
+`snapshots` fields. Both output modes omit URL credentials, query strings, and
+fragments. Installation requests use the full resolved locations.
+
+### Combine multiple indexes
+
+If you have a second index, supply both locations in order.
+
+```sh
+publisher-launcher list launcher-index.json extra-index.json
+publisher-launcher install \
+  --index launcher-index.json --index extra-index.json \
+  --channel test --install ./example-game
+```
+
+For `list`, supply each location as a positional argument or with `--index`.
+The order on the command line applies to both forms. The launcher loads every
+index before listing or installing and resolves each index's entries from its
+own location.
+
+The launcher searches file repositories in index order, then in the order
+written in each index. Repeated roots retain their positions. The first
+definition of each channel or snapshot name wins. A channel and a snapshot can
+share a name.
+
+## Use the desktop launcher
+
+Build the launcher with the Debug or Release preset for your platform, then run:
+
+```sh
+publisher-launcher --gui
+```
+
+Open **Options**, add one or more index locations, set the installation path,
+and save. On Linux, set a Wine executable if the release entrypoint is a
+Windows executable. Extra run arguments are appended to the release's literal
+arguments. Select a channel and press **Update** to install its exact release.
+When that update has completed and the installation has a verified entrypoint,
+**Play** starts it using the installation directory as the working directory.
+An installation known to be incomplete cannot be played. A previously completed
+channel can be played offline, with its entrypoint rechecked; a fresh channel
+lookup is necessary for an update. If an interrupted update resumes a pinned
+release and the selected channel has moved, press **Update** again to install
+and associate that channel's current release before using **Play**.
+
+## Update or retry an installation
+
+Repeat `install` with the desired source and repository options, or the ordered
+index locations and entry name, along with the installation directory. An
+interrupted update resumes the exact selected snapshot before reading the
+channel again. Run the command again after it completes to select any newer
+release.
+
+The launcher saves verification records for installed destinations. Routine
+updates reuse verification for a retained version in the same location while
+the file identity, size, and change timestamps still match. A destination
+modified outside the launcher is verified before its bytes are trusted.
+Changed archives can reuse verified stored payloads, including entries moved
+between archives.
+Piggle preserves the published raw or zlib representation and opaque cached
+headers. The launcher removes obsolete owned loose files and whole archives,
+and each managed archive has exactly its target membership.
+
+The launcher keeps completed staging and checkpoints when an update stops.
+Retry with the same installation directory to continue. Before activation, a
+retry may need repository access for remaining downloads. Once the activation
+decision is durable, retry can finish the pinned release offline with a direct
+source invocation. An indexed invocation still loads all supplied indexes and
+resolves the alias before opening the installation state. If those indexes are
+unavailable, supply the equivalent direct source and file-repository options
+to resume instead. Wait for success before launching the game because an
+interruption during activation can leave part of the new release installed.
+
+Checkpointable Piggle batches resume HOGG payload writes from the last
+durable checkpoint.
+
+To abandon a pending update before activation starts, run
+`publisher-launcher discard-pending --install ./game`. After the activation
+decision, resume the update to completion.
+
+The sibling `game.publisher-launcher` directory holds accepted metadata,
+ownership, incomplete-operation records, and an exclusive process lock. Retain
+it for future updates. Its state is bound to the native installation directory;
+copying both directories to a different location does not adopt the new copy.
+Use a fresh installation directory for a new installation. Removing the state
+leaves existing game files unmanaged, so subsequent installs will refuse to
+overwrite them.
+
+## Repair installed content
+
+Use `repair` if the game reports damaged content or if you want to verify all
+installed bytes. It accepts the same source and repository options as
+`install`.
+
+```sh
+publisher-launcher repair mymod/releases/channels/test.json \
+  --install ./game --file-repository published-files
+```
+
+Repair reads every target payload, including retained entries. It keeps healthy
+local entries and fetches the exact objects needed to replace missing or
+incorrect data. Keep the launcher state and the installed archives in place
+while repairing so the launcher can reuse healthy content.
+
+## Destinations and disk space
+
+Use local filesystem storage. Windows installation roots must use a local drive
+path; UNC installation roots are unsupported. The selected path may use a drive
+mapping or directory link. The launcher keeps its state beside the resolved
+installation directory on the same volume. Choose a named directory within that
+volume so both can be created beside each other.
+
+Links inside the installation can redirect a release destination to another
+location within the installation. The launcher refuses links that escape it,
+unmanaged files at required destinations, and conflicting physical layouts.
+Unrelated files are preserved. File/directory transitions can remove obsolete
+owned files and empty launcher-created directories; unmanaged blockers cause
+an error. There is no adoption or force-overwrite option.
+
+The release snapshot determines which HOGGs the launcher installs. A
+maintainer can group frequently changed assets into small HOGGs. Routine
+HOGG updates edit the existing archive in place. A legacy archive that
+outgrows its file tables can require moving existing data or writing a
+replacement. Repair of an unreadable archive can also require a complete
+replacement.
+
+The launcher decodes and verifies loose downloads while writing the staged
+output. Small files can share a temporary download range and large files
+stream through 8 MiB memory buffers. Raw downloads can resume from a saved
+prefix.
+An interrupted compressed download restarts at the beginning of that file.
+Allow space for staged files, temporary ranges, changed archive data, and
+transaction metadata until activation finishes.
+
+## Progress and scripting
+
+`--progress auto` is the default and displays progress when stderr is a terminal.
+Use `--progress always` for logs or `--progress never` to suppress progress.
+Ctrl-C requests cancellation; an accepted cancellation exits with status 130.
+
+Use `--jobs N` with install or repair to choose 1–16 download/staging workers
+(default 4). Use 1 for serial operation.
+
+Use `--json` for machine-readable results on stdout and diagnostic records on
+stderr. Enabled progress also uses JSON records on stderr. URL credentials,
+query strings, and fragments are omitted from displayed progress locations and
+endpoint diagnostics; requests retain their original URLs.
+
+| Exit status | Meaning |
+| --- | --- |
+| `0` | The command succeeded |
+| `1` | Operational failure, such as a missing object or destination conflict |
+| `2` | Invalid command syntax |
+| `130` | Accepted cancellation |
+
+`publisher-launcher --help` lists the available options. Successful installs
+and repairs return `ok`, `release`, `files`, and `archives` in JSON mode.
+Successful `discard-pending` returns `ok`. See [index listing](#list-and-install-from-indexes)
+for the JSON fields returned by `list`.
+
+## Troubleshooting
+
+| Reported problem | Next step |
+| --- | --- |
+| Channel needs `--release-root` | Supply the collection root containing its `snapshots/` directory. |
+| Missing version or object | Check every required file-repository subscription and its root URL or path. |
+| Integrity failure | Correct the corrupt provider copy; fallback does not skip corruption. Retry after correction. |
+| Unmanaged destination or directory blocker | Choose a fresh installation directory or deliberately move the conflicting contents aside. |
+| Installation is busy | Wait for the other installer to finish, then retry. |
+| Invalid state or directory identity mismatch | Preserve the state and use its original installation directory, or start in a fresh directory. |
+
+## Try the bundled fixture
+
+From the repository root, with the installed executable on `PATH`, choose an
+unused destination and run:
+
+```sh
+publisher-launcher install \
+  docs/examples/repository/releases/channels/test.json \
+  --install ./example-game \
+  --file-repository docs/examples/repository/files --json
+```
+
+Expected stdout:
+
+```json
+{"ok":true,"release":"example","files":4,"archives":1}
+```
+
+The [conformance fixture](examples/README.md) installs three assets in
+`example-game/piggs/assets.hogg` and an empty loose `example-game/game.exe`.
+It is test data. After inspecting it, remove the disposable `example-game` and
+`example-game.publisher-launcher` directories together if you no longer need
+them.

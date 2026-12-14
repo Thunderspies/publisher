@@ -1,0 +1,71 @@
+@gui
+Feature: Play a channel from the desktop launcher
+  Scenario: Use installer defaults on first launch and honor later changes
+    Given a desktop launcher with installer defaults and no saved options
+    When I open the desktop launcher
+    Then the default index supplies the stable channel
+    And the launcher uses the game folder chosen during setup
+    When I remove the index and save a different game folder
+    And I open the desktop launcher
+    Then the desktop launcher has no subscribed indexes
+    And the launcher uses the saved game folder
+
+  Scenario: Discover the channels from ordered index subscriptions
+    Given two desktop launcher indexes with an overlapping channel alias
+    When I load the desktop launcher catalog
+    Then the first index supplies the overlapping channel's name and icon
+    And the other channel has its own row and a fallback icon
+    And discovery has not downloaded a release snapshot
+
+  Scenario: Scroll channel and index lists only when rows are clipped
+    Given three rows in each desktop launcher list
+    When both launcher lists have room for exactly three rows
+    Then both launcher lists show all three rows without scrollbars
+    When both launcher lists are shortened and scrolled
+    Then both launcher lists have scrollbars and show their last row
+    When both launcher lists have room for exactly three rows
+    Then both launcher lists show all three rows without scrollbars
+
+  Scenario: Update channels at one path and play the installed release offline
+    Given two desktop launcher channels with playable releases
+    When I save the desktop launcher options and update the first channel
+    Then the first channel is installed and the game has not started
+    When I play the installed desktop launcher channel
+    Then the game starts in the installation with the saved literal arguments
+    When I update the other desktop launcher channel
+    Then the other channel is installed at the same path
+    When I reopen the desktop launcher while both indexes are unreachable
+    And I play the installed desktop launcher channel
+    Then the game starts in the installation with the saved literal arguments
+
+  Scenario: Update a channel after its existing snapshot is amended
+    Given two desktop launcher channels with playable releases
+    When I save the desktop launcher options and update the first channel
+    Then the first channel is installed and the game has not started
+    When the first channel's snapshot changes its executable and launch setup
+    And I update the same desktop launcher channel
+    Then the installed channel keeps its release name and uses the revised content
+
+  @retained_hogg
+  Scenario: Switch between previously installed channels after an offline restart
+    Given two desktop launcher channels with playable releases
+    When I save the desktop launcher options and update the first channel
+    And I update the other desktop launcher channel
+    And I reopen the desktop launcher while both indexes are unreachable
+    And I switch back to the first channel from the offline channel list
+    And I play the installed desktop launcher channel
+    Then the game starts in the installation with the saved literal arguments
+
+  Scenario: Refresh a live selection when an index reassigns its channel
+    Given two desktop launcher channels with playable releases
+    When I save the desktop launcher options and update the first channel
+    And the index changes the selected channel's location
+    Then the desktop launcher requires a refresh before updating the channel
+
+  @retained_hogg
+  Scenario: Switch to an already listed channel after losing the connection
+    Given two desktop launcher channels with playable releases
+    When I save the desktop launcher options and update the first channel
+    And I update the other desktop launcher channel
+    And the subscriptions go offline before I update the first channel
+    Then the first channel is installed and the game has not started

@@ -1,0 +1,25 @@
+set(CMAKE_CXX_STANDARD 17)
+include("${PROJECT_SOURCE_DIR}/cmake/CPM.cmake")
+
+add_subdirectory(yyjson)
+add_subdirectory(mbedtls)
+add_subdirectory(curl)
+add_subdirectory(zlib-ng)
+add_subdirectory(piggle)
+add_subdirectory(sqlite)
+
+if(PUBLISHER_BUILD_GUI)
+	add_subdirectory(sdl)
+	add_subdirectory(nuklear)
+endif()
+
+if(BUILD_TESTING AND (BUILD_UNIT_TESTS OR BUILD_ACCEPTANCE_TESTS))
+	add_subdirectory(googletest)
+endif()
+
+if(BUILD_TESTING AND BUILD_ACCEPTANCE_TESTS)
+	add_subdirectory(nlohmann-json)
+	add_subdirectory(asio)
+	add_subdirectory(tclap)
+	add_subdirectory(cucumber-cpp)
+endif()

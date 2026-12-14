@@ -1,0 +1,10 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -53 +53,3 @@
++option(PIGGLE_INSTALL "Install Piggle libraries and headers" ON)
++if(PIGGLE_INSTALL)
+ install(TARGETS piggle EXPORT piggleTargets
+@@ -76 +78,2 @@
+ )
++endif()

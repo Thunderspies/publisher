@@ -1,0 +1,9 @@
+#ifndef PUBLISHER_GUI_DEFAULTS_H
+#define PUBLISHER_GUI_DEFAULTS_H
+
+#define PUBLISHER_GUI_DEFAULT_BASE_RELEASE \
+	"@publisher_gui_default_base_release@"
+#define PUBLISHER_LAUNCHER_DEFAULT_INDEX_URL \
+	"@publisher_launcher_default_index_url@"
+
+#endif

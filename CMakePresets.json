@@ -1,0 +1,199 @@
+{
+	"version": 5,
+	"cmakeMinimumRequired": {
+		"major": 3,
+		"minor": 24,
+		"patch": 0
+	},
+	"configurePresets": [
+		{
+			"name": "desktop",
+			"hidden": true,
+			"generator": "Ninja",
+			"binaryDir": "${sourceDir}/build/${presetName}",
+			"cacheVariables": {
+				"CPM_SOURCE_CACHE": "${sourceDir}/build/cpm-cache",
+				"PUBLISHER_BUILD_GUI": true
+			}
+		},
+		{
+			"name": "debug",
+			"hidden": true,
+			"inherits": "desktop",
+			"cacheVariables": {
+				"CMAKE_BUILD_TYPE": "Debug",
+				"BUILD_TESTING": true,
+				"BUILD_UNIT_TESTS": true,
+				"BUILD_ACCEPTANCE_TESTS": true
+			}
+		},
+		{
+			"name": "release",
+			"hidden": true,
+			"inherits": "desktop",
+			"cacheVariables": {
+				"CMAKE_BUILD_TYPE": "Release",
+				"BUILD_TESTING": false,
+				"PUBLISHER_PORTABLE": true
+			}
+		},
+		{
+			"name": "linux",
+			"hidden": true,
+			"condition": {
+				"type": "equals",
+				"lhs": "${hostSystemName}",
+				"rhs": "Linux"
+			}
+		},
+		{
+			"name": "mingw",
+			"hidden": true,
+			"toolchainFile": "${sourceDir}/cmake/toolchains/mingw.cmake"
+		},
+		{
+			"name": "msvc",
+			"hidden": true,
+			"condition": {
+				"type": "equals",
+				"lhs": "${hostSystemName}",
+				"rhs": "Windows"
+			},
+			"cacheVariables": {
+				"CMAKE_C_COMPILER": "cl",
+				"CMAKE_CXX_COMPILER": "cl"
+			}
+		},
+		{
+			"name": "linux-debug",
+			"displayName": "Linux Debug",
+			"inherits": [
+				"linux",
+				"debug"
+			]
+		},
+		{
+			"name": "linux-release",
+			"displayName": "Linux Release",
+			"inherits": [
+				"linux",
+				"release"
+			],
+			"cacheVariables": {
+				"CMAKE_EXE_LINKER_FLAGS": "-static"
+			}
+		},
+		{
+			"name": "mingw-debug",
+			"displayName": "MinGW Debug",
+			"inherits": [
+				"mingw",
+				"debug"
+			],
+			"condition": {
+				"type": "equals",
+				"lhs": "${hostSystemName}",
+				"rhs": "Windows"
+			}
+		},
+		{
+			"name": "mingw-release",
+			"displayName": "MinGW Release",
+			"inherits": [
+				"mingw",
+				"release"
+			],
+			"condition": {
+				"type": "anyOf",
+				"conditions": [
+					{
+						"type": "equals",
+						"lhs": "${hostSystemName}",
+						"rhs": "Linux"
+					},
+					{
+						"type": "equals",
+						"lhs": "${hostSystemName}",
+						"rhs": "Windows"
+					}
+				]
+			}
+		},
+		{
+			"name": "msvc-debug",
+			"displayName": "MSVC Debug",
+			"inherits": [
+				"msvc",
+				"debug"
+			]
+		},
+		{
+			"name": "msvc-release",
+			"displayName": "MSVC Release",
+			"inherits": [
+				"msvc",
+				"release"
+			]
+		}
+	],
+	"buildPresets": [
+		{
+			"name": "linux-debug",
+			"configurePreset": "linux-debug",
+			"configuration": "Debug"
+		},
+		{
+			"name": "linux-release",
+			"configurePreset": "linux-release",
+			"configuration": "Release"
+		},
+		{
+			"name": "mingw-debug",
+			"configurePreset": "mingw-debug",
+			"configuration": "Debug"
+		},
+		{
+			"name": "mingw-release",
+			"configurePreset": "mingw-release",
+			"configuration": "Release"
+		},
+		{
+			"name": "msvc-debug",
+			"configurePreset": "msvc-debug",
+			"configuration": "Debug"
+		},
+		{
+			"name": "msvc-release",
+			"configurePreset": "msvc-release",
+			"configuration": "Release"
+		}
+	],
+	"testPresets": [
+		{
+			"name": "test-debug",
+			"hidden": true,
+			"configuration": "Debug",
+			"output": {
+				"outputOnFailure": true
+			},
+			"execution": {
+				"noTestsAction": "error"
+			}
+		},
+		{
+			"name": "linux-debug",
+			"configurePreset": "linux-debug",
+			"inherits": "test-debug"
+		},
+		{
+			"name": "mingw-debug",
+			"configurePreset": "mingw-debug",
+			"inherits": "test-debug"
+		},
+		{
+			"name": "msvc-debug",
+			"configurePreset": "msvc-debug",
+			"inherits": "test-debug"
+		}
+	]
+}

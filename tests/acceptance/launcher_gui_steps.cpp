@@ -1,0 +1,594 @@
+#include "../launcher_support.hpp"
+#include "../../gui/arguments.h"
+#include "../../gui/launcher.h"
+#include "../../gui/launcher_actions.h"
+#include "../../launcher/catalog.h"
+#include <nuklear.h>
+#include <gtest/gtest.h>
+#include <cucumber-cpp/autodetect.hpp>
+#include <cstring>
+#include <memory>
+#include <sstream>
+
+using cucumber::ScenarioScope;
+namespace fs = std::filesystem;
+
+namespace launcher_gui_acceptance {
+namespace {
+
+struct LauncherGuiScenario {
+	publisher_launcher_test::Fixture fixture;
+	launcher_settings settings{};
+	pl_catalog catalog{};
+	pl_play_record installed{};
+	publisher_error error{};
+	std::unique_ptr<publisher_test::HttpServer> documents;
+	std::unique_ptr<publisher_test::HttpServer> files;
+	fs::path preferences = fixture.temporary.path / "launcher.json";
+	fs::path game_output = fixture.install / "launcher-game-output";
+	std::vector<const char *> release_arguments = {
+		"-game", "", "published \\\\\" quote", "end slash \\\\"
+	};
+	std::vector<const char *> extra_arguments = {
+		"-local", "two words", u8"caf\u00e9", "", "$HOME"
+	};
+#ifdef _WIN32
+	const char *first_game = "bin/game.exe";
+#else
+	const char *first_game = "bin/game";
+#endif
+	const char *other_game = "bin/preview.exe";
+	std::string first_source;
+	std::string other_source;
+	std::string game_fixture;
+
+	~LauncherGuiScenario()
+	{
+		pl_play_record_free(&installed);
+		pl_catalog_free(&catalog);
+		launcher_settings_clear(&settings);
+	}
+
+	void serve()
+	{
+		documents = std::make_unique<publisher_test::HttpServer>(
+			fixture.releases);
+		files = std::make_unique<publisher_test::HttpServer>(
+			fixture.repository);
+		first_source = documents->url + "/channels/stable.json";
+		other_source = documents->url + "/channels/preview.json";
+		documents->respond("/index-first.json", 200,
+			"{\"schema\":\"publisher.launcher-index/1\","
+			"\"file_repositories\":[\"" + files->url + "\"],"
+			"\"channels\":{\"stable\":\"channels/stable.json\"}}");
+		documents->respond("/index-other.json", 200,
+			"{\"schema\":\"publisher.launcher-index/1\","
+			"\"channels\":{\"stable\":\"channels/shadowed.json\","
+			"\"preview\":\"channels/preview.json\"}}");
+	}
+
+	void set_indexes()
+	{
+		for (auto file : {"/index-first.json", "/index-other.json"}) {
+			auto url = documents->url + file;
+			ASSERT_EQ(launcher_settings_add(&settings, url.c_str(),
+				&error), PUBLISHER_OK) << error.message;
+		}
+	}
+
+	void read_installed(const char *alias, const char *release,
+		bool has_entrypoint = true)
+	{
+		pl_play_record_free(&installed);
+		ASSERT_EQ(pl_read_play(settings.install_path, &installed,
+			&error), PUBLISHER_OK) << error.message;
+		EXPECT_STREQ(installed.channel, alias);
+		EXPECT_STREQ(installed.release, release);
+		EXPECT_EQ(installed.has_entrypoint, has_entrypoint);
+	}
+};
+
+struct ListFrame {
+	bool scrollbar = false;
+	bool last_visible = false;
+	nk_uint offset = 0;
+};
+
+struct LauncherListScenario {
+	nk_context context{};
+	nk_user_font font{};
+	bool initialized = false;
+	ListFrame channels;
+	ListFrame indexes;
+
+	~LauncherListScenario()
+	{
+		if (initialized)
+			nk_free(&context);
+	}
+
+	ListFrame frame(const char *id, float height, bool scroll)
+	{
+		ListFrame result;
+		context.style.scrollv.userdata =
+			nk_handle_ptr(&result.scrollbar);
+		nk_input_begin(&context);
+		nk_input_motion(&context, 20, 20);
+		if (scroll)
+			nk_input_scroll(&context, nk_vec2(0, -10));
+		nk_input_end(&context);
+		if (nk_begin(&context, "List", nk_rect(0, 0, 240, 180),
+			NK_WINDOW_NO_SCROLLBAR)) {
+			float scrollbar_height;
+			if (launcher_list_begin(&context, id, height, 20, 3,
+				&scrollbar_height)) {
+				struct nk_rect last{};
+				for (int i = 0; i < 3; ++i) {
+					nk_layout_row_dynamic(&context, 20, 1);
+					nk_widget(&last, &context);
+				}
+				auto clip = nk_window_get_content_region(
+					&context);
+				result.last_visible = last.y >= clip.y &&
+					last.y + last.h <= clip.y + clip.h;
+				launcher_list_end(&context, scrollbar_height);
+			} else {
+				ADD_FAILURE() << "Cannot draw the " << id;
+			}
+			nk_group_get_scroll(&context, id, nullptr,
+				&result.offset);
+		}
+		nk_end(&context);
+		nk_clear(&context);
+		return result;
+	}
+};
+
+std::string read_value(std::istream &stream)
+{
+	size_t size = 0;
+	if (!(stream >> size) || stream.get() != ':')
+		throw std::runtime_error("Malformed launcher game output");
+	std::string value(size, '\0');
+	stream.read(value.data(), static_cast<std::streamsize>(size));
+	if (!stream || stream.get() != '\n')
+		throw std::runtime_error("Truncated launcher game output");
+	return value;
+}
+
+}
+
+GIVEN("^a desktop launcher with installer defaults and no saved options$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	scenario->serve();
+}
+
+WHEN("^I open the desktop launcher$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	auto url = scenario->documents->url + "/index-first.json";
+	auto path = scenario->fixture.install.u8string();
+	ASSERT_EQ(launcher_settings_load_or_default(
+		scenario->preferences.u8string().c_str(), url.c_str(),
+		path.c_str(), &scenario->settings, &scenario->error), PUBLISHER_OK)
+		<< scenario->error.message;
+}
+
+THEN("^the default index supplies the stable channel$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	bool cached = false;
+	ASSERT_EQ(launcher_read_catalog(&scenario->settings, nullptr, nullptr,
+		&scenario->catalog, &cached, &scenario->error), PUBLISHER_OK)
+		<< scenario->error.message;
+	ASSERT_EQ(scenario->catalog.index.channel_count, 1u);
+	EXPECT_STREQ(scenario->catalog.index.channels[0].name, "stable");
+}
+
+THEN("^the launcher uses the game folder chosen during setup$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	ASSERT_NE(scenario->settings.install_path, nullptr);
+	EXPECT_EQ(fs::u8path(scenario->settings.install_path),
+		scenario->fixture.install);
+}
+
+WHEN("^I remove the index and save a different game folder$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	launcher_settings_remove(&scenario->settings, 0);
+	auto path = scenario->fixture.temporary.path / "different game";
+	ASSERT_EQ(launcher_settings_set_options(&scenario->settings,
+		path.u8string().c_str(), "", "", &scenario->error), PUBLISHER_OK)
+		<< scenario->error.message;
+	ASSERT_EQ(launcher_settings_save(
+		scenario->preferences.u8string().c_str(), &scenario->settings,
+		&scenario->error), PUBLISHER_OK) << scenario->error.message;
+}
+
+THEN("^the desktop launcher has no subscribed indexes$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	EXPECT_EQ(scenario->settings.index_count, 0u);
+}
+
+THEN("^the launcher uses the saved game folder$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	ASSERT_NE(scenario->settings.install_path, nullptr);
+	EXPECT_EQ(fs::u8path(scenario->settings.install_path),
+		scenario->fixture.temporary.path / "different game");
+}
+
+GIVEN("^two desktop launcher indexes with an overlapping channel alias$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	scenario->serve();
+	scenario->set_indexes();
+	auto &documents = *scenario->documents;
+	documents.respond("/channels/stable.json", 200,
+		"{\"schema\":\"publisher.channel/1\",\"release\":\"first\","
+		"\"display\":{\"name\":{\"url\":\"" + documents.url +
+		"/stable.txt\",\"refresh_seconds\":1},\"icon\":{\"url\":\"" +
+		documents.url + "/stable.png\"}}}");
+	documents.respond("/channels/preview.json", 200,
+		"{\"schema\":\"publisher.channel/1\",\"release\":\"second\","
+		"\"display\":{\"name\":\"Preview client\"}}");
+	documents.respond("/stable.txt", 200, "Stable client\n");
+	static const unsigned char png[] = {
+		0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+		0, 0, 0, 13, 'I', 'H', 'D', 'R', 0, 0, 0, 1, 0, 0, 0, 1,
+		8, 6, 0, 0, 0, 0x1f, 0x15, 0xc4, 0x89,
+		0, 0, 0, 13, 'I', 'D', 'A', 'T', 0x78, 0x9c, 0x63, 0x60,
+		0x60, 0x60, 0xf8, 0x0f, 0, 1, 4, 1, 0, 0x5f, 0xe5, 0xc3,
+		0x4b, 0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xae, 0x42, 0x60,
+		0x82
+	};
+	documents.respond("/stable.png", 200,
+		std::string(reinterpret_cast<const char *>(png), sizeof(png)));
+}
+
+WHEN("^I load the desktop launcher catalog$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	auto &settings = scenario->settings;
+	bool cached = true;
+	ASSERT_EQ(launcher_read_catalog(&settings, nullptr, nullptr,
+		&scenario->catalog, &cached, &scenario->error),
+		PUBLISHER_OK) << scenario->error.message;
+	EXPECT_FALSE(cached);
+}
+
+THEN("^the first index supplies the overlapping channel's name and icon$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	auto &catalog = scenario->catalog;
+	ASSERT_EQ(catalog.index.channel_count, 2u);
+	EXPECT_STREQ(catalog.index.channels[1].name, "stable");
+	EXPECT_EQ(catalog.index.channels[1].location, scenario->first_source);
+	auto *display = catalog.channels[1].display;
+	ASSERT_NE(display, nullptr);
+	EXPECT_EQ(display->name.refresh_seconds, 1u);
+	publisher_buffer *name = nullptr;
+	publisher_buffer *icon = nullptr;
+	auto status = pl_read_display_name(display->name.url, nullptr, nullptr,
+		&name, &scenario->error);
+	EXPECT_EQ(status, PUBLISHER_OK) << scenario->error.message;
+	if (name)
+		EXPECT_STREQ(static_cast<const char *>(
+			publisher_buffer_data(name)), "Stable client");
+	status = pl_read_display_icon(display->icon.url, nullptr, nullptr,
+		&icon, &scenario->error);
+	EXPECT_EQ(status, PUBLISHER_OK) << scenario->error.message;
+	EXPECT_GT(publisher_buffer_size(icon), 33u);
+	publisher_buffer_free(&name);
+	publisher_buffer_free(&icon);
+	EXPECT_EQ(scenario->documents->requests("/channels/shadowed.json"), 0u);
+}
+
+THEN("^the other channel has its own row and a fallback icon$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	auto &catalog = scenario->catalog;
+	ASSERT_EQ(catalog.index.channel_count, 2u);
+	EXPECT_STREQ(catalog.index.channels[0].name, "preview");
+	auto *display = catalog.channels[0].display;
+	ASSERT_NE(display, nullptr);
+	EXPECT_STREQ(display->name.text, "Preview client");
+	EXPECT_EQ(display->icon.url, nullptr);
+}
+
+THEN("^discovery has not downloaded a release snapshot$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	EXPECT_EQ(scenario->documents->requests("/snapshots/first.json"), 0u);
+	EXPECT_EQ(scenario->documents->requests("/snapshots/second.json"), 0u);
+	EXPECT_EQ(scenario->files->requests(), 0u);
+}
+
+GIVEN("^three rows in each desktop launcher list$")
+{
+	ScenarioScope<LauncherListScenario> scenario;
+	scenario->font.height = 16;
+	scenario->font.width = [](nk_handle, float, const char *, int length) {
+		return 8.0f * length;
+	};
+	scenario->initialized = nk_init_default(&scenario->context,
+		&scenario->font);
+	ASSERT_TRUE(scenario->initialized);
+	auto &style = scenario->context.style;
+	style.window.group_border = 1;
+	style.window.group_padding.y = 4;
+	style.window.spacing.y = 4;
+	style.scrollv.draw_end = [](nk_command_buffer *, nk_handle data) {
+		*static_cast<bool *>(data.ptr) = true;
+	};
+}
+
+WHEN("^both launcher lists have room for exactly three rows$")
+{
+	ScenarioScope<LauncherListScenario> scenario;
+	// Three 20px rows, two 4px gaps, 4px top padding and 2px borders.
+	scenario->channels = scenario->frame("Channels", 74, false);
+	scenario->indexes = scenario->frame("Index list", 74, false);
+}
+
+THEN("^both launcher lists show all three rows without scrollbars$")
+{
+	ScenarioScope<LauncherListScenario> scenario;
+	for (const auto &list : {scenario->channels, scenario->indexes}) {
+		EXPECT_FALSE(list.scrollbar);
+		EXPECT_TRUE(list.last_visible);
+		EXPECT_EQ(list.offset, 0u);
+	}
+}
+
+WHEN("^both launcher lists are shortened and scrolled$")
+{
+	ScenarioScope<LauncherListScenario> scenario;
+	for (auto id : {"Channels", "Index list"}) {
+		auto clipped = scenario->frame(id, 73, false);
+		EXPECT_TRUE(clipped.scrollbar);
+		EXPECT_FALSE(clipped.last_visible);
+		scenario->frame(id, 73, true);
+	}
+	scenario->channels = scenario->frame("Channels", 73, false);
+	scenario->indexes = scenario->frame("Index list", 73, false);
+}
+
+THEN("^both launcher lists have scrollbars and show their last row$")
+{
+	ScenarioScope<LauncherListScenario> scenario;
+	for (const auto &list : {scenario->channels, scenario->indexes}) {
+		EXPECT_TRUE(list.scrollbar);
+		EXPECT_TRUE(list.last_visible);
+		EXPECT_GT(list.offset, 0u);
+	}
+}
+
+GIVEN("^two desktop launcher channels with playable releases$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	const char *child = std::getenv("PUBLISHER_TEST_GAME_FIXTURE");
+	ASSERT_NE(child, nullptr);
+	scenario->game_fixture = child;
+	auto bytes = publisher_test::read(fs::u8path(child));
+	auto &fixture = scenario->fixture;
+	fixture.add(scenario->first_game, bytes);
+	fixture.publish("first", {}, scenario->first_game);
+	fixture.channel("stable", "first");
+	fixture.add(scenario->other_game, bytes);
+	fixture.publish("second", {}, scenario->other_game,
+		scenario->release_arguments);
+	fixture.channel("preview", "second");
+	scenario->serve();
+	scenario->set_indexes();
+}
+
+WHEN("^I save the desktop launcher options and update the first channel$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	auto path = scenario->fixture.install.u8string();
+	auto preferences = scenario->preferences.u8string();
+	auto &settings = scenario->settings;
+	auto &error = scenario->error;
+	const auto &extra = scenario->extra_arguments;
+	char *arguments = nullptr;
+	ASSERT_EQ(gui_arguments_format(extra.data(), extra.size(), &arguments,
+		&error), PUBLISHER_OK) << error.message;
+	auto status = launcher_settings_set_options(&settings, path.c_str(),
+		arguments, scenario->game_fixture.c_str(), &error);
+	free(arguments);
+	ASSERT_EQ(status, PUBLISHER_OK) << error.message;
+	ASSERT_EQ(launcher_settings_save(preferences.c_str(), &settings,
+		&error), PUBLISHER_OK) << error.message;
+	ASSERT_EQ(launcher_update_channel(&settings, "stable",
+		scenario->first_source.c_str(), "Stable client", nullptr,
+		nullptr, &error), PUBLISHER_OK) << error.message;
+}
+
+THEN("^the first channel is installed and the game has not started$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	scenario->read_installed("stable", "first");
+	EXPECT_TRUE(fs::exists(scenario->fixture.install /
+		scenario->first_game));
+	EXPECT_FALSE(fs::exists(scenario->game_output));
+}
+
+WHEN("^the first channel's snapshot changes its executable and launch setup$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	const auto &replacement = scenario->fixture.entries.back();
+	const auto *file = publisher_version_info(replacement.version);
+	publisher_release_entry entry{file->name, file->version,
+		PUBLISHER_LOOSE, nullptr};
+	publisher_release_info info{};
+	info.name = "first";
+	info.entries = &entry;
+	info.entry_count = 1;
+	publisher_buffer *bytes = nullptr;
+	ASSERT_EQ(publisher_release_encode(&info, &bytes, &scenario->error),
+		PUBLISHER_OK) << scenario->error.message;
+	std::string manifest((const char *)publisher_buffer_data(bytes),
+		publisher_buffer_size(bytes));
+	publisher_buffer_free(&bytes);
+	scenario->documents->respond("/snapshots/first.json", 200, manifest);
+}
+
+WHEN("^I update the same desktop launcher channel$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	ASSERT_EQ(launcher_update_channel(&scenario->settings, "stable",
+		scenario->first_source.c_str(), "Stable client", nullptr,
+		nullptr, &scenario->error), PUBLISHER_OK)
+		<< scenario->error.message;
+}
+
+WHEN("^the index changes the selected channel's location$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	scenario->documents->respond("/index-first.json", 200,
+		"{\"schema\":\"publisher.launcher-index/1\",\"channels\":{"
+		"\"stable\":\"channels/preview.json\"}}");
+}
+
+THEN("^the desktop launcher requires a refresh before updating the channel$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	EXPECT_EQ(launcher_update_channel(&scenario->settings, "stable",
+		scenario->first_source.c_str(), "Stable client", nullptr,
+		nullptr, &scenario->error), PUBLISHER_CONFLICT);
+	scenario->read_installed("stable", "first");
+}
+
+THEN("^the installed channel keeps its release name and uses the revised "
+	"content$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	scenario->read_installed("stable", "first", false);
+	const auto &install = scenario->fixture.install;
+	EXPECT_FALSE(fs::exists(install / scenario->first_game));
+	ASSERT_TRUE(fs::exists(install / scenario->other_game));
+	EXPECT_EQ(publisher_test::read(install / scenario->other_game),
+		publisher_test::read(fs::u8path(scenario->game_fixture)));
+}
+
+WHEN("^I update the other desktop launcher channel$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	fs::remove(scenario->game_output);
+	ASSERT_EQ(launcher_update_channel(&scenario->settings, "preview",
+		scenario->other_source.c_str(), "Preview client", nullptr,
+		nullptr, &scenario->error), PUBLISHER_OK)
+		<< scenario->error.message;
+}
+
+THEN("^the other channel is installed at the same path$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	scenario->read_installed("preview", "second");
+	EXPECT_TRUE(fs::exists(scenario->fixture.install /
+		scenario->other_game));
+	EXPECT_FALSE(fs::exists(scenario->game_output));
+}
+
+WHEN("^I reopen the desktop launcher while both indexes are unreachable$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	scenario->documents.reset();
+	scenario->files.reset();
+	pl_play_record_free(&scenario->installed);
+	launcher_settings_clear(&scenario->settings);
+	auto path = scenario->preferences.u8string();
+	auto &settings = scenario->settings;
+	auto &error = scenario->error;
+	ASSERT_EQ(launcher_settings_load(path.c_str(), &settings,
+		&error), PUBLISHER_OK) << error.message;
+	ASSERT_EQ(settings.index_count, 2u);
+	ASSERT_NE(pl_catalog_read(settings.indexes, settings.index_count,
+		nullptr, nullptr, &scenario->catalog, &error), PUBLISHER_OK);
+	scenario->read_installed("preview", "second");
+	EXPECT_STREQ(scenario->installed.display_name, "Preview client");
+}
+
+WHEN("^I play the installed desktop launcher channel$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	ASSERT_EQ(launcher_play_installed(&scenario->settings,
+		&scenario->installed, nullptr, nullptr, &scenario->error),
+		PUBLISHER_OK) << scenario->error.message;
+}
+
+WHEN("^I switch back to the first channel from the offline channel list$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	auto &settings = scenario->settings;
+	auto &catalog = scenario->catalog;
+	pl_catalog_free(&catalog);
+	bool cached = false;
+	ASSERT_EQ(launcher_read_catalog(&settings, nullptr, nullptr,
+		&catalog, &cached, &scenario->error), PUBLISHER_OK)
+		<< scenario->error.message;
+	ASSERT_TRUE(cached);
+	ASSERT_EQ(catalog.index.channel_count, 2u);
+	auto active = launcher_installed_channel_row(&catalog,
+		&scenario->installed);
+	ASSERT_LT(active, catalog.index.channel_count);
+	ASSERT_STREQ(catalog.index.channels[active].name, "preview");
+	const auto &first = catalog.index.channels[1 - active];
+	ASSERT_STREQ(first.name, "stable");
+	ASSERT_EQ(first.location, nullptr);
+	bool used_cache = false;
+	ASSERT_EQ(launcher_update_channel(&settings, first.name,
+		first.source_digest, first.name, nullptr, nullptr,
+		&scenario->error, cached, &used_cache), PUBLISHER_OK)
+		<< scenario->error.message;
+	EXPECT_TRUE(used_cache);
+	scenario->read_installed("stable", "first");
+	EXPECT_EQ(launcher_installed_channel_row(&catalog,
+		&scenario->installed), 1 - active);
+	EXPECT_FALSE(fs::exists(scenario->fixture.install /
+		scenario->other_game));
+}
+
+WHEN("^the subscriptions go offline before I update the first channel$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	scenario->documents.reset();
+	scenario->files.reset();
+	bool used_cache = false;
+	ASSERT_EQ(launcher_update_channel(&scenario->settings, "stable",
+		scenario->first_source.c_str(), "Stable client", nullptr,
+		nullptr, &scenario->error, false, &used_cache), PUBLISHER_OK)
+		<< scenario->error.message;
+	EXPECT_TRUE(used_cache);
+}
+
+THEN("^the game starts in the installation with the saved literal arguments$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	auto deadline = std::chrono::steady_clock::now() +
+		std::chrono::seconds(5);
+	while (!fs::exists(scenario->game_output) &&
+		std::chrono::steady_clock::now() < deadline)
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	ASSERT_TRUE(fs::exists(scenario->game_output));
+	std::istringstream output(publisher_test::read(scenario->game_output));
+	EXPECT_TRUE(fs::equivalent(fs::u8path(read_value(output)),
+		scenario->fixture.install));
+#if defined(__linux__)
+	if (!strcmp(scenario->installed.channel, "preview"))
+		EXPECT_TRUE(fs::equivalent(fs::u8path(read_value(output)),
+			scenario->fixture.install / scenario->other_game));
+#endif
+	if (!strcmp(scenario->installed.channel, "preview"))
+		for (auto argument : scenario->release_arguments)
+			EXPECT_EQ(read_value(output), argument);
+	for (auto argument : scenario->extra_arguments)
+		EXPECT_EQ(read_value(output), argument);
+	EXPECT_EQ(output.peek(), EOF);
+}
+
+}
