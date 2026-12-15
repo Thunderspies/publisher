@@ -64,7 +64,7 @@ jobs:
     name: Package MSI and prepare draft release
     needs: build
     runs-on: windows-2022
-    timeout-minutes: 10
+    timeout-minutes: 30
     permissions:
       contents: write
 
@@ -163,9 +163,61 @@ jobs:
             dist/Sweet-Tea-x64.msi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Scan release files with VirusTotal
+        timeout-minutes: 20
+        env:
+          VIRUSTOTAL_API_KEY: ${{ secrets.VIRUSTOTAL_API_KEY }}
+        run: |
+          if (-not $env:VIRUSTOTAL_API_KEY) { throw 'VIRUSTOTAL_API_KEY is required.' }
+          $api = 'https://www.virustotal.com/api/v3'
+          $headers = @{ 'x-apikey' = $env:VIRUSTOTAL_API_KEY }
+          $reports = Join-Path $env:RUNNER_TEMP 'virustotal.md'
+          '## VirusTotal reports', '' | Set-Content $reports
+
+          # Space submissions and polls to stay within four requests per minute.
+          $pending = [System.Collections.Queue]::new()
+          foreach ($path in 'dist/cli/launcher.exe', 'dist/cli/publisher.exe', 'dist/Sweet-Tea-x64.msi') {
+            $file = Get-Item $path
+            $upload = Invoke-RestMethod -Method Post -Uri "$api/files" -Headers $headers -Form @{ file = $file }
+            if (-not $upload.data.id) { throw "Missing analysis ID for $file." }
+            $pending.Enqueue(@{ File = $file; Id = $upload.data.id })
+            Start-Sleep -Seconds 16
+          }
+
+          while ($pending.Count) {
+            $scan = $pending.Dequeue()
+            $result = Invoke-RestMethod -Uri "$api/analyses/$($scan.Id)" -Headers $headers
+            $status = $result.data.attributes.status
+            Write-Host "$($scan.File.Name) analysis is $status"
+            if ($status -eq 'completed') {
+              $hash = (Get-FileHash $scan.File.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($result.meta.file_info.sha256 -ne $hash) { throw "Unexpected analysis hash for $($scan.File.Name)." }
+              "- [$($scan.File.Name)](https://www.virustotal.com/gui/file/$hash)" | Add-Content $reports
+            }
+            elseif ($status -in 'queued', 'in-progress') {
+              $pending.Enqueue($scan)
+            }
+            else {
+              throw "Unexpected VirusTotal analysis status: $status"
+            }
+            if ($pending.Count) { Start-Sleep -Seconds 16 }
+          }
+
+      - name: Append VirusTotal reports to the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $release = gh release view "$env:GITHUB_REF_NAME" --repo "$env:GITHUB_REPOSITORY" --json body,isDraft
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $release = $release | ConvertFrom-Json
+          if (-not $release.isDraft) { throw 'The release is no longer a draft.' }
+
+          $reports = Get-Content -Raw (Join-Path $env:RUNNER_TEMP 'virustotal.md')
+          $notes = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          "$($release.body)`n`n$reports" | Set-Content $notes
           $flags = @()
           if ($env:GITHUB_REF_NAME -match '^v\d+\.\d+\.\d+-') {
             $flags = @('--prerelease', '--latest=false')
           }
           gh release edit "$env:GITHUB_REF_NAME" --repo "$env:GITHUB_REPOSITORY" `
-            --verify-tag --draft @flags
+            --verify-tag --draft --notes-file "$notes" @flags
