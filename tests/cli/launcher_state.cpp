@@ -266,6 +266,34 @@ TEST_F(LauncherState, UnchangedCheckpointNeedsNoTemporaryFile)
 	EXPECT_STRNE(digest, expected);
 }
 
+TEST_F(LauncherState, LargeInventoryPreservesOrderAndRejectsBadMetadata)
+{
+	const size_t count = 4099;
+	base.incomplete = 1;
+	base.records = static_cast<pl_record *>(calloc(count,
+		sizeof(*base.records)));
+	ASSERT_NE(base.records, nullptr);
+	base.count = count;
+	for (size_t i = 0; i < count; ++i) {
+		auto name = "file" + std::to_string(i);
+		base.records[i].version = version(name.c_str(), i % 2);
+		ASSERT_NE(base.records[i].version, nullptr);
+	}
+	auto bytes = saved();
+	pl_inventory result{};
+	ASSERT_EQ(pl_state_load(root, "test-root", &result, &error),
+		PUBLISHER_OK) << error.message;
+	ASSERT_EQ(result.count, count);
+	for (size_t i = 0; i < count; ++i)
+		EXPECT_STREQ(publisher_version_info(result.records[i].version)
+			->name, ("file" + std::to_string(i)).c_str());
+	pl_inventory_free(&result);
+	auto last = bytes.find("file4098");
+	ASSERT_NE(last, std::string::npos);
+	bytes[last] = 'x';
+	reject(bytes);
+}
+
 TEST_F(LauncherState, EmptyBoundStateRoundTrips)
 {
 	ASSERT_FALSE(saved().empty());

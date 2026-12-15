@@ -1,4 +1,5 @@
 #include "state.h"
+#include "pool.h"
 #include "../src/internal.h"
 #include "../src/util.h"
 #include <mbedtls/sha256.h>
@@ -214,6 +215,44 @@ static publisher_status decode_bindings(yyjson_val *object, pl_inventory *out,
 	return PUBLISHER_OK;
 }
 
+struct record_batch {
+	yyjson_arr_iter iter;
+	pl_record *records;
+	size_t count;
+};
+
+static publisher_status decode_batch(void *opaque, publisher_progress_fn,
+	void *, publisher_error *error)
+{
+	auto *batch = (record_batch *)opaque;
+	static const char *const fields[] = {"version", "archive", "metadata"};
+	for (size_t i = 0; i < batch->count; ++i) {
+		auto *value = yyjson_arr_iter_next(&batch->iter);
+		if (!state_fields(value, fields, 3))
+			return invalid_state(error);
+		const char *version = state_text(yyjson_obj_get(value,
+			"version"));
+		yyjson_val *archive = yyjson_obj_get(value, "archive");
+		const char *path = state_text(archive);
+		if (!px_digest_valid(version, 128) ||
+			(!yyjson_is_null(archive) && !px_archive_name(path)))
+			return invalid_state(error);
+		yyjson_val *metadata = yyjson_obj_get(value, "metadata");
+		pl_record *record = &batch->records[i];
+		publisher_status status = px_version_decode_node(metadata,
+			version, &record->version, error);
+		if (status != PUBLISHER_OK)
+			return status;
+		if (path) {
+			record->archive = px_strdup(path);
+			if (!record->archive)
+				return px_fail(error, PUBLISHER_MEMORY,
+					"Inventory archive allocation failed");
+		}
+	}
+	return PUBLISHER_OK;
+}
+
 static publisher_status decode_records(yyjson_val *array, pl_inventory *out,
 	publisher_error *error)
 {
@@ -230,33 +269,46 @@ static publisher_status decode_records(yyjson_val *array, pl_inventory *out,
 				"Inventory metadata allocation failed");
 	}
 	out->count = count;
-	static const char *const fields[] = {"version", "archive", "metadata"};
-	size_t i, length;
-	yyjson_val *value;
-	yyjson_arr_foreach(array, i, length, value) {
-		if (!state_fields(value, fields, 3))
-			return invalid_state(error);
-		const char *version = state_text(yyjson_obj_get(value,
-			"version"));
-		yyjson_val *archive = yyjson_obj_get(value, "archive");
-		const char *path = state_text(archive);
-		if (!px_digest_valid(version, 128) ||
-			(!yyjson_is_null(archive) && !px_archive_name(path)))
-			return invalid_state(error);
-		yyjson_val *metadata = yyjson_obj_get(value, "metadata");
-		pl_record *record = &out->records[i];
-		publisher_status status = px_version_decode_node(metadata,
-			version, &record->version, error);
-		if (status != PUBLISHER_OK)
-			return status;
-		if (path) {
-			record->archive = px_strdup(path);
-			if (!record->archive)
-				return px_fail(error, PUBLISHER_MEMORY,
-					"Inventory archive allocation failed");
+	record_batch all{yyjson_arr_iter_with(array), out->records, count};
+	size_t workers = count / 1024;
+	if (workers > PL_DEFAULT_JOBS)
+		workers = PL_DEFAULT_JOBS;
+	pl_pool *pool = NULL;
+	if (workers < 2 || pl_pool_open(workers, &pool, NULL) != PUBLISHER_OK)
+		return decode_batch(&all, NULL, NULL, error);
+
+	/* The document stays read-only. Each worker has its own iterator
+	 * and writes a disjoint range in the original record order. */
+	record_batch batches[PL_DEFAULT_JOBS];
+	for (size_t i = 0; i < workers; ++i) {
+		size_t n = all.count / (workers - i);
+		batches[i] = {all.iter, all.records, n};
+		pl_pool_submit(pool, i, decode_batch, &batches[i]);
+		if (i + 1 < workers) {
+			for (size_t j = 0; j < n; ++j)
+				yyjson_arr_iter_next(&all.iter);
+			all.records += n;
+			all.count -= n;
 		}
 	}
-	return PUBLISHER_OK;
+	size_t first = workers;
+	publisher_status status = PUBLISHER_OK;
+	for (size_t i = 0; i < workers; ++i) {
+		pl_job_result result = {};
+		auto wait = pl_pool_wait(pool, NULL, NULL, &result, error);
+		if (wait != PUBLISHER_OK) {
+			status = wait;
+			break;
+		}
+		if (result.status != PUBLISHER_OK && result.worker < first) {
+			first = result.worker;
+			status = result.status;
+			if (error)
+				*error = result.error;
+		}
+	}
+	pl_pool_close(&pool);
+	return status;
 }
 
 static int record_order(const char *version, const char *archive,
