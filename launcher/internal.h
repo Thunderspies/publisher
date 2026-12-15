@@ -305,7 +305,7 @@ enum pl_view_action { PL_VIEW_SAVE, PL_VIEW_PREPARE, PL_VIEW_FORGET };
 publisher_status pl_archive_verify_prepared(pl_fs *fs, const char *path,
 	const uint8_t id[16], pl_archive_file *files, size_t count,
 	publisher_progress_fn progress, void *state, bool *retained,
-	publisher_error *error);
+	publisher_error *error, bool reuse_payloads = false);
 publisher_status pl_archive_view(pl_fs *fs, const char *path, pl_fs *cache,
 	const char *name, pl_view_action action, const uint8_t *id,
 	bool *available, publisher_error *error);

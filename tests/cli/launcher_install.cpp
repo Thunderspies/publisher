@@ -1040,11 +1040,63 @@ TEST_F(LauncherInstall, ResumesRetainedArchiveSwitchWithoutProviders)
 		<< error.message;
 	expect_pending("one", false);
 	verify_archive(archive, {1, 3});
-	options.progress = nullptr;
+	InstallInterruption verify;
+	verify.phase = "verify";
+	verify.path = "data/map";
+	verify.cancel = false;
+	options.progress = interrupt_install;
+	options.state = &verify;
 	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_OK)
 		<< error.message;
+	EXPECT_TRUE(verify.triggered);
 	verify_archive(archive, {0, 3});
 	verify_archive(startup, {2});
+}
+
+TEST_F(LauncherInstall, ReusesOnlyUnchangedRetainedPayloads)
+{
+	const char *archive = "assets.hogg";
+	const auto a = capture("map.bin", "first map", PUBLISHER_ASSET);
+	const auto b = capture("map.bin", "second map", PUBLISHER_ASSET);
+	const std::string key_one(64, 'a'), key_two(64, 'b');
+	options.retain_channels = true;
+	options.retained_key = key_one.c_str();
+	publish("one", {{nullptr, a.c_str(), PUBLISHER_ASSET, archive}});
+	const auto first = source;
+	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_OK)
+		<< error.message;
+	options.retained_key = key_two.c_str();
+	publish("two", {{nullptr, b.c_str(), PUBLISHER_ASSET, archive}});
+	const auto second = source;
+	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_OK)
+		<< error.message;
+
+	InstallInterruption verify;
+	verify.phase = "verify";
+	verify.path = "map.bin";
+	options.progress = interrupt_install;
+	options.state = &verify;
+	options.offline = true;
+	options.repository_count = 0;
+	options.repositories = nullptr;
+	options.source = first.c_str();
+	options.retained_key = key_one.c_str();
+	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_OK)
+		<< error.message;
+	EXPECT_FALSE(verify.triggered);
+	verify_archive(archive, {0});
+
+	ArchiveTamper tamper{install / archive, "second map",
+		"archive-view", archive};
+	options.progress = tamper_at_progress;
+	options.state = &tamper;
+	options.source = second.c_str();
+	options.retained_key = key_two.c_str();
+	EXPECT_EQ(pl_install(&options, &result, &error), PUBLISHER_CONFLICT)
+		<< error.message;
+	EXPECT_TRUE(tamper.changed);
+	verify_archive(archive, {0});
+	expect_pending("two", false);
 }
 
 TEST_F(LauncherInstall, RejectsAnotherReleasesViewOfTheSameArchive)

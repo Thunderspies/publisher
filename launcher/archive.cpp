@@ -1779,7 +1779,7 @@ static int find_candidate(const void *name, const void *ptr)
 
 static publisher_status verify_prepared_entries(pg_hogg_scan *scan,
 	pl_archive_file *files, size_t count, publisher_progress_fn progress,
-	void *state, publisher_error *error)
+	void *state, publisher_error *error, bool reuse_payloads)
 {
 	auto **sorted = (pl_archive_file **)calloc(count,
 		sizeof(pl_archive_file *));
@@ -1831,7 +1831,8 @@ static publisher_status verify_prepared_entries(pg_hogg_scan *scan,
 		entry.cached_header = record.cached_header;
 		entry.cached_header_size = record.cached_header_size;
 		status = check_entry(&entry, (*found)->info, error);
-		if (status != PUBLISHER_OK || (*found)->payload_verified)
+		if (status != PUBLISHER_OK || reuse_payloads ||
+		    (*found)->payload_verified)
 			continue;
 		prepared_reader reader = {scan, row.slot, 0, entry.stored_size};
 		status = px_verify_payload_reader(read_prepared, &reader,
@@ -1848,7 +1849,7 @@ static publisher_status verify_prepared_entries(pg_hogg_scan *scan,
 publisher_status pl_archive_verify_prepared(pl_fs *fs, const char *path,
 	const uint8_t id[16], pl_archive_file *files, size_t count,
 	publisher_progress_fn progress, void *state, bool *retained,
-	publisher_error *error)
+	publisher_error *error, bool reuse_payloads)
 {
 	*retained = false;
 	archive_view view = {};
@@ -1868,7 +1869,7 @@ publisher_status pl_archive_verify_prepared(pl_fs *fs, const char *path,
 	}
 	if (*retained)
 		status = verify_prepared_entries(scan, files, count, progress,
-			state, error);
+			state, error, reuse_payloads);
 	auto pg = pg_hogg_scan_close(&scan, &detail);
 	if (pg != PG_OK && status == PUBLISHER_OK)
 		status = piggle_error(pg, &detail, "Close prepared archive",

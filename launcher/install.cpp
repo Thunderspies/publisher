@@ -3799,7 +3799,7 @@ static publisher_status prepare_retained_archive(install_context *context,
 	if (!dest->archive)
 		return PUBLISHER_OK;
 	/* An unchanged, fully scanned archive can still serve its saved
-	 * views. Any revived payload is checked again before publication. */
+	 * views. Repair itself never activates a retained view. */
 	if (options->repair && !dest->edit && !context->saved.incomplete) {
 		const auto *prior = inventory_destination(context, dest->path);
 		if (prior && same_archive(&prior->file, &dest->original))
@@ -5294,13 +5294,22 @@ static publisher_status verify_pending_view(install_context *context,
 	archive_observation before = {}, after = {};
 	auto status = observe_archive(context->install, dest->path, &before,
 		error);
+	if (status != PUBLISHER_OK)
+		return status;
+	/* Only a fresh prepare checked both the release/path binding and
+	 * Piggle's retention epoch. The saved table refers to previously
+	 * verified extents. Check the archive around the whole metadata
+	 * scan instead of reopening each payload for verification. */
+	bool reuse = context->reuse_staged_verification &&
+		dest->fresh_stage_verified && observed_single_file(before);
+	if (reuse && !same_archive(&before, &dest->prepared_file))
+		return px_fail(error, PUBLISHER_CONFLICT,
+			"Archive changed after preparing retained view");
 	bool retained = false;
 	auto *options = context->options;
-	if (status == PUBLISHER_OK)
-		status = pl_archive_verify_prepared(context->install,
-			dest->path, dest->checkpoint.prepare_id, dest->files,
-			dest->count, options->progress, options->state,
-			&retained, error);
+	status = pl_archive_verify_prepared(context->install, dest->path,
+		dest->checkpoint.prepare_id, dest->files, dest->count,
+		options->progress, options->state, &retained, error, reuse);
 	if (status == PUBLISHER_INTEGRITY && retained) {
 		char key[160];
 		if (archive_cache_key(context, dest->path, true, "view.sha256",
