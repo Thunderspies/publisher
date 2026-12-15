@@ -31,36 +31,29 @@ void launcher_update_discard(launcher_update_file *file)
 publisher_status launcher_update_stage(launcher_update_file *file,
 	FILE **stream, publisher_error *error)
 {
-	static const wchar_t prefix[] = L"Sweet-Tea-update-";
-	static const wchar_t suffix[] = L".msi";
-	static const wchar_t hex[] = L"0123456789abcdef";
 	px_clear(error);
-	*stream = NULL;
-	wchar_t path[ARRAYSIZE(file->path)];
-	DWORD length = GetTempPathW(ARRAYSIZE(path), path);
+	*stream = nullptr;
+	DWORD length = GetModuleFileNameW(nullptr, file->application,
+		ARRAYSIZE(file->application));
 	if (!length)
-		return windows_error("Cannot find the temporary folder",
+		return windows_error("Cannot locate the launcher",
 			GetLastError(), error);
-	BYTE random[16];
-	if (length >= ARRAYSIZE(path) || length + ARRAYSIZE(prefix) - 1 +
-	    sizeof(random) * 2 + ARRAYSIZE(suffix) > ARRAYSIZE(path))
+	wchar_t path[ARRAYSIZE(file->path)];
+	if (length + ARRAYSIZE(file->token) + 5 > ARRAYSIZE(path))
 		return px_fail(error, PUBLISHER_CAPACITY,
-			"The temporary folder path is too long.");
-	if (BCryptGenRandom(NULL, random, sizeof(random),
+			"The launcher path is too long to update.");
+	ULONGLONG nonce;
+	if (BCryptGenRandom(nullptr, (BYTE *)&nonce, sizeof(nonce),
 	    BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
 		return px_fail(error, PUBLISHER_IO,
-			"Cannot generate a temporary installer name.");
-	wmemcpy(path + length, prefix, ARRAYSIZE(prefix) - 1);
-	wchar_t *out = path + length + ARRAYSIZE(prefix) - 1;
-	for (size_t i = 0; i < sizeof(random); ++i) {
-		*out++ = hex[random[i] >> 4];
-		*out++ = hex[random[i] & 15];
-	}
-	wmemcpy(out, suffix, ARRAYSIZE(suffix));
+			"Cannot generate a temporary file name.");
+	swprintf(file->token, ARRAYSIZE(file->token), L"%016llx", nonce);
+	swprintf(path, ARRAYSIZE(path), L"%ls.%ls.tmp",
+		file->application, file->token);
 	HANDLE handle = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0,
-		NULL, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY, NULL);
+		NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
 	if (handle == INVALID_HANDLE_VALUE)
-		return windows_error("Cannot create the temporary installer",
+		return windows_error("Cannot create the launcher update",
 			GetLastError(), error);
 	int fd = _open_osfhandle((intptr_t)handle, _O_RDWR | _O_BINARY);
 	if (fd >= 0)
@@ -73,46 +66,79 @@ publisher_status launcher_update_stage(launcher_update_file *file,
 			CloseHandle(handle);
 		DeleteFileW(path);
 		publisher_status status = px_fail(error, PUBLISHER_IO,
-			"Cannot open the temporary installer for download.");
+			"Cannot open the launcher update for download.");
 		if (error)
 			error->native_code = code;
 		return status;
 	}
-	wmemcpy(file->path, path, (size_t)(out - path) + ARRAYSIZE(suffix));
+	wmemcpy(file->path, path, wcslen(path) + 1);
 	return PUBLISHER_OK;
+}
+
+static const wchar_t backup_token[] = L"PUBLISHER_LAUNCHER_BACKUP_TOKEN";
+
+/* Windows keeps the previous image mapped until the old process exits. */
+void launcher_update_cleanup()
+{
+	wchar_t token[17];
+	DWORD size = GetEnvironmentVariableW(backup_token, token,
+		ARRAYSIZE(token));
+	if (!size)
+		return;
+	SetEnvironmentVariableW(backup_token, nullptr);
+	if (size != 16 || wcsspn(token, L"0123456789abcdef") != size)
+		return;
+	wchar_t path[MAX_PATH];
+	DWORD length = GetModuleFileNameW(nullptr, path, ARRAYSIZE(path));
+	if (!length || length + size + 6 > ARRAYSIZE(path))
+		return;
+	swprintf(path + length, ARRAYSIZE(path) - length, L".%ls.old", token);
+	for (int i = 0; i < 50; i++) {
+		if (DeleteFileW(path))
+			break;
+		DWORD code = GetLastError();
+		if (code != ERROR_SHARING_VIOLATION &&
+		    code != ERROR_ACCESS_DENIED)
+			break;
+		Sleep(50);
+	}
 }
 
 publisher_status launcher_update_run(launcher_update_file *file,
 	publisher_error *error)
 {
-	static const wchar_t program[] = L"\\msiexec.exe";
 	px_clear(error);
-	wchar_t directory[MAX_PATH];
-	UINT length = GetSystemDirectoryW(directory, ARRAYSIZE(directory));
-	if (!length)
-		return windows_error("Cannot find Windows Installer",
+	const wchar_t *target = file->application;
+	wchar_t backup[MAX_PATH];
+	swprintf(backup, ARRAYSIZE(backup), L"%ls.%ls.old", target,
+		file->token);
+	wchar_t command[MAX_PATH + 2];
+	swprintf(command, ARRAYSIZE(command), L"\"%ls\"", target);
+
+	/* Never overwrite an existing backup or a concurrent replacement. */
+	if (!MoveFileW(target, backup))
+		return windows_error("Cannot move the current launcher",
 			GetLastError(), error);
-	if (length > ARRAYSIZE(directory) - ARRAYSIZE(program))
-		return px_fail(error, PUBLISHER_CAPACITY,
-			"The Windows Installer path is too long.");
-	wchar_t application[MAX_PATH];
-	wmemcpy(application, directory, length);
-	wmemcpy(application + length, program, ARRAYSIZE(program));
-	wchar_t command[ARRAYSIZE(application) + ARRAYSIZE(file->path) + 32];
-	if (swprintf(command, ARRAYSIZE(command),
-	    L"\"%ls\" /i \"%ls\" /norestart", application, file->path) < 0)
-		return px_fail(error, PUBLISHER_CAPACITY,
-			"The launcher update command is too long.");
+	bool replaced = MoveFileW(file->path, target);
 	STARTUPINFOW startup = {};
 	startup.cb = sizeof(startup);
 	PROCESS_INFORMATION process = {};
-	if (!CreateProcessW(application, command, NULL, NULL, FALSE, 0, NULL,
-	    directory, &startup, &process))
-		return windows_error("Cannot start Windows Installer",
-			GetLastError(), error);
+	bool started = replaced &&
+		SetEnvironmentVariableW(backup_token, file->token) &&
+		CreateProcessW(target, command, nullptr, nullptr, FALSE, 0,
+			nullptr, nullptr, &startup, &process);
+	DWORD code = GetLastError();
+	SetEnvironmentVariableW(backup_token, nullptr);
+	if (!started) {
+		if ((replaced && !MoveFileW(target, file->path)) ||
+		    !MoveFileW(backup, target))
+			return windows_error("Restore the launcher from its "
+				".old backup", GetLastError(), error);
+		return windows_error("Cannot replace or restart the launcher",
+			code, error);
+	}
 	CloseHandle(process.hThread);
 	CloseHandle(process.hProcess);
-	/* Windows Installer needs the source after the launcher exits. */
 	*file->path = 0;
 	return PUBLISHER_OK;
 }

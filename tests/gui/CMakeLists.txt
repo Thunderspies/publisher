@@ -63,3 +63,14 @@ target_link_libraries(gui_repository_ui_tests PRIVATE GTest::gtest
 target_include_directories(gui_repository_ui_tests PRIVATE
 	"${PROJECT_SOURCE_DIR}/gui" "${PROJECT_BINARY_DIR}/gui")
 gtest_discover_tests(gui_repository_ui_tests PROPERTIES LABELS unit)
+
+if(WIN32 AND publisher_launcher_update_x64)
+	add_executable(launcher_update_fixture launcher_update.cpp)
+	target_link_libraries(launcher_update_fixture PRIVATE publisher_launcher_gui)
+	add_test(NAME launcher_update
+		COMMAND "${CMAKE_COMMAND}"
+			"-Dfixture=$<TARGET_FILE:launcher_update_fixture>"
+			"-Dlauncher=$<TARGET_FILE:publisher_launcher>"
+			-P "${CMAKE_CURRENT_SOURCE_DIR}/launcher_update.cmake")
+	set_tests_properties(launcher_update PROPERTIES LABELS unit TIMEOUT 30)
+endif()

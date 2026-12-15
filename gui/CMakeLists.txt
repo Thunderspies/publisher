@@ -46,20 +46,21 @@ target_link_libraries(publisher_launcher_gui PUBLIC launcher_core
 target_include_directories(publisher_launcher_gui PRIVATE
 	"${CMAKE_CURRENT_BINARY_DIR}")
 if(WIN32)
-	target_link_libraries(publisher_launcher_gui PRIVATE advapi32)
 	include(CheckCXXSourceCompiles)
 	check_cxx_source_compiles([=[
-#if (!defined(_M_X64) && !defined(__x86_64__)) || \
-	defined(_M_ARM64EC) || defined(__arm64ec__)
-#error The release installer requires an x64 target
+#if !defined(_M_X64) && !defined(__x86_64__)
+#error Expected an x64 target
+#endif
+#if defined(_M_ARM64EC) || defined(__arm64ec__)
+#error The launcher update requires an x64 target
 #endif
 int main() { return 0; }
-]=] publisher_launcher_windows_x64)
-	if(publisher_launcher_windows_x64)
+]=] publisher_launcher_update_x64)
+	if(publisher_launcher_update_x64)
 		target_sources(publisher_launcher_gui PRIVATE launcher_self_update.cpp
 			launcher_update_windows.cpp)
 		target_link_libraries(publisher_launcher_gui PRIVATE CURL::libcurl
-			bcrypt)
+			advapi32 bcrypt)
 		target_compile_definitions(publisher_launcher_gui PRIVATE
 			PUBLISHER_LAUNCHER_SELF_UPDATE
 			PUBLISHER_LAUNCHER_VERSION="${PROJECT_VERSION}")

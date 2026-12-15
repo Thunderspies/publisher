@@ -210,11 +210,14 @@ need matching `configuration` values.
 
 For example, inherit `linux-debug` and set `BUILD_ACCEPTANCE_TESTS` to
 `false` for a unit-only build, or select local paths with `RUBY_EXECUTABLE`
-and `BUNDLER_EXECUTABLE`. To build the Windows launcher installer, inherit a
-Windows Release preset and set `PUBLISHER_WINDOWS_INSTALLER` to `true` and
-`PUBLISHER_LAUNCHER_DEFAULT_INDEX_URL` to your launcher index URL. Build the
-`publisher_launcher_installer` target from that local preset. Keep
+and `BUNDLER_EXECUTABLE`. To include a default desktop launcher index,
+set `PUBLISHER_LAUNCHER_DEFAULT_INDEX_URL` to an HTTP(S) URL in a local
+preset. The Windows release workflow uses the repository variable of the
+same name. An empty value leaves index selection to the user. Keep
 machine-specific choices out of shared presets and do not commit user presets.
+
+The Windows x64 `launcher_update` test uses a disposable executable to check
+rollback, replacement, restart, and backup cleanup without contacting GitHub.
 
 Report the exact presets and suites executed, their results, and any checks
 that could not run. A successful compile alone does not establish publishing

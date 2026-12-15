@@ -158,7 +158,7 @@ std::string read_value(std::istream &stream)
 
 }
 
-GIVEN("^a desktop launcher with installer defaults and no saved options$")
+GIVEN("^a desktop launcher with a default index and no saved options$")
 {
 	ScenarioScope<LauncherGuiScenario> scenario;
 	scenario->serve();
@@ -168,10 +168,10 @@ WHEN("^I open the desktop launcher$")
 {
 	ScenarioScope<LauncherGuiScenario> scenario;
 	auto url = scenario->documents->url + "/index-first.json";
-	auto path = scenario->fixture.install.u8string();
+	pl_catalog_free(&scenario->catalog);
 	ASSERT_EQ(launcher_settings_load_or_default(
 		scenario->preferences.u8string().c_str(), url.c_str(),
-		path.c_str(), &scenario->settings, &scenario->error), PUBLISHER_OK)
+		&scenario->settings, &scenario->error), PUBLISHER_OK)
 		<< scenario->error.message;
 }
 
@@ -186,15 +186,7 @@ THEN("^the default index supplies the stable channel$")
 	EXPECT_STREQ(scenario->catalog.index.channels[0].name, "stable");
 }
 
-THEN("^the launcher uses the game folder chosen during setup$")
-{
-	ScenarioScope<LauncherGuiScenario> scenario;
-	ASSERT_NE(scenario->settings.install_path, nullptr);
-	EXPECT_EQ(fs::u8path(scenario->settings.install_path),
-		scenario->fixture.install);
-}
-
-WHEN("^I remove the index and save a different game folder$")
+WHEN("^I remove the index and save a game folder$")
 {
 	ScenarioScope<LauncherGuiScenario> scenario;
 	launcher_settings_remove(&scenario->settings, 0);
@@ -205,12 +197,6 @@ WHEN("^I remove the index and save a different game folder$")
 	ASSERT_EQ(launcher_settings_save(
 		scenario->preferences.u8string().c_str(), &scenario->settings,
 		&scenario->error), PUBLISHER_OK) << scenario->error.message;
-}
-
-THEN("^the desktop launcher has no subscribed indexes$")
-{
-	ScenarioScope<LauncherGuiScenario> scenario;
-	EXPECT_EQ(scenario->settings.index_count, 0u);
 }
 
 THEN("^the launcher uses the saved game folder$")

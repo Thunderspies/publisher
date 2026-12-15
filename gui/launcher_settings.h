@@ -20,10 +20,9 @@ void launcher_settings_clear(launcher_settings *settings);
 publisher_status launcher_settings_load(const char *path,
 	launcher_settings *out, publisher_error *error);
 publisher_status launcher_settings_load_or_default(const char *path,
-	const char *index, const char *install_path, launcher_settings *out,
-	publisher_error *error);
-/* Free the returned game folder with SDL_free. */
-char *launcher_settings_installer_path();
+	const char *index, launcher_settings *out, publisher_error *error);
+publisher_status launcher_settings_default_index(launcher_settings *settings,
+	const char *index, publisher_error *error);
 publisher_status launcher_settings_save(const char *path,
 	const launcher_settings *settings, publisher_error *error);
 publisher_status launcher_settings_default_path(char **out,

@@ -61,6 +61,29 @@ TEST_F(LauncherSettings, RoundTripsOrderNativePathsAndLiteralArguments)
 	EXPECT_STREQ(saved.indexes[0], loaded.indexes[0]);
 }
 
+TEST_F(LauncherSettings, DefaultIndexOnlyFillsAnEmptyList)
+{
+	const char *index = "https://example.org/default.json";
+	const char *custom = "https://example.org/custom.json";
+	ASSERT_EQ(launcher_settings_default_index(&saved, "", &error),
+		PUBLISHER_OK);
+	EXPECT_EQ(saved.index_count, 0u);
+	ASSERT_EQ(launcher_settings_default_index(&saved, index, &error),
+		PUBLISHER_OK);
+	ASSERT_EQ(saved.index_count, 1u);
+	EXPECT_STREQ(saved.indexes[0], index);
+	launcher_settings_remove(&saved, 0);
+	ASSERT_EQ(launcher_settings_add(&saved, custom, &error), PUBLISHER_OK);
+	ASSERT_EQ(launcher_settings_default_index(&saved, index, &error),
+		PUBLISHER_OK);
+	ASSERT_EQ(launcher_settings_save(path.c_str(), &saved, &error),
+		PUBLISHER_OK);
+	ASSERT_EQ(launcher_settings_load_or_default(path.c_str(), index,
+		&loaded, &error), PUBLISHER_OK);
+	ASSERT_EQ(loaded.index_count, 1u);
+	EXPECT_STREQ(loaded.indexes[0], custom);
+}
+
 TEST_F(LauncherSettings, InvalidEditsPreserveExistingSettings)
 {
 	ASSERT_EQ(launcher_settings_set_options(&saved, "", "--old", "",
@@ -85,6 +108,10 @@ TEST_F(LauncherSettings, MissingAndMalformedFilesHaveDistinctResults)
 		PUBLISHER_INTEGRITY);
 	EXPECT_EQ(loaded.index_count, 0u);
 	EXPECT_EQ(loaded.install_path, nullptr);
+	EXPECT_EQ(launcher_settings_load_or_default(path.c_str(),
+		"https://example.org/default.json", &loaded, &error),
+		PUBLISHER_INTEGRITY);
+	EXPECT_EQ(loaded.index_count, 0u);
 }
 
 TEST(LauncherPresentation, ChoosesDisplayNamesAndRequiresExactInstalledSource)

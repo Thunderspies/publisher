@@ -13,9 +13,8 @@ option(BUILD_UNIT_TESTS "Build GoogleTest unit tests" ON)
 option(BUILD_ACCEPTANCE_TESTS "Build Cucumber acceptance tests" OFF)
 option(PUBLISHER_BUILD_GUI "Include the desktop interfaces" OFF)
 option(PUBLISHER_PORTABLE "Statically link distribution runtimes" OFF)
-option(PUBLISHER_WINDOWS_INSTALLER "Enable the Windows launcher installer" OFF)
 set(PUBLISHER_LAUNCHER_DEFAULT_INDEX_URL "" CACHE STRING
-	"Default HTTP(S) index URL for new desktop launcher users")
+	"Default HTTP(S) index URL when the desktop launcher index list is empty")
 set(PUBLISHER_GUI_DEFAULT_BASE_RELEASE "" CACHE STRING
 	"Default release name or local release file for new GUI drafts")
 
@@ -28,12 +27,6 @@ if(NOT PUBLISHER_LAUNCHER_DEFAULT_INDEX_URL STREQUAL "")
 			"PUBLISHER_LAUNCHER_DEFAULT_INDEX_URL must be an HTTP(S) URL")
 	endif()
 endif()
-if(PUBLISHER_WINDOWS_INSTALLER AND
-	(NOT WIN32 OR NOT PUBLISHER_BUILD_GUI OR NOT PUBLISHER_PORTABLE))
-	message(FATAL_ERROR
-		"The launcher installer requires a portable Windows GUI build")
-endif()
-
 if(PUBLISHER_PORTABLE AND MSVC)
 	set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
@@ -71,9 +64,6 @@ if(PUBLISHER_BUILD_GUI)
 	add_subdirectory(gui)
 endif()
 add_subdirectory(cli)
-if(WIN32 AND PUBLISHER_BUILD_GUI AND PUBLISHER_PORTABLE)
-	add_subdirectory(cmake/windows-installer)
-endif()
 
 if(BUILD_TESTING AND (BUILD_UNIT_TESTS OR BUILD_ACCEPTANCE_TESTS))
 	if(BUILD_ACCEPTANCE_TESTS)

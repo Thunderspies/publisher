@@ -3,9 +3,11 @@
 `publisher-launcher` downloads and verifies a complete channel or snapshot,
 packs its assets into HOGG10 archives through piggle, and writes its loose files.
 This guide is for people installing content from a maintainer's publication.
-First [build and install Publisher](../README.md#build-and-install), then obtain
-an index or the individual release and file-repository locations from the
-maintainer. The CLI installs content without starting the game; the desktop
+On Windows, you can download the standalone `launcher.exe` and
+[open the desktop launcher](#use-the-desktop-launcher). To build from source,
+see [build and install Publisher](../README.md#build-and-install). The examples
+use the Linux command name `publisher-launcher`. On Windows use `launcher.exe`.
+The CLI installs content without starting the game; the desktop
 interface can update and play a selected channel.
 
 Channels can include optional [display metadata](repository-format.md#7-channel-document).
@@ -161,14 +163,26 @@ share a name.
 
 ## Use the desktop launcher
 
-Build the launcher with the Debug or Release preset for your platform, then run:
+Save `launcher.exe` in a writable folder on Windows. Open it directly or add
+it to Steam as a non-Steam game with no launch options. On Linux, run
+`publisher-launcher` with no arguments. Commands such as `list`, `install`
+and `--help` run in the terminal without opening a window. A build without
+desktop support prints help when invoked without arguments.
 
-```sh
-publisher-launcher --gui
-```
+Open **Options**, choose the game installation path, and save. If the build
+includes a default index, it appears on first launch and whenever you save
+or load an empty index list. To use only your own indexes, remove the default
+and add your locations before saving. If the build has no default, add an
+index URL or local path supplied by your maintainer. The CLI always uses
+the sources you specify on the command line.
 
-Open **Options**, add one or more index locations, set the installation path,
-and save. On Linux, set a Wine executable if the release entrypoint is a
+On Windows x64, the desktop launcher checks GitHub for a newer stable
+release. Choose **Update launcher** to download `launcher.exe`, verify its
+size and SHA-256 digest, and restart at the same path, even if you renamed
+the file. Choose **Later** to keep using the current version. If replacement
+or restart fails, the launcher attempts to restore the previous executable.
+
+On Linux, set a Wine executable if the release entrypoint is a
 Windows executable. Extra run arguments are appended to the release's literal
 arguments. Select a channel and press **Update** to install its exact release.
 When that update has completed and the installation has a verified entrypoint,

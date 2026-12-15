@@ -1,13 +1,12 @@
 @gui
 Feature: Play a channel from the desktop launcher
-  Scenario: Use installer defaults on first launch and honor later changes
-    Given a desktop launcher with installer defaults and no saved options
+  Scenario: Restore the default index when no subscriptions remain
+    Given a desktop launcher with a default index and no saved options
     When I open the desktop launcher
     Then the default index supplies the stable channel
-    And the launcher uses the game folder chosen during setup
-    When I remove the index and save a different game folder
+    When I remove the index and save a game folder
     And I open the desktop launcher
-    Then the desktop launcher has no subscribed indexes
+    Then the default index supplies the stable channel
     And the launcher uses the saved game folder
 
   Scenario: Discover the channels from ordered index subscriptions

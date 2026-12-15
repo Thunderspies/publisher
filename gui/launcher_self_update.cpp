@@ -11,9 +11,9 @@
 
 static const char release_api[] =
 	"https://api.github.com/repos/Thunderspies/publisher/releases/";
-static const char installer_name[] = "Sweet-Tea-x64.msi";
+static const char executable_name[] = "launcher.exe";
 static constexpr uint64_t metadata_limit = 2u * 1024 * 1024;
-static constexpr uint64_t installer_limit = 2u * 1024 * 1024 * 1024;
+static constexpr uint64_t executable_limit = 2u * 1024 * 1024 * 1024;
 
 struct update_transfer {
 	CURL *curl;
@@ -64,7 +64,7 @@ static const char *json_text(yyjson_val *object, const char *key)
 	return text && strlen(text) == yyjson_get_len(value) ? text : nullptr;
 }
 
-static publisher_status read_installer(yyjson_val *root, const char *version,
+static publisher_status read_executable(yyjson_val *root, const char *version,
 	launcher_self_update *out, publisher_error *error)
 {
 	yyjson_val *assets = yyjson_obj_get(root, "assets");
@@ -73,7 +73,7 @@ static publisher_status read_installer(yyjson_val *root, const char *version,
 	yyjson_arr_foreach(assets, index, count, asset) {
 		const char *name = json_text(asset, "name");
 		const char *state = json_text(asset, "state");
-		if (!name || strcmp(name, installer_name) ||
+		if (!name || strcmp(name, executable_name) ||
 		    !state || strcmp(state, "uploaded"))
 			continue;
 		yyjson_val *asset_id = yyjson_obj_get(asset, "id");
@@ -83,11 +83,11 @@ static publisher_status read_installer(yyjson_val *root, const char *version,
 		const char *digest = json_text(asset, "digest");
 		if (!yyjson_is_uint(asset_id) || !id ||
 		    !yyjson_is_uint(asset_size) || !size ||
-		    size > installer_limit || !digest ||
+		    size > executable_limit || !digest ||
 		    strncmp(digest, "sha256:", 7) ||
 		    !px_digest_valid(digest + 7, 64))
 			return px_fail(error, PUBLISHER_INTEGRITY,
-				"Invalid launcher installer metadata.");
+				"Invalid launcher update metadata.");
 		out->asset_id = id;
 		out->size = size;
 		memcpy(out->version, version, strlen(version) + 1);
@@ -95,7 +95,7 @@ static publisher_status read_installer(yyjson_val *root, const char *version,
 		return PUBLISHER_OK;
 	}
 	return px_fail(error, PUBLISHER_NOT_FOUND,
-		"The latest release has no Sweet Tea x64 installer.");
+		"The latest release has no launcher.exe asset.");
 }
 
 static publisher_status read_release(const char *data, size_t size,
@@ -122,7 +122,7 @@ static publisher_status read_release(const char *data, size_t size,
 			status = px_fail(error, PUBLISHER_INTEGRITY,
 				"Invalid launcher release version.");
 		else if (newer_version(latest, current))
-			status = read_installer(root, tag + 1, out, error);
+			status = read_executable(root, tag + 1, out, error);
 	}
 	yyjson_doc_free(document);
 	return status;
@@ -171,7 +171,7 @@ static size_t write_response(char *data, size_t size, size_t count, void *state)
 	if (saved != bytes)
 		transfer->status = transfer->file
 			? px_fail(transfer->error, PUBLISHER_IO,
-				"Cannot write the downloaded installer.")
+				"Cannot write the downloaded launcher.")
 			: px_fail(transfer->error, PUBLISHER_MEMORY,
 				"Cannot allocate launcher release metadata.");
 	transfer->received += saved;
@@ -183,7 +183,7 @@ static int transfer_progress(void *state, curl_off_t, curl_off_t, curl_off_t,
 {
 	auto *transfer = (update_transfer *)state;
 	return px_progress(transfer->progress, transfer->state, "transfer",
-		transfer->file ? installer_name : "launcher release",
+		transfer->file ? executable_name : "launcher release",
 		transfer->received, transfer->file ? transfer->limit : 0,
 		nullptr) != PUBLISHER_OK;
 }
@@ -327,10 +327,10 @@ publisher_status launcher_self_update_download(
 {
 	px_clear(error);
 	if (!update || !update->asset_id || !update->size ||
-	    update->size > installer_limit || !output ||
+	    update->size > executable_limit || !output ||
 	    !px_digest_valid(update->sha256, 64))
 		return px_fail(error, PUBLISHER_INVALID,
-			"The launcher installer is invalid.");
+			"The launcher update is invalid.");
 	update_transfer transfer = {};
 	transfer.file = output;
 	transfer.progress = progress;
@@ -348,6 +348,6 @@ publisher_status launcher_self_update_download(
 	status = px_hash_stream(output, update->size, update->sha256, progress,
 		state, error);
 	if (status != PUBLISHER_OK && status != PUBLISHER_CANCELLED)
-		px_error_context(error, "Verify downloaded installer", nullptr);
+		px_error_context(error, "Verify downloaded launcher", nullptr);
 	return status;
 }

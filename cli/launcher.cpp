@@ -123,7 +123,8 @@ static void usage(void)
 		"130  Cancelled (Ctrl-C)\n",
 		PL_MAX_JOBS, PL_DEFAULT_JOBS);
 #ifdef PUBLISHER_BUILD_GUI
-	fputs("\nDesktop interface: " LAUNCHER_COMMAND " --gui\n", stdout);
+	fputs("\nDesktop interface: " LAUNCHER_COMMAND " (no arguments)\n",
+		stdout);
 #endif
 }
 
@@ -569,16 +570,17 @@ static publisher_status read_index_selection(launcher_options *options,
 
 static int run(int argc, char **argv)
 {
-	if (argc > 1 && !strcmp(argv[1], "--gui")) {
-		if (argc != 2)
-			return invalid(NULL,
-				"--gui must be used without CLI commands "
-				"or options");
+	if (argc == 1) {
 #ifdef PUBLISHER_BUILD_GUI
+#ifdef _WIN32
+		DWORD process;
+		if (GetConsoleProcessList(&process, 1) == 1)
+			FreeConsole();
+#endif
 		return publisher_launcher_gui_run();
 #else
-		return invalid(NULL,
-			"GUI unavailable; build the gui or portable preset");
+		usage();
+		return 0;
 #endif
 	}
 	launcher_options options{};

@@ -2,9 +2,6 @@
 #include "arguments.h"
 #include "../src/internal.h"
 #include <SDL3/SDL.h>
-#ifdef _WIN32
-#include <windows.h>
-#endif
 
 static const size_t settings_limit = 1024 * 1024;
 
@@ -138,47 +135,22 @@ publisher_status launcher_settings_load(const char *path,
 	return status;
 }
 
-char *launcher_settings_installer_path()
+publisher_status launcher_settings_default_index(launcher_settings *settings,
+	const char *index, publisher_error *error)
 {
-#ifdef _WIN32
-	const wchar_t *key = L"Software\\Publisher\\Launcher";
-	const wchar_t *name = L"GameDirectory";
-	DWORD size = 0;
-	if (RegGetValueW(HKEY_CURRENT_USER, key, name, RRF_RT_REG_SZ,
-	    nullptr, nullptr, &size) != ERROR_SUCCESS || !size ||
-	    size > LAUNCHER_SETTING_CAPACITY * sizeof(wchar_t))
-		return nullptr;
-
-	auto *wide = (wchar_t *)malloc(size);
-	if (!wide)
-		return nullptr;
-	char *path = nullptr;
-	if (RegGetValueW(HKEY_CURRENT_USER, key, name, RRF_RT_REG_SZ,
-	    nullptr, wide, &size) == ERROR_SUCCESS && *wide)
-		path = SDL_iconv_wchar_utf8(wide);
-	free(wide);
-	return path;
-#else
-	return nullptr;
-#endif
+	if (!settings->index_count && index && *index)
+		return launcher_settings_add(settings, index, error);
+	return PUBLISHER_OK;
 }
 
 publisher_status launcher_settings_load_or_default(const char *path,
-	const char *index, const char *install_path, launcher_settings *out,
-	publisher_error *error)
+	const char *index, launcher_settings *out, publisher_error *error)
 {
-	publisher_status status = launcher_settings_load(path, out, error);
-	if (status != PUBLISHER_NOT_FOUND)
+	auto status = launcher_settings_load(path, out, error);
+	if (status != PUBLISHER_OK &&
+	    (status != PUBLISHER_NOT_FOUND || !index || !*index))
 		return status;
-	if (install_path && *install_path) {
-		status = launcher_settings_set_options(out, install_path,
-			"", "", error);
-		if (status != PUBLISHER_OK)
-			return status;
-	}
-	if (index && *index)
-		status = launcher_settings_add(out, index, error);
-	return status;
+	return launcher_settings_default_index(out, index, error);
 }
 
 publisher_status launcher_settings_save(const char *path,

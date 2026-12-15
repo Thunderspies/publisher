@@ -53,7 +53,7 @@ struct self_update_work {
 	launcher_task task;
 	self_update_stage stage;
 	launcher_self_update release;
-	launcher_update_file installer;
+	launcher_update_file update_file;
 };
 #endif
 
@@ -157,14 +157,14 @@ static int SDLCALL update_launcher(void *state)
 			progress, task, &work->release, &task->error);
 	} else {
 		FILE *output = nullptr;
-		if (launcher_update_stage(&work->installer, &output,
+		if (launcher_update_stage(&work->update_file, &output,
 		    &task->error) == PUBLISHER_OK) {
 			publisher_status status = launcher_self_update_download(
 				&work->release, output, progress, task,
 				&task->error);
 			if (fclose(output) && status == PUBLISHER_OK)
 				px_fail(&task->error, PUBLISHER_IO,
-					"Cannot close the installer download.");
+					"Cannot close the launcher download.");
 		}
 	}
 	SDL_SetAtomicInt(&task->done, 1);
@@ -176,7 +176,7 @@ static void clear_self_update(self_update_work *work)
 	cancel(&work->task);
 	if (work->task.thread)
 		SDL_WaitThread(work->task.thread, nullptr);
-	launcher_update_discard(&work->installer);
+	launcher_update_discard(&work->update_file);
 	*work = {};
 }
 #endif
@@ -599,6 +599,10 @@ static void save_options(launcher_window *app)
 	publisher_status status = launcher_settings_set_options(&app->draft,
 		app->path, app->arguments, app->wine, &app->options_error);
 	if (status == PUBLISHER_OK)
+		status = launcher_settings_default_index(&app->draft,
+			PUBLISHER_LAUNCHER_DEFAULT_INDEX_URL,
+			&app->options_error);
+	if (status == PUBLISHER_OK)
 		status = launcher_settings_save(app->preferences, &app->draft,
 			&app->options_error);
 	if (status != PUBLISHER_OK)
@@ -810,7 +814,7 @@ static const char *current_operation(const launcher_window *app)
 	if (app->self_update.stage == SELF_UPDATE_DOWNLOAD)
 		return "Downloading launcher update";
 	if (app->self_update.stage == SELF_UPDATE_READY)
-		return "Starting launcher installer";
+		return "Restarting launcher";
 #endif
 	if (working(&app->install.task)) {
 		switch (app->install.kind) {
@@ -1019,7 +1023,10 @@ static void draw_options(launcher_window *app, float height, float row)
 			style.group_padding.y - label - style.spacing.y -
 			(1 + fields) * stride;
 		nk_layout_row_dynamic(ctx, row * 0.7f, 1);
-		nk_label(ctx, "Index URLs or local paths", NK_TEXT_LEFT);
+		bool fallback = !app->draft.index_count &&
+			*PUBLISHER_LAUNCHER_DEFAULT_INDEX_URL;
+		nk_label(ctx, fallback ? "Empty list uses the default index" :
+			"Index URLs or local paths", NK_TEXT_LEFT);
 		static const float widths[] = {0.76f, 0.24f};
 		nk_layout_row(ctx, NK_DYNAMIC, row, 2, widths);
 		nk_flags edit = nk_edit_string_zero_terminated(ctx,
@@ -1080,8 +1087,8 @@ static bool confirm_launcher_update(launcher_window *app, const char *version)
 	char message[256];
 	SDL_snprintf(message, sizeof(message),
 		"Publisher Launcher %s is available. You are using %s.\n\n"
-		"Download and run the installer? The launcher will close "
-		"when setup starts.", version, PUBLISHER_LAUNCHER_VERSION);
+		"Download and replace this launcher? It will restart "
+		"after the update.", version, PUBLISHER_LAUNCHER_VERSION);
 	const SDL_MessageBoxButtonData buttons[] = {
 		{0, 1, "Update launcher"},
 		{SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT |
@@ -1122,8 +1129,8 @@ static void poll_self_update(launcher_window *app)
 	if (work->stage == SELF_UPDATE_READY) {
 		if (working(&app->fetch.task))
 			return;
-		if (launcher_update_run(&work->installer, &work->task.error) ==
-		    PUBLISHER_OK)
+		if (launcher_update_run(&work->update_file,
+		    &work->task.error) == PUBLISHER_OK)
 			request_close(app);
 		else
 			show_launcher_update_error(app);
@@ -1184,6 +1191,9 @@ static void clear_window(launcher_window *app)
 
 int publisher_launcher_gui_run(void)
 {
+#ifdef PUBLISHER_LAUNCHER_SELF_UPDATE
+	launcher_update_cleanup();
+#endif
 	auto *app = (launcher_window *)calloc(1, sizeof(launcher_window));
 	if (!app) {
 		fputs("Publisher Launcher: Cannot allocate the window.\n",
@@ -1199,13 +1209,10 @@ int publisher_launcher_gui_run(void)
 	}
 	publisher_status status = launcher_settings_default_path(
 		&app->preferences, &app->install_error);
-	if (status == PUBLISHER_OK) {
-		char *install_path = launcher_settings_installer_path();
+	if (status == PUBLISHER_OK)
 		status = launcher_settings_load_or_default(app->preferences,
-			PUBLISHER_LAUNCHER_DEFAULT_INDEX_URL, install_path,
-			&app->settings, &app->install_error);
-		SDL_free(install_path);
-	}
+			PUBLISHER_LAUNCHER_DEFAULT_INDEX_URL, &app->settings,
+			&app->install_error);
 	if (status == PUBLISHER_NOT_FOUND)
 		app->install_error = {};
 	if (status == PUBLISHER_OK) {

@@ -14,7 +14,11 @@ foreach(application IN ITEMS "${PUBLISHER_CLI}" "${PUBLISHER_LAUNCHER}")
 		message(FATAL_ERROR "Relocated CLI requires companion files: ${error}")
 	endif()
 	set(ENV{SDL_VIDEODRIVER} "publisher-unavailable-driver")
-	execute_process(COMMAND "${executable}" --gui RESULT_VARIABLE result
+	set(gui_argument --gui)
+	if(application STREQUAL PUBLISHER_LAUNCHER)
+		set(gui_argument "")
+	endif()
+	execute_process(COMMAND "${executable}" ${gui_argument} RESULT_VARIABLE result
 		OUTPUT_VARIABLE output ERROR_VARIABLE error TIMEOUT 10)
 	if(NOT result EQUAL 1)
 		message(FATAL_ERROR "Relocated GUI startup failed unexpectedly: "

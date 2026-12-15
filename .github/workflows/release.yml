@@ -31,7 +31,7 @@ jobs:
           path: build/cpm-cache
           key: cpm-mingw-release-${{ runner.arch }}-${{ hashFiles('cmake/**') }}
 
-      - name: Build launcher, compiler, and installer tooling
+      - name: Build launcher and compiler
         env:
           PUBLISHER_LAUNCHER_DEFAULT_INDEX_URL: ${{ vars.PUBLISHER_LAUNCHER_DEFAULT_INDEX_URL }}
         run: |
@@ -44,10 +44,9 @@ jobs:
             *) printf 'Release tag must match project version %s\n' "$version" >&2; exit 1 ;;
           esac
           cmake --build --preset mingw-release --parallel 2 \
-            --target publisher_launcher publisher_cli publisher_msi_builder publisher_msi_download
-          printf '%s\n' "$version" >build/mingw-release/version.txt
+            --target publisher_launcher publisher_cli
 
-      - name: Upload installer inputs
+      - name: Upload release files
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-release-inputs
@@ -55,13 +54,10 @@ jobs:
           path: |
             build/mingw-release/cli/publisher.exe
             build/mingw-release/cli/launcher.exe
-            build/mingw-release/cmake/windows-installer/publisher_msi_builder.exe
-            build/mingw-release/cmake/windows-installer/publisher_msi_download.dll
             build/mingw-release/third-party-notices.txt
-            build/mingw-release/version.txt
 
   release:
-    name: Package MSI and prepare draft release
+    name: Prepare draft release
     needs: build
     runs-on: windows-2022
     timeout-minutes: 30
@@ -69,98 +65,19 @@ jobs:
       contents: write
 
     steps:
-      - name: Configure Windows checkout
-        run: git config --global core.longpaths true
-
-      - name: Check out tagged sources
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Download installer inputs
+      - name: Download release files
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: windows-release-inputs
           path: dist
 
       - name: Create draft release and upload executables
-        id: draft
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$env:GITHUB_REF_NAME" --repo "$env:GITHUB_REPOSITORY" `
             --draft --verify-tag --generate-notes `
             dist/cli/launcher.exe dist/cli/publisher.exe dist/third-party-notices.txt
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          $release = gh release view "$env:GITHUB_REF_NAME" --repo "$env:GITHUB_REPOSITORY" `
-            --json databaseId --jq '.databaseId'
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $assetUrl = gh api "repos/$env:GITHUB_REPOSITORY/releases/$release/assets" `
-            --jq '.[] | select(.name == "launcher.exe" and .state == "uploaded") | .url'
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not $assetUrl) { throw 'The launcher attachment is missing from the draft.' }
-          "launcher_asset_url=$assetUrl" >> $env:GITHUB_OUTPUT
-
-      - name: Package launcher MSI
-        env:
-          LAUNCHER_ASSET_URL: ${{ steps.draft.outputs.launcher_asset_url }}
-        run: |
-          $dist = (Resolve-Path dist).Path
-          $version = (Get-Content -Raw dist/version.txt).Trim()
-          $makecab = (Get-Command makecab.exe).Source
-          cmake "-Dlauncher=$dist/cli/launcher.exe" `
-            "-Dlauncher_asset_url=$env:LAUNCHER_ASSET_URL" `
-            "-Dnotices=$dist/third-party-notices.txt" `
-            "-Doutput=$dist/Sweet-Tea-x64.msi" `
-            "-Dversion=$version" -Dplatform=x64 `
-            "-Dbuilder=$dist/cmake/windows-installer/publisher_msi_builder.exe" `
-            "-Ddownloader=$dist/cmake/windows-installer/publisher_msi_download.dll" `
-            "-Dmakecab=$makecab" -P cmake/windows-installer/package.cmake
-
-      - name: Verify release download on Windows
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $msi = (Resolve-Path dist/Sweet-Tea-x64.msi).Path
-          $log = Join-Path $env:RUNNER_TEMP 'publisher-msi-install.log'
-          # The Windows Installer service has a separate process environment.
-          $previous = [Environment]::GetEnvironmentVariable('GH_TOKEN', 'User')
-          try {
-            [Environment]::SetEnvironmentVariable('GH_TOKEN', $env:GH_TOKEN, 'User')
-            $install = Start-Process msiexec.exe `
-              -ArgumentList "/i `"$msi`" /qn /norestart /l*v `"$log`"" -Wait -PassThru
-          }
-          finally {
-            [Environment]::SetEnvironmentVariable('GH_TOKEN', $previous, 'User')
-          }
-          if ($install.ExitCode -ne 0) {
-            if (Test-Path $log) {
-              Get-Content $log | Select-String 'Return value 3' -Context 16,1 |
-                Select-Object -First 2 | ForEach-Object { $_.Context.PreContext; $_.Line } |
-                Where-Object { -not $_.Contains($env:GH_TOKEN) }
-            }
-            throw "MSI install failed ($($install.ExitCode))."
-          }
-
-          try {
-            $launcher = Join-Path $env:LOCALAPPDATA 'Publisher Launcher/launcher.exe'
-            $installed = (Get-FileHash $launcher).Hash
-            $uploaded = (Get-FileHash dist/cli/launcher.exe).Hash
-            if ($installed -ne $uploaded) { throw 'The installed launcher differs from the release attachment.' }
-          }
-          finally {
-            $uninstall = Start-Process msiexec.exe -ArgumentList "/x `"$msi`" /qn /norestart" `
-              -Wait -PassThru
-            if ($uninstall.ExitCode -ne 0) { throw "MSI uninstall failed ($($uninstall.ExitCode))." }
-          }
-
-      - name: Attach installer to the draft
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release upload "$env:GITHUB_REF_NAME" --repo "$env:GITHUB_REPOSITORY" `
-            dist/Sweet-Tea-x64.msi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Scan release files with VirusTotal
@@ -176,7 +93,7 @@ jobs:
 
           # Space submissions and polls to stay within four requests per minute.
           $pending = [System.Collections.Queue]::new()
-          foreach ($path in 'dist/cli/launcher.exe', 'dist/cli/publisher.exe', 'dist/Sweet-Tea-x64.msi') {
+          foreach ($path in 'dist/cli/launcher.exe', 'dist/cli/publisher.exe') {
             $file = Get-Item $path
             $upload = Invoke-RestMethod -Method Post -Uri "$api/files" -Headers $headers -Form @{ file = $file }
             if (-not $upload.data.id) { throw "Missing analysis ID for $file." }
