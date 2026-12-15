@@ -641,6 +641,52 @@ TEST_F(LauncherInstall, DetectsRetainedEntryChangedWhileStagingRepair)
 		status == PUBLISHER_CONFLICT) << error.message;
 }
 
+#ifndef _WIN32
+TEST_F(LauncherInstall, RejectsReplacedArchiveParentBeforeNextBatch)
+{
+	const char *archive = "piggs/assets.hogg";
+	const auto seed = capture("seed.bin", "seed", PUBLISHER_ASSET);
+	std::vector<publisher_release_entry> entries{
+		{nullptr, seed.c_str(), PUBLISHER_ASSET, archive}};
+	publish("seed", entries);
+	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_OK)
+		<< error.message;
+
+	for (int i = 0; i < 33; ++i) {
+		auto name = "asset" + std::to_string(i);
+		capture(name.c_str(), "extra bytes", PUBLISHER_ASSET);
+		auto *info = publisher_version_info(versions.back());
+		entries.push_back({nullptr, info->version, PUBLISHER_ASSET,
+			archive});
+	}
+	publish("extended", entries);
+	struct Replacement {
+		fs::path root;
+		int announced = 0;
+		std::string before;
+	} swap{install, 0, {}};
+	options.state = &swap;
+	options.progress = [](const publisher_progress *event, void *state) {
+		auto *swap = (Replacement *)state;
+		if (!strcmp(event->phase, "pack") && ++swap->announced == 33) {
+			fs::rename(swap->root / "piggs", swap->root / "old");
+			swap->before = publisher_test::read(
+				swap->root / "old/assets.hogg");
+			publisher_test::write(swap->root / "piggs/assets.hogg",
+				"untouched");
+		}
+		return 1;
+	};
+	EXPECT_EQ(pl_install(&options, &result, &error), PUBLISHER_CONFLICT)
+		<< error.message;
+	ASSERT_EQ(swap.announced, 33);
+	EXPECT_EQ(publisher_test::read(install / "old/assets.hogg"),
+		swap.before);
+	EXPECT_EQ(publisher_test::read(install / archive), "untouched");
+	expect_pending("extended", false);
+}
+#endif
+
 TEST_F(LauncherInstall, ResumedActivationRechecksFreshPayloads)
 {
 	const auto asset = capture("data/fresh.bin", "new archived data",

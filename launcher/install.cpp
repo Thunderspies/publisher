@@ -2440,14 +2440,15 @@ static publisher_status stage_session_entry(planned_destination *job,
 				status = closed;
 		}
 	}
+	/* Each dispatch starts with completed == 0, including retries.
+	 * The session keeps the archive open across the batch and checks
+	 * its directories again at checkpoint and prepare. */
 	if (status == PUBLISHER_OK)
 		status = pl_archive_session_append(job->session,
 			(size_t)(entry - job->entries), file, read,
 			reader_state, header, derive_header,
-			!job->completed || !*job->target->checkpoint.staged,
-			job->context->options->repair,
-			&job->partial,
-			progress, state, error);
+			!job->completed, job->context->options->repair,
+			&job->partial, progress, state, error);
 	if (local_file && fclose(local_file) && status == PUBLISHER_OK)
 		status = px_fail(error, PUBLISHER_IO,
 			"Cannot close installed payload");
