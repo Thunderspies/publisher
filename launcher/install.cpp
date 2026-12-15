@@ -90,7 +90,7 @@ struct install_context {
 	pl_transaction *transaction;
 	bool target_resolved;
 	bool identical_release;
-	char target_digest[65];
+	char checkpoint_digest[65];
 #ifdef PL_PIGGLE_RETENTION
 	char view_keys[2][65];
 #endif
@@ -5151,19 +5151,19 @@ static publisher_status save_transaction_target(install_context *context,
 	pl_fs *fs = pl_transaction_target(context->transaction);
 	archive_observation current = {};
 
-	if (*context->target_digest &&
+	if (*context->checkpoint_digest &&
 	    (observe_archive(fs, "state.json", &current, NULL) !=
 	     PUBLISHER_OK ||
 	     !same_archive(&current, &context->target_saved)))
-		*context->target_digest = 0;
+		*context->checkpoint_digest = 0;
 	publisher_status status = pl_state_save(fs, context->identity,
-		&context->target, error, context->target_digest);
+		&context->target, error, context->checkpoint_digest, true);
 
 	if (status == PUBLISHER_OK &&
 	    (observe_archive(fs, "state.json", &context->target_saved, NULL) !=
 	     PUBLISHER_OK || (!context->target_saved.times[2] &&
 	     !context->target_saved.times[3])))
-		*context->target_digest = 0;
+		*context->checkpoint_digest = 0;
 	return status;
 }
 

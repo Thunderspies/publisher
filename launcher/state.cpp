@@ -839,27 +839,10 @@ static publisher_status write_record(inventory_output *output,
 	return status;
 }
 
-static publisher_status write_inventory(inventory_output *output,
-	const char *identity, const pl_inventory *inventory,
-	publisher_error *error)
+static publisher_status write_snapshot(inventory_output *output,
+	const pl_inventory *inventory, publisher_error *error)
 {
-	yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
-	yyjson_mut_val *head = doc ? yyjson_mut_obj(doc) : NULL;
-	bool ok = head && yyjson_mut_obj_add_str(doc, head, "schema",
-		inventory->binding_count ? "publisher.launcher/5" :
-			"publisher.launcher/4") &&
-		yyjson_mut_obj_add_str(doc, head, "identity", identity) &&
-		yyjson_mut_obj_add_bool(doc, head, "incomplete",
-			inventory->incomplete != 0);
-	size_t size = 0;
-	char *bytes = ok ? yyjson_mut_val_write(head, 0, &size) : NULL;
-	publisher_status status = bytes ?
-		write_bytes(output, bytes, size - 1, error) :
-		px_fail(error, PUBLISHER_MEMORY,
-			"Inventory JSON allocation failed");
-	free(bytes);
-	if (status == PUBLISHER_OK)
-		status = write_bytes(output, ",\"release\":", 11, error);
+	auto status = write_bytes(output, ",\"release\":", 11, error);
 	publisher_buffer *release = NULL;
 	if (status == PUBLISHER_OK && inventory->release)
 		status = publisher_release_encode(publisher_release_info_get(
@@ -876,6 +859,37 @@ static publisher_status write_inventory(inventory_output *output,
 			i == 0, error);
 	if (status == PUBLISHER_OK)
 		status = write_bytes(output, "],", 2, error);
+	return status;
+}
+
+static publisher_status write_inventory(inventory_output *output,
+	const char *identity, const pl_inventory *inventory,
+	bool fixed_snapshot, publisher_error *error)
+{
+	yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+	yyjson_mut_val *head = doc ? yyjson_mut_obj(doc) : NULL;
+	bool ok = head && yyjson_mut_obj_add_str(doc, head, "schema",
+		inventory->binding_count ? "publisher.launcher/5" :
+			"publisher.launcher/4") &&
+		yyjson_mut_obj_add_str(doc, head, "identity", identity) &&
+		yyjson_mut_obj_add_bool(doc, head, "incomplete",
+			inventory->incomplete != 0);
+	size_t size = 0;
+	char *bytes = ok ? yyjson_mut_val_write(head, 0, &size) : NULL;
+	publisher_status status = bytes ?
+		write_bytes(output, bytes, size - 1, error) :
+		px_fail(error, PUBLISHER_MEMORY,
+			"Inventory JSON allocation failed");
+	free(bytes);
+	/* A transaction pins the release and resolved records. Only the
+	 * surrounding fields participate in its checkpoint comparison.
+	 * Actual writes always include the entire snapshot. */
+	if (status == PUBLISHER_OK && (!fixed_snapshot || output->file)) {
+		inventory_output snapshot = *output;
+		if (fixed_snapshot)
+			snapshot.hash = NULL;
+		status = write_snapshot(&snapshot, inventory, error);
+	}
 	if (status != PUBLISHER_OK) {
 		yyjson_mut_doc_free(doc);
 		return status;
@@ -953,12 +967,15 @@ struct inventory_save {
 	const char *identity;
 	const pl_inventory *inventory;
 	char *digest;
+	bool fixed_snapshot;
 };
 
 static publisher_status serialize_state(FILE *file, void *state,
 	publisher_error *error)
 {
 	const auto *save = (const inventory_save *)state;
+	if (file)
+		setvbuf(file, NULL, _IOFBF, 64 * 1024);
 	mbedtls_sha256_context hash;
 	mbedtls_sha256_init(&hash);
 	inventory_output output{file, save->digest ? &hash : NULL};
@@ -968,7 +985,7 @@ static publisher_status serialize_state(FILE *file, void *state,
 			"Cannot hash launcher inventory");
 	if (status == PUBLISHER_OK)
 		status = write_inventory(&output, save->identity,
-			save->inventory, error);
+			save->inventory, save->fixed_snapshot, error);
 	if (status == PUBLISHER_OK && output.hash) {
 		unsigned char raw[32];
 		if (mbedtls_sha256_finish(&hash, raw))
@@ -983,7 +1000,7 @@ static publisher_status serialize_state(FILE *file, void *state,
 
 publisher_status pl_state_save(pl_fs *fs, const char *identity,
 	const pl_inventory *inventory, publisher_error *error,
-	char saved_digest[65])
+	char saved_digest[65], bool fixed_snapshot)
 {
 	px_clear(error);
 	if (!fs || !identity || !*identity || !inventory)
@@ -993,7 +1010,8 @@ publisher_status pl_state_save(pl_fs *fs, const char *identity,
 	if (status != PUBLISHER_OK)
 		return status;
 	char digest[65];
-	inventory_save save{identity, inventory, saved_digest ? digest : NULL};
+	inventory_save save{identity, inventory, saved_digest ? digest : NULL,
+		fixed_snapshot};
 	if (saved_digest && *saved_digest) {
 		/* An unchanged checkpoint needs no temporary file. */
 		status = serialize_state(NULL, &save, error);

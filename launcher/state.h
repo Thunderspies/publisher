@@ -81,9 +81,11 @@ publisher_status pl_state_load(pl_fs *fs, const char *identity,
 	pl_inventory *out, publisher_error *error);
 publisher_status pl_state_load(pl_fs *fs, const char *identity,
 	pl_inventory *out, char generation[256], publisher_error *error);
+/* With fixed_snapshot, the digest covers only mutable checkpoint fields.
+ * The caller must keep the release and serialized records unchanged. */
 publisher_status pl_state_save(pl_fs *fs, const char *identity,
 	const pl_inventory *inventory, publisher_error *error,
-	char saved_digest[65] = NULL);
+	char saved_digest[65] = NULL, bool fixed_snapshot = false);
 void pl_inventory_free(pl_inventory *inventory);
 
 publisher_status pl_play_record_load(pl_fs *fs, const char *generation,

@@ -266,6 +266,41 @@ TEST_F(LauncherState, UnchangedCheckpointNeedsNoTemporaryFile)
 	EXPECT_STRNE(digest, expected);
 }
 
+TEST_F(LauncherState, FixedSnapshotTracksMutableCheckpointFields)
+{
+	populate();
+	const auto state = temporary.path / "state.json";
+	const auto next = temporary.path / "state.next";
+	const auto original = saved();
+	char digest[65] = {};
+	auto checkpoint = [&]() {
+		return pl_state_save(root, "test-root", &base, &error, digest,
+			true);
+	};
+	ASSERT_EQ(checkpoint(), PUBLISHER_OK) << error.message;
+	EXPECT_EQ(publisher_test::read(state), original);
+	const std::string first = digest;
+	ASSERT_TRUE(publisher_test::fs::create_directory(next));
+	EXPECT_EQ(checkpoint(), PUBLISHER_OK) << error.message;
+	free(base.directories.items[1]);
+	base.directories.items[1] = copy("changed");
+	EXPECT_NE(checkpoint(), PUBLISHER_OK);
+	EXPECT_EQ(first, digest);
+	EXPECT_EQ(publisher_test::read(state), original);
+	ASSERT_TRUE(publisher_test::fs::remove(next));
+	ASSERT_EQ(checkpoint(), PUBLISHER_OK) << error.message;
+	EXPECT_NE(first, digest);
+	const auto changed = publisher_test::read(state);
+	EXPECT_NE(changed, original);
+	EXPECT_EQ(changed, saved());
+	const std::string second = digest;
+	base.incomplete = 1;
+	ASSERT_EQ(checkpoint(), PUBLISHER_OK) << error.message;
+	EXPECT_NE(second, digest);
+	const auto incomplete = publisher_test::read(state);
+	EXPECT_EQ(incomplete, saved());
+}
+
 TEST_F(LauncherState, LargeInventoryPreservesOrderAndRejectsBadMetadata)
 {
 	const size_t count = 4099;
