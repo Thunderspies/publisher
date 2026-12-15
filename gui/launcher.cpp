@@ -1,6 +1,7 @@
 #include "launcher.h"
 #include "defaults.h"
 #include "launcher_actions.h"
+#include "launcher_menu.h"
 #include "renderer.h"
 #include "../launcher/catalog.h"
 #include "../src/internal.h"
@@ -10,7 +11,10 @@
 #endif
 
 enum catalog_task { CATALOG_READ, CATALOG_NAME, CATALOG_ICON };
-enum install_task { INSTALL_READ, INSTALL_UPDATE, INSTALL_PLAY };
+enum install_task {
+	INSTALL_READ, INSTALL_UPDATE, INSTALL_REPAIR, INSTALL_DISCARD,
+	INSTALL_PLAY
+};
 
 struct launcher_task {
 	SDL_Thread *thread;
@@ -42,6 +46,7 @@ struct install_work {
 	bool used_cache;
 	pl_play_record result;
 	bool result_valid;
+	bool pending;
 };
 
 #ifdef PUBLISHER_LAUNCHER_SELF_UPDATE
@@ -52,6 +57,7 @@ enum self_update_stage {
 struct self_update_work {
 	launcher_task task;
 	self_update_stage stage;
+	bool manual;
 	launcher_self_update release;
 	launcher_update_file update_file;
 };
@@ -71,6 +77,11 @@ struct launcher_window {
 	launcher_settings settings;
 	launcher_settings draft;
 	char *preferences;
+	char *about_path;
+	bool about;
+	bool dismiss_about;
+	bool refresh_key;
+	bool pending;
 	char index[LAUNCHER_SETTING_CAPACITY];
 	char path[LAUNCHER_SETTING_CAPACITY];
 	char arguments[LAUNCHER_SETTING_CAPACITY];
@@ -207,18 +218,24 @@ static int SDLCALL use_installation(void *state)
 {
 	auto *work = (install_work *)state;
 	launcher_task *task = &work->task;
-	if (work->kind == INSTALL_UPDATE)
+	if (work->kind == INSTALL_UPDATE || work->kind == INSTALL_REPAIR) {
 		launcher_update_channel(work->settings, work->alias,
 			work->source, work->display_name, progress, task,
-			&task->error, work->cached, &work->used_cache);
-	else if (work->kind == INSTALL_PLAY)
+			&task->error, work->cached, &work->used_cache,
+			work->kind == INSTALL_REPAIR);
+	} else if (work->kind == INSTALL_DISCARD) {
+		pl_options options = {};
+		options.install = work->settings->install_path;
+		pl_discard_pending(&options, &task->error);
+	} else if (work->kind == INSTALL_PLAY) {
 		launcher_play_installed(work->settings, work->expected,
 			progress, task, &task->error);
+	}
 	publisher_error read_error = {};
 	if (!SDL_GetAtomicInt(&task->cancelled)) {
 		const char *path = work->settings->install_path;
 		publisher_status status = pl_read_play(path, &work->result,
-			&read_error);
+			&read_error, &work->pending);
 		work->result_valid = status == PUBLISHER_OK ||
 			status == PUBLISHER_NOT_FOUND;
 		if (task->error.status == PUBLISHER_OK &&
@@ -492,11 +509,13 @@ static void poll_workers(launcher_window *app)
 	if (completed(&install->task)) {
 		if (!SDL_GetAtomicInt(&install->task.cancelled)) {
 			app->install_error = install->task.error;
+			app->pending = install->pending;
 			if (install->result_valid) {
 				bool success = install->task.error.status ==
 					PUBLISHER_OK;
 				bool updated = success &&
-					install->kind == INSTALL_UPDATE;
+					(install->kind == INSTALL_UPDATE ||
+					 install->kind == INSTALL_REPAIR);
 				if (install->kind != INSTALL_PLAY)
 					app->installed_from_cache = updated &&
 						install->used_cache;
@@ -524,7 +543,7 @@ static void start_install(launcher_window *app, install_task kind, size_t row)
 	work->kind = kind;
 	work->settings = &app->settings;
 	work->expected = &app->installed;
-	if (kind == INSTALL_UPDATE) {
+	if (kind == INSTALL_UPDATE || kind == INSTALL_REPAIR) {
 		const pl_index_entry *entry = &app->catalog.index.channels[row];
 		work->cached = app->cached_catalog;
 		work->source = px_strdup(work->cached ? entry->source_digest :
@@ -616,6 +635,7 @@ static void save_options(launcher_window *app)
 	app->install_error = {};
 	close_options(app);
 	if (changed_path) {
+		app->pending = false;
 		app->installed_from_cache = false;
 		pl_play_record_free(&app->installed);
 		start_install(app, INSTALL_READ, 0);
@@ -737,21 +757,20 @@ static bool draw_channel_row(launcher_window *app, float row,
 	return chosen && !selected;
 }
 
-static size_t draw_channels(launcher_window *app, float height)
+static void draw_channels(launcher_window *app, float height)
 {
 	struct nk_context *ctx = &app->render.context;
 	float row = 44 * app->render.scale;
-	size_t selected = SIZE_MAX;
 	bool offline = app->installed.channel && app->installed_row == SIZE_MAX;
 	size_t count = app->catalog.index.channel_count + offline;
 	float scrollbar_height;
 	if (!launcher_list_begin(ctx, "Channels", height, row,
 		count ? count : 1, &scrollbar_height))
-		return selected;
+		return;
 	if (!app->catalog.index.channel_count && !offline) {
 		const char *empty = app->settings.index_count
 			? "No channels to display."
-			: "Add an index in Options to see channels.";
+			: "Add an index in Options > Preferences.";
 		nk_layout_row_dynamic(ctx, row, 1);
 		nk_label(ctx, empty, NK_TEXT_CENTERED);
 	}
@@ -769,10 +788,7 @@ static size_t draw_channels(launcher_window *app, float height)
 				sizeof(app->selected));
 			app->offline_selected = false;
 			app->selected_explicitly = true;
-			picked = true;
 		}
-		if (picked)
-			selected = i;
 	}
 	const char *installed = app->installed.display_name
 		? app->installed.display_name : app->installed.channel;
@@ -780,10 +796,8 @@ static size_t draw_channels(launcher_window *app, float height)
 		app->offline_selected, true)) {
 		app->offline_selected = true;
 		app->selected_explicitly = true;
-		selected = SIZE_MAX;
 	}
 	launcher_list_end(ctx, scrollbar_height);
-	return selected;
 }
 
 static const publisher_error *current_error(const launcher_window *app)
@@ -811,6 +825,9 @@ static const char *current_operation(const launcher_window *app)
 	if (app->closing)
 		return "Closing";
 #ifdef PUBLISHER_LAUNCHER_SELF_UPDATE
+	if (app->self_update.manual && !updating_launcher(app) &&
+	    working(&app->self_update.task))
+		return "Checking for launcher updates";
 	if (app->self_update.stage == SELF_UPDATE_DOWNLOAD)
 		return "Downloading launcher update";
 	if (app->self_update.stage == SELF_UPDATE_READY)
@@ -822,6 +839,10 @@ static const char *current_operation(const launcher_window *app)
 			return "Checking installation";
 		case INSTALL_UPDATE:
 			return "Updating";
+		case INSTALL_REPAIR:
+			return "Repairing installation";
+		case INSTALL_DISCARD:
+			return "Discarding pending update";
 		case INSTALL_PLAY:
 			return "Verifying and starting game";
 		}
@@ -900,8 +921,11 @@ static bool refresh_button(launcher_window *app, bool enabled,
 
 static const char *main_status_hint(const launcher_window *app, bool has_path)
 {
+	if (app->pending)
+		return "Pending update. Resume with Update or use Game > "
+			"Discard pending update.";
 	if (!has_path && *app->selected && !app->offline_selected)
-		return "Set an install path in Options";
+		return "Set an install path in Options > Preferences";
 	if (app->installed.channel && !app->installed.has_entrypoint &&
 	    (app->offline_selected || (app->installed_row != SIZE_MAX &&
 	     !strcmp(app->selected, app->installed.channel))))
@@ -910,11 +934,47 @@ static const char *main_status_hint(const launcher_window *app, bool has_path)
 		nullptr;
 }
 
-static void draw_main(launcher_window *app, float height, float row)
+static launcher_controls controls_for(const launcher_window *app)
+{
+	launcher_controls controls = {};
+	controls.selected = SIZE_MAX;
+	const auto &index = app->catalog.index;
+	for (size_t i = 0; !app->offline_selected && i < index.channel_count;
+	     ++i) {
+		if (!strcmp(index.channels[i].name, app->selected)) {
+			controls.selected = i;
+			break;
+		}
+	}
+	bool idle = !app->closing && !app->options &&
+		!working(&app->install.task) && !updating_launcher(app);
+	bool installed = app->installed.channel && (app->offline_selected ||
+		(controls.selected != SIZE_MAX &&
+		 controls.selected == app->installed_row));
+	controls.game_folder = *text(app->settings.install_path);
+	controls.refresh = idle && (!working(&app->fetch.task) ||
+		app->fetch.kind != CATALOG_READ);
+	controls.play = idle && installed && app->installed.has_entrypoint;
+	controls.cached = app->cached_catalog;
+	controls.update = idle && controls.game_folder &&
+		controls.selected != SIZE_MAX &&
+		(!controls.cached || !installed);
+	controls.repair = controls.update && installed && !controls.cached;
+	controls.discard = idle && app->pending;
+	controls.preferences = idle;
+#ifdef PUBLISHER_LAUNCHER_SELF_UPDATE
+	controls.check = idle && !app->self_update.manual;
+#else
+	controls.check = idle;
+#endif
+	return controls;
+}
+
+static launcher_command draw_main(launcher_window *app, float height, float row,
+	const launcher_controls &controls)
 {
 	struct nk_context *ctx = &app->render.context;
-	bool busy = working(&app->install.task) || app->closing ||
-		updating_launcher(app);
+	launcher_command action = LAUNCHER_NONE;
 	float scale = app->render.scale;
 	float action_row = 54 * scale;
 	bool has_path = *text(app->settings.install_path);
@@ -923,13 +983,10 @@ static void draw_main(launcher_window *app, float height, float row)
 	float status_row = row + 10 * scale;
 	struct nk_vec2 spacing = ctx->style.window.spacing;
 	float status_space = show_status ? status_row + spacing.y : 0;
-	size_t selected = draw_channels(app, SDL_max(row,
+	draw_channels(app, SDL_max(row,
 		height - action_row - status_space - 18 * scale));
 	if (show_status)
 		draw_status(app, status_row, hint);
-	bool installed = app->installed.channel && (app->offline_selected ||
-		(selected != SIZE_MAX && selected == app->installed_row));
-	bool has_entrypoint = installed && app->installed.has_entrypoint;
 	spacing.x = 8 * scale;
 	bool spaced = nk_style_push_vec2(ctx, &ctx->style.window.spacing,
 		spacing);
@@ -938,35 +995,24 @@ static void draw_main(launcher_window *app, float height, float row)
 	nk_layout_row_template_push_static(ctx, action_row);
 	nk_layout_row_template_push_dynamic(ctx);
 	nk_layout_row_template_push_dynamic(ctx);
-	nk_layout_row_template_push_static(ctx, 96 * scale);
 	nk_layout_row_template_push_static(ctx, 4 * scale);
 	nk_layout_row_template_end(ctx);
 	nk_spacing(ctx, 1);
-	bool loading_catalog = working(&app->fetch.task) &&
-		app->fetch.kind == CATALOG_READ;
-	bool can_refresh = !app->closing && !loading_catalog &&
-		!updating_launcher(app);
-	if (refresh_button(app, can_refresh, status_space)) {
-		refresh_catalog(app);
-		if (!busy)
-			start_install(app, INSTALL_READ, 0);
-		busy = working(&app->install.task) || app->closing;
-	}
+	if (refresh_button(app, controls.refresh, status_space))
+		action = LAUNCHER_REFRESH;
 	if (app->render.bold_font)
 		nk_style_push_font(ctx, &app->render.bold_font->handle);
-	const char *action = app->cached_catalog ? "Switch" : "Update";
-	if (button(ctx, action, !busy && selected != SIZE_MAX && has_path &&
-	    (!app->cached_catalog || !installed)))
-		start_install(app, INSTALL_UPDATE, selected);
-	if (button(ctx, "Play", !busy && has_entrypoint))
-		start_install(app, INSTALL_PLAY, 0);
+	const char *label = controls.cached ? "Switch" : "Update";
+	if (button(ctx, label, controls.update))
+		action = LAUNCHER_UPDATE;
+	if (button(ctx, "Play", controls.play))
+		action = LAUNCHER_PLAY;
 	if (app->render.bold_font)
 		nk_style_pop_font(ctx);
-	if (button(ctx, "Options", !busy))
-		open_options(app);
 	nk_spacing(ctx, 1);
 	if (spaced)
 		nk_style_pop_vec2(ctx);
+	return action;
 }
 
 static void option_field(struct nk_context *ctx, float row,
@@ -1055,6 +1101,8 @@ static void draw_options(launcher_window *app, float height, float row)
 		save_options(app);
 }
 
+static void dispatch(launcher_window *app, launcher_command action, size_t row);
+
 static void draw_window(launcher_window *app)
 {
 	struct nk_context *ctx = &app->render.context;
@@ -1062,13 +1110,31 @@ static void draw_window(launcher_window *app)
 	SDL_GetRenderOutputSize(app->render.renderer, &width, &height);
 	float row = 32 * app->render.scale;
 	struct nk_rect bounds = nk_rect(0, 0, (float)width, (float)height);
+	auto controls = controls_for(app);
+	auto action = LAUNCHER_NONE;
 	if (nk_begin(ctx, "Launcher", bounds, NK_WINDOW_NO_SCROLLBAR)) {
+		action = launcher_menu(&app->render, row, controls);
+		float remaining = height - row - ctx->style.window.spacing.y;
 		if (app->options)
-			draw_options(app, height, row);
-		else
-			draw_main(app, height, row);
+			draw_options(app, remaining, row);
+		else {
+			auto button = draw_main(app, remaining, row, controls);
+			if (action == LAUNCHER_NONE)
+				action = button;
+		}
+		if (app->about) {
+			app->about = launcher_about(&app->render,
+				app->dismiss_about);
+			action = LAUNCHER_NONE;
+		} else if (app->refresh_key && controls.refresh) {
+			action = LAUNCHER_REFRESH;
+		}
+		app->dismiss_about = false;
 	}
 	nk_end(ctx);
+	app->refresh_key = false;
+	if (!app->closing)
+		dispatch(app, action, controls.selected);
 }
 
 static void request_close(launcher_window *app)
@@ -1109,6 +1175,22 @@ static void show_launcher_update_error(launcher_window *app)
 		error.message, app->render.window);
 }
 
+static void check_for_updates(launcher_window *app, bool manual)
+{
+	auto *work = &app->self_update;
+	if (working(&work->task)) {
+		work->manual = manual;
+		return;
+	}
+	clear_self_update(work);
+	work->manual = manual;
+	work->task.thread = SDL_CreateThread(update_launcher,
+		"launcher update check", work);
+	if (!work->task.thread)
+		px_fail(&work->task.error, PUBLISHER_IO,
+			"Cannot start the launcher update check.");
+}
+
 static void poll_self_update(launcher_window *app)
 {
 	self_update_work *work = &app->self_update;
@@ -1136,10 +1218,22 @@ static void poll_self_update(launcher_window *app)
 			show_launcher_update_error(app);
 		return;
 	}
-	if (work->task.error.status != PUBLISHER_OK ||
-	    !*work->release.version || app->options ||
-	    working(&app->install.task))
+	if (app->options || app->about || working(&app->install.task))
 		return;
+	if (work->task.error.status != PUBLISHER_OK) {
+		if (work->manual)
+			show_launcher_update_error(app);
+		return;
+	}
+	if (!*work->release.version) {
+		if (work->manual) {
+			work->manual = false;
+			SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION,
+				"Launcher updates", "No newer release found.",
+				app->render.window);
+		}
+		return;
+	}
 	if (!confirm_launcher_update(app, work->release.version)) {
 		clear_self_update(work);
 		return;
@@ -1156,6 +1250,73 @@ static void poll_self_update(launcher_window *app)
 }
 #endif
 
+static bool confirm_discard(launcher_window *app)
+{
+	const SDL_MessageBoxButtonData buttons[] = {
+		{0, 1, "Discard"},
+		{SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT |
+			SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 0, "Cancel"}
+	};
+	const SDL_MessageBoxData dialog = {SDL_MESSAGEBOX_WARNING,
+		app->render.window, "Discard pending update?",
+		"Discard staged files for this installation? You may need "
+		"to run Update and download files again before playing.",
+		SDL_arraysize(buttons), buttons, nullptr};
+	int choice = 0;
+	return SDL_ShowMessageBox(&dialog, &choice) && choice == 1;
+}
+
+static void dispatch(launcher_window *app, launcher_command action, size_t row)
+{
+	switch (action) {
+	case LAUNCHER_NONE:
+		break;
+	case LAUNCHER_REFRESH:
+		refresh_catalog(app);
+		start_install(app, INSTALL_READ, 0);
+		break;
+	case LAUNCHER_GAME_FOLDER:
+		launcher_open_folder(&app->render, app->settings.install_path);
+		break;
+	case LAUNCHER_SETTINGS_FOLDER: {
+		char *path = SDL_GetPrefPath(nullptr, "Publisher");
+		launcher_open_folder(&app->render, path);
+		SDL_free(path);
+		break;
+	}
+	case LAUNCHER_EXIT:
+		request_close(app);
+		break;
+	case LAUNCHER_PLAY:
+		start_install(app, INSTALL_PLAY, 0);
+		break;
+	case LAUNCHER_UPDATE:
+		start_install(app, INSTALL_UPDATE, row);
+		break;
+	case LAUNCHER_REPAIR:
+		start_install(app, INSTALL_REPAIR, row);
+		break;
+	case LAUNCHER_DISCARD:
+		if (confirm_discard(app))
+			start_install(app, INSTALL_DISCARD, 0);
+		break;
+	case LAUNCHER_PREFERENCES:
+		open_options(app);
+		break;
+	case LAUNCHER_ABOUT:
+		app->about = true;
+		break;
+#ifdef PUBLISHER_LAUNCHER_SELF_UPDATE
+	case LAUNCHER_CHECK:
+		check_for_updates(app, true);
+		break;
+#endif
+	default:
+		launcher_open_link(&app->render, action);
+		break;
+	}
+}
+
 static void process_input(launcher_window *app)
 {
 	SDL_Event event;
@@ -1166,6 +1327,12 @@ static void process_input(launcher_window *app)
 		if (event.type == SDL_EVENT_QUIT ||
 			event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
 			request_close(app);
+		if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat &&
+		    event.key.key == SDLK_F5)
+			app->refresh_key = true;
+		if (app->about && event.type == SDL_EVENT_KEY_DOWN &&
+		    event.key.key == SDLK_ESCAPE)
+			app->dismiss_about = true;
 		if (!app->closing)
 			publisher_gui_renderer_event(&app->render, &event);
 		received = SDL_PollEvent(&event);
@@ -1185,6 +1352,7 @@ static void clear_window(launcher_window *app)
 	launcher_settings_clear(&app->draft);
 	pl_play_record_free(&app->installed);
 	free(app->preferences);
+	free(app->about_path);
 	publisher_gui_renderer_close(&app->render);
 	free(app);
 }
@@ -1207,8 +1375,13 @@ int publisher_launcher_gui_run(void)
 		clear_window(app);
 		return 1;
 	}
-	publisher_status status = launcher_settings_default_path(
-		&app->preferences, &app->install_error);
+	launcher_preferences_path("launcher-about-version", &app->about_path,
+		nullptr);
+	app->about = launcher_about_due(app->about_path,
+		PUBLISHER_LAUNCHER_VERSION);
+	publisher_status status = launcher_preferences_path(
+		"launcher-settings.json", &app->preferences,
+		&app->install_error);
 	if (status == PUBLISHER_OK)
 		status = launcher_settings_load_or_default(app->preferences,
 			PUBLISHER_LAUNCHER_DEFAULT_INDEX_URL, &app->settings,
@@ -1220,9 +1393,9 @@ int publisher_launcher_gui_run(void)
 		start_install(app, INSTALL_READ, 0);
 	}
 #ifdef PUBLISHER_LAUNCHER_SELF_UPDATE
-	app->self_update.task.thread = SDL_CreateThread(update_launcher,
-		"launcher update check", &app->self_update);
+	check_for_updates(app, false);
 #endif
+	bool remember = app->about && app->about_path;
 	int result = 0;
 	for (;;) {
 		process_input(app);
@@ -1238,6 +1411,13 @@ int publisher_launcher_gui_run(void)
 				app->render.error);
 			result = 1;
 			break;
+		}
+		if (remember) {
+			publisher_error error = {};
+			if (launcher_about_seen(app->about_path,
+			    PUBLISHER_LAUNCHER_VERSION, &error) != PUBLISHER_OK)
+				SDL_Log("%s", error.message);
+			remember = false;
 		}
 	}
 	clear_window(app);

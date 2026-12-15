@@ -6084,7 +6084,8 @@ publisher_status pl_read_retained_channels(const char *install,
 }
 
 static publisher_status load_play_installation(install_context *context,
-	pl_play_record *out, publisher_error *error)
+	pl_play_record *out, publisher_error *error,
+	bool *has_pending = nullptr)
 {
 	publisher_status status = open_installation_handles(context, 0, error);
 	const char *pending[] = {"transaction", "transaction.next",
@@ -6095,8 +6096,11 @@ static publisher_status load_play_installation(install_context *context,
 		int kind = 0;
 		status = pl_fs_stat(context->private_fs, path, &kind, NULL,
 			error);
-		if (status == PUBLISHER_OK && kind)
+		if (status == PUBLISHER_OK && kind) {
+			if (has_pending)
+				*has_pending = true;
 			status = PUBLISHER_NOT_FOUND;
+		}
 	}
 	char generation[256];
 	if (status == PUBLISHER_OK)
@@ -6120,9 +6124,11 @@ static publisher_status load_play_installation(install_context *context,
 }
 
 publisher_status pl_read_play(const char *install, pl_play_record *out,
-	publisher_error *error)
+	publisher_error *error, bool *pending)
 {
 	px_clear(error);
+	if (pending)
+		*pending = false;
 	if (out)
 		*out = {};
 	if (!install || !*install || !out)
@@ -6132,7 +6138,7 @@ publisher_status pl_read_play(const char *install, pl_play_record *out,
 	options.install = install;
 	install_context context{};
 	context.options = &options;
-	publisher_status status = load_play_installation(&context, out, error);
+	auto status = load_play_installation(&context, out, error, pending);
 	context_free(&context);
 	return status;
 }

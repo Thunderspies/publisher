@@ -1,6 +1,7 @@
 #include "../../gui/launcher_settings.h"
 #include "../support.hpp"
 #include "../../gui/launcher.h"
+#include "../../gui/launcher_menu.h"
 #include "../../gui/renderer.h"
 #include "../../launcher/catalog.h"
 
@@ -160,7 +161,7 @@ TEST(LauncherPresentation, SchedulesOnlyPositiveDisplayIntervals)
 	EXPECT_EQ(launcher_display_refresh_due(1234, UINT64_MAX), UINT64_MAX);
 }
 
-class LauncherIcon : public testing::Test {
+class LauncherRenderer : public testing::Test {
 protected:
 	void SetUp() override
 	{
@@ -181,9 +182,74 @@ protected:
 	publisher_gui_renderer renderer = {};
 	SDL_Texture *icon = nullptr;
 	publisher_buffer *bytes = nullptr;
+	launcher_controls controls{};
+	launcher_command selected = LAUNCHER_NONE;
+	bool about = false;
+
+	void frame(int x, int y, bool down)
+	{
+		auto *ctx = &renderer.context;
+		publisher_gui_renderer_begin(&renderer);
+		nk_input_motion(ctx, x, y);
+		nk_input_button(ctx, NK_BUTTON_LEFT, x, y, down);
+		publisher_gui_renderer_end(&renderer);
+		if (nk_begin(ctx, "Launcher", nk_rect(0, 0, 480, 360),
+		    NK_WINDOW_NO_SCROLLBAR)) {
+			auto action = launcher_menu(&renderer, 32, controls);
+			if (action != LAUNCHER_NONE)
+				selected = action;
+			if (about)
+				about = launcher_about(&renderer, false);
+			else if (action == LAUNCHER_ABOUT)
+				about = true;
+		}
+		nk_end(ctx);
+		ASSERT_TRUE(publisher_gui_renderer_draw(&renderer))
+			<< renderer.error;
+	}
+
+	launcher_command click(int x, int y)
+	{
+		selected = LAUNCHER_NONE;
+		frame(x, y, true);
+		frame(x, y, false);
+		return selected;
+	}
 };
 
-TEST_F(LauncherIcon, ProducesADrawablePngTexture)
+TEST_F(LauncherRenderer, MenusDispatchOnlyAvailableActions)
+{
+	controls.refresh = true;
+	controls.preferences = true;
+	frame(0, 0, false);
+	click(25, 18);
+	EXPECT_EQ(click(35, 54), LAUNCHER_REFRESH);
+	click(150, 18);
+	EXPECT_EQ(click(155, 54), LAUNCHER_PREFERENCES);
+	click(86, 18);
+	EXPECT_EQ(click(90, 126), LAUNCHER_NONE);
+	controls.repair = true;
+	EXPECT_EQ(click(90, 126), LAUNCHER_REPAIR);
+	controls.discard = true;
+	click(86, 18);
+	EXPECT_EQ(click(90, 162), LAUNCHER_DISCARD);
+}
+
+TEST_F(LauncherRenderer, HelpMenuReopensAboutAfterDismissal)
+{
+	about = true;
+	frame(0, 0, false);
+	click(430, 334);
+	EXPECT_FALSE(about);
+	click(230, 18);
+	EXPECT_FALSE(about);
+	click(230, 234);
+	EXPECT_TRUE(about);
+	click(430, 334);
+	EXPECT_FALSE(about);
+}
+
+TEST_F(LauncherRenderer, ProducesADrawablePngTexture)
 {
 	publisher_test::TemporaryDirectory directory;
 	auto path = directory.path / "icon.png";

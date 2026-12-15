@@ -40,7 +40,9 @@ target_include_directories(publisher_gui PRIVATE
 	"${CMAKE_CURRENT_BINARY_DIR}")
 
 add_library(publisher_launcher_gui STATIC launcher.cpp launcher_settings.cpp
-	launcher_actions.cpp)
+	launcher_actions.cpp launcher_about.cpp launcher_menu.cpp)
+target_compile_definitions(publisher_launcher_gui PRIVATE
+	PUBLISHER_LAUNCHER_VERSION="${PROJECT_VERSION}")
 target_link_libraries(publisher_launcher_gui PUBLIC launcher_core
 	publisher_gui_render PRIVATE publisher_sqlite)
 target_include_directories(publisher_launcher_gui PRIVATE
@@ -62,8 +64,7 @@ int main() { return 0; }
 		target_link_libraries(publisher_launcher_gui PRIVATE CURL::libcurl
 			advapi32 bcrypt)
 		target_compile_definitions(publisher_launcher_gui PRIVATE
-			PUBLISHER_LAUNCHER_SELF_UPDATE
-			PUBLISHER_LAUNCHER_VERSION="${PROJECT_VERSION}")
+			PUBLISHER_LAUNCHER_SELF_UPDATE)
 	endif()
 endif()
 

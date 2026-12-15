@@ -15,7 +15,7 @@ publisher_status launcher_update_channel(const launcher_settings *settings,
 	const char *alias, const char *observed_source,
 	const char *display_name, publisher_progress_fn progress, void *state,
 	publisher_error *error, bool cached = false,
-	bool *used_cache = nullptr);
+	bool *used_cache = nullptr, bool repair = false);
 
 /* Verify and start the installed release using local state and literal args.
 	* Inputs are borrowed for the call.

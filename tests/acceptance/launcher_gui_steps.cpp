@@ -16,6 +16,11 @@ namespace fs = std::filesystem;
 namespace launcher_gui_acceptance {
 namespace {
 
+struct AboutScenario {
+	publisher_test::TemporaryDirectory directory;
+	std::string path = (directory.path / "about-version").u8string();
+};
+
 struct LauncherGuiScenario {
 	publisher_launcher_test::Fixture fixture;
 	launcher_settings settings{};
@@ -156,6 +161,37 @@ std::string read_value(std::istream &stream)
 	return value;
 }
 
+}
+
+GIVEN("^I have not opened the desktop launcher before$")
+{
+	ScenarioScope<AboutScenario> scenario;
+	ASSERT_FALSE(fs::exists(fs::u8path(scenario->path)));
+}
+
+THEN("^About is due for launcher version \"([^\"]+)\"$")
+{
+	REGEX_PARAM(std::string, version);
+	ScenarioScope<AboutScenario> scenario;
+	EXPECT_TRUE(launcher_about_due(scenario->path.c_str(),
+		version.c_str()));
+}
+
+WHEN("^the launcher shows About for version \"([^\"]+)\"$")
+{
+	REGEX_PARAM(std::string, version);
+	ScenarioScope<AboutScenario> scenario;
+	publisher_error error = {};
+	ASSERT_EQ(launcher_about_seen(scenario->path.c_str(), version.c_str(),
+		&error), PUBLISHER_OK) << error.message;
+}
+
+THEN("^About is skipped on reopening version \"([^\"]+)\"$")
+{
+	REGEX_PARAM(std::string, version);
+	ScenarioScope<AboutScenario> scenario;
+	EXPECT_FALSE(launcher_about_due(scenario->path.c_str(),
+		version.c_str()));
 }
 
 GIVEN("^a desktop launcher with a default index and no saved options$")
@@ -401,6 +437,69 @@ THEN("^the first channel is installed and the game has not started$")
 	EXPECT_TRUE(fs::exists(scenario->fixture.install /
 		scenario->first_game));
 	EXPECT_FALSE(fs::exists(scenario->game_output));
+}
+
+WHEN("^I damage the installed game and repair the first channel$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	publisher_test::write(scenario->fixture.install / scenario->first_game,
+		"damaged");
+	ASSERT_EQ(launcher_update_channel(&scenario->settings, "stable",
+		scenario->first_source.c_str(), "Stable client", nullptr,
+		nullptr, &scenario->error, false, nullptr, true), PUBLISHER_OK)
+		<< scenario->error.message;
+}
+
+THEN("^the original game is restored without starting it$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	scenario->read_installed("stable", "first");
+	auto game = scenario->fixture.install / scenario->first_game;
+	EXPECT_EQ(publisher_test::read(game),
+		publisher_test::read(fs::u8path(scenario->game_fixture)));
+	EXPECT_FALSE(fs::exists(scenario->game_output));
+}
+
+WHEN("^I interrupt the switch to the second channel before activation$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	auto stop = [](const publisher_progress *progress, void *) -> int {
+		return !progress->phase || strcmp(progress->phase, "copy");
+	};
+	ASSERT_EQ(launcher_update_channel(&scenario->settings, "preview",
+		scenario->other_source.c_str(), "Preview client", stop, nullptr,
+		&scenario->error), PUBLISHER_CANCELLED)
+		<< scenario->error.message;
+	bool pending = false;
+	ASSERT_EQ(pl_read_play(scenario->settings.install_path,
+		&scenario->installed, &scenario->error, &pending),
+		PUBLISHER_NOT_FOUND);
+	ASSERT_TRUE(pending);
+}
+
+WHEN("^I discard the pending desktop launcher update$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	pl_options options = {};
+	options.install = scenario->settings.install_path;
+	ASSERT_EQ(pl_discard_pending(&options, &scenario->error), PUBLISHER_OK)
+		<< scenario->error.message;
+}
+
+THEN("^the pending switch is gone and the original files remain$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	bool pending = true;
+	auto status = pl_read_play(scenario->settings.install_path,
+		&scenario->installed, &scenario->error, &pending);
+	ASSERT_TRUE(status == PUBLISHER_OK || status == PUBLISHER_NOT_FOUND)
+		<< scenario->error.message;
+	EXPECT_FALSE(pending);
+	auto game = scenario->fixture.install / scenario->first_game;
+	EXPECT_EQ(publisher_test::read(game),
+		publisher_test::read(fs::u8path(scenario->game_fixture)));
+	EXPECT_FALSE(fs::exists(scenario->fixture.install /
+		scenario->other_game));
 }
 
 WHEN("^the first channel's snapshot changes its executable and launch setup$")

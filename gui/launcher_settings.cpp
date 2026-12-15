@@ -191,7 +191,27 @@ publisher_status launcher_settings_save(const char *path,
 	return status;
 }
 
-publisher_status launcher_settings_default_path(char **out,
+bool launcher_about_due(const char *path, const char *version)
+{
+	publisher_buffer *bytes = nullptr;
+	if (!path || px_read_file(path, 128, nullptr, nullptr, &bytes,
+	    nullptr) != PUBLISHER_OK)
+		return true;
+	size_t length = strlen(version);
+	bool due = publisher_buffer_size(bytes) != length ||
+		memcmp(publisher_buffer_data(bytes), version, length);
+	publisher_buffer_free(&bytes);
+	return due;
+}
+
+publisher_status launcher_about_seen(const char *path, const char *version,
+	publisher_error *error)
+{
+	return px_write(path, version, strlen(version), 1, nullptr, nullptr,
+		error);
+}
+
+publisher_status launcher_preferences_path(const char *name, char **out,
 	publisher_error *error)
 {
 	px_clear(error);
@@ -203,7 +223,7 @@ publisher_status launcher_settings_default_path(char **out,
 	if (!directory)
 		return px_fail(error, PUBLISHER_IO,
 			"Cannot find the launcher preferences directory.");
-	*out = px_join(directory, "launcher-settings.json");
+	*out = px_join(directory, name);
 	SDL_free(directory);
 	return *out ? PUBLISHER_OK : allocation_failed(error);
 }

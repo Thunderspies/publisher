@@ -77,7 +77,7 @@ publisher_status pl_play_source_digest(const char *source, char out[65],
 	publisher_error *error);
 /* Output strings are owned. No matching complete record returns NOT_FOUND. */
 publisher_status pl_read_play(const char *install, pl_play_record *out,
-	publisher_error *error);
+	publisher_error *error, bool *pending = nullptr);
 void pl_play_record_free(pl_play_record *record);
 /* Recheck the expected installation and launch its verified entrypoint. */
 publisher_status pl_play(const char *install, const pl_play_record *expected,

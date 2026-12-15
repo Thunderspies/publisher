@@ -1,5 +1,12 @@
 @gui
 Feature: Play a channel from the desktop launcher
+  Scenario: Show About on first launch and after a launcher update
+    Given I have not opened the desktop launcher before
+    Then About is due for launcher version "1.0.0"
+    When the launcher shows About for version "1.0.0"
+    Then About is skipped on reopening version "1.0.0"
+    And About is due for launcher version "1.1.0"
+
   Scenario: Restore the default index when no subscriptions remain
     Given a desktop launcher with a default index and no saved options
     When I open the desktop launcher
@@ -36,6 +43,21 @@ Feature: Play a channel from the desktop launcher
     When I reopen the desktop launcher while both indexes are unreachable
     And I play the installed desktop launcher channel
     Then the game starts in the installation with the saved literal arguments
+
+  Scenario: Repair a damaged game from the desktop launcher
+    Given two desktop launcher channels with playable releases
+    When I save the desktop launcher options and update the first channel
+    And I damage the installed game and repair the first channel
+    Then the original game is restored without starting it
+
+  Scenario: Discard an interrupted channel switch
+    Given two desktop launcher channels with playable releases
+    When I save the desktop launcher options and update the first channel
+    And I interrupt the switch to the second channel before activation
+    And I discard the pending desktop launcher update
+    Then the pending switch is gone and the original files remain
+    When I update the same desktop launcher channel
+    Then the first channel is installed and the game has not started
 
   Scenario: Update a channel after its existing snapshot is amended
     Given two desktop launcher channels with playable releases

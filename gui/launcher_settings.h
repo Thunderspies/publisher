@@ -25,7 +25,10 @@ publisher_status launcher_settings_default_index(launcher_settings *settings,
 	const char *index, publisher_error *error);
 publisher_status launcher_settings_save(const char *path,
 	const launcher_settings *settings, publisher_error *error);
-publisher_status launcher_settings_default_path(char **out,
+bool launcher_about_due(const char *path, const char *version);
+publisher_status launcher_about_seen(const char *path, const char *version,
+	publisher_error *error);
+publisher_status launcher_preferences_path(const char *name, char **out,
 	publisher_error *error);
 
 /* Copy or edit atomically in memory. Relative local paths become absolute

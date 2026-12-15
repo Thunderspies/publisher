@@ -48,7 +48,8 @@ publisher_status launcher_read_catalog(const launcher_settings *settings,
 publisher_status launcher_update_channel(const launcher_settings *settings,
 	const char *alias, const char *observed_source,
 	const char *display_name, publisher_progress_fn progress, void *state,
-	publisher_error *error, bool cached, bool *used_cache)
+	publisher_error *error, bool cached, bool *used_cache,
+	bool repair)
 {
 	px_clear(error);
 	if (used_cache)
@@ -59,6 +60,7 @@ publisher_status launcher_update_channel(const launcher_settings *settings,
 			"Choose a channel and install path before updating.");
 	pl_options options = {};
 	options.install = settings->install_path;
+	options.repair = repair;
 	options.progress = progress;
 	options.state = state;
 	options.source_kind = PL_SOURCE_CHANNEL;

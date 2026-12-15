@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+struct publisher_gui_renderer;
 struct pl_catalog;
 struct pl_play_record;
 struct publisher_buffer;
@@ -13,6 +14,7 @@ struct SDL_Texture;
 
 /* Run the launcher window on the calling main thread. */
 int publisher_launcher_gui_run(void);
+bool launcher_about(publisher_gui_renderer *render, bool dismiss);
 
 /* Presentation helpers borrow parsed catalog and display data. A missing
 	* installed match is SIZE_MAX. A disabled refresh is UINT64_MAX.
