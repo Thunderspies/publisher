@@ -1750,12 +1750,18 @@ struct prepared_reader {
 	pg_hogg_scan *scan;
 	uint32_t slot;
 	uint64_t offset;
+	uint64_t size;
 };
 
 static publisher_status read_prepared(void *opaque, unsigned char *buffer,
 	size_t capacity, size_t *size, publisher_error *error)
 {
 	auto *reader = (prepared_reader *)opaque;
+	/* The scan already validated the stored extent. */
+	if (reader->offset == reader->size) {
+		*size = 0;
+		return PUBLISHER_OK;
+	}
 	pg_error detail = {};
 	auto pg = pg_hogg_scan_read_stored(reader->scan, PG_HOGG_REDO,
 		reader->slot, reader->offset, buffer, capacity, size, &detail);
@@ -1827,7 +1833,7 @@ static publisher_status verify_prepared_entries(pg_hogg_scan *scan,
 		status = check_entry(&entry, (*found)->info, error);
 		if (status != PUBLISHER_OK || (*found)->payload_verified)
 			continue;
-		prepared_reader reader = {scan, row.slot, 0};
+		prepared_reader reader = {scan, row.slot, 0, entry.stored_size};
 		status = px_verify_payload_reader(read_prepared, &reader,
 			(*found)->info, progress, state, error);
 	}
