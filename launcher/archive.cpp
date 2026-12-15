@@ -659,7 +659,7 @@ static publisher_status inspect_target_entry(pg_file *file,
 {
 	publisher_status status = check_entry(entry, expected->info, error);
 	bool bad_payload = false;
-	if (status == PUBLISHER_OK && !expected->payload_verified) {
+	if (status == PUBLISHER_OK && input && !expected->payload_verified) {
 		status = verify_repair_payload(input, file, entry, expected,
 			progress, state, error);
 		if (edits && status == PUBLISHER_INTEGRITY) {
@@ -754,7 +754,8 @@ static publisher_status queue_verification(verify_pool *queue, pg_file **file,
 static publisher_status inspect_archive(pl_fs *fs, const char *path,
 	const pl_archive_file *files, size_t count, pl_archive_edits *edits,
 	bool recover, bool *recovered, publisher_progress_fn progress,
-	void *state, publisher_error *error, size_t jobs, bool repair = false)
+	void *state, publisher_error *error, size_t jobs, bool repair = false,
+	bool metadata_only = false)
 {
 	px_clear(error);
 	if (recovered)
@@ -805,7 +806,8 @@ static publisher_status inspect_archive(pl_fs *fs, const char *path,
 			error);
 	verify_pool queue = {};
 	repair_payloads input = {};
-	load_repair_payloads(&input, view.guard);
+	if (!metadata_only)
+		load_repair_payloads(&input, view.guard);
 	if (status == PUBLISHER_OK && !edits && jobs > 1 &&
 	    jobs <= PL_MAX_JOBS && count >= min_parallel_entries) {
 		size_t unchecked = 0;
@@ -852,7 +854,8 @@ static publisher_status inspect_archive(pl_fs *fs, const char *path,
 							progress, state, error);
 				} else
 					status = inspect_target_entry(file,
-						&entry, expected, edits, &input,
+						&entry, expected, edits,
+						metadata_only ? NULL : &input,
 						progress, state, error);
 			} else if (edits)
 				status = plan_removal(edits, &removal_capacity,
@@ -912,14 +915,14 @@ publisher_status pl_archive_verify(pl_fs *fs, const char *path,
 publisher_status pl_archive_plan_edits(pl_fs *fs, const char *path,
 	const pl_archive_file *files, size_t count, pl_archive_edits *edits,
 	bool recover, bool *recovered, publisher_progress_fn progress,
-	void *state, publisher_error *error, bool repair)
+	void *state, publisher_error *error, bool repair, bool metadata_only)
 {
 	if (!edits || (recover && !recovered))
 		return px_fail(error, PUBLISHER_INVALID,
 			"Missing archive edit plan output");
 	*edits = {};
 	return inspect_archive(fs, path, files, count, edits, recover, recovered,
-		progress, state, error, 1, repair);
+		progress, state, error, 1, repair, metadata_only);
 }
 
 static pg_stored_write_options stored_options(const publisher_file_info *info,

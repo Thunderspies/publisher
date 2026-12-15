@@ -132,7 +132,7 @@ static publisher_status reserve_loose(install_context *context,
 	destination *dest, publisher_error *error);
 #ifdef PL_PIGGLE_SESSION
 static publisher_status reserve_archive(install_context *context,
-	destination *dest, publisher_error *error);
+	destination *dest, bool in_place, publisher_error *error);
 #endif
 
 static int strings_has(const pl_strings *strings, const char *value)
@@ -1932,7 +1932,7 @@ static publisher_status open_session_job(planned_destination *job,
 	for (size_t i = 0; i < job->count; ++i)
 		writes[i] = {job->entries[i].file, job->entries[i].replace};
 	publisher_status status = reserve_archive(job->context, job->target,
-		error);
+		dest->edit != NULL, error);
 	if (status == PUBLISHER_OK) {
 		const auto &op = dest->checkpoint;
 		bool staged = *op.staged;
@@ -3509,7 +3509,7 @@ static publisher_status checkpoint_destination(install_context *context,
 
 #ifdef PL_PIGGLE_SESSION
 static publisher_status reserve_archive(install_context *context,
-	destination *dest, publisher_error *error)
+	destination *dest, bool in_place, publisher_error *error)
 {
 	if (dest->checkpoint.kind == PL_TXN_ARCHIVE)
 		return PUBLISHER_OK;
@@ -3520,7 +3520,7 @@ static publisher_status reserve_archive(install_context *context,
 	op.old_identity = dest->original.identity;
 	archive_observation private_file = {};
 	publisher_status status = PUBLISHER_OK;
-	if (!dest->edit) {
+	if (!in_place) {
 		op.staged = dest->staged;
 		status = pl_archive_session_seed(context->private_fs, op.staged,
 			dest->count, error);
@@ -3794,14 +3794,14 @@ static publisher_status bind_archive_view(pl_fs *fs, const char *key,
 }
 
 static publisher_status prepare_retained_archive(install_context *context,
-	destination *dest, publisher_error *error)
+	destination *dest, bool changed, publisher_error *error)
 {
 	const auto *options = context->options;
 	if (!dest->archive)
 		return PUBLISHER_OK;
 	/* An unchanged, fully scanned archive can still serve its saved
 	 * views. Repair itself never activates a retained view. */
-	if (options->repair && !dest->edit && !context->saved.incomplete) {
+	if (options->repair && !changed && !context->saved.incomplete) {
 		const auto *prior = inventory_destination(context, dest->path);
 		if (prior && same_archive(&prior->file, &dest->original))
 			return PUBLISHER_OK;
@@ -3834,7 +3834,7 @@ static publisher_status prepare_retained_archive(install_context *context,
 				error);
 		return PUBLISHER_OK;
 	}
-	if (!dest->edit || options->repair)
+	if (!changed || options->repair)
 		return PUBLISHER_OK;
 	if (pending) {
 		char staging[1100];
@@ -3889,7 +3889,7 @@ static publisher_status prepare_retained_archive(install_context *context,
 		&available, error);
 	if (status != PUBLISHER_OK || !available)
 		return status;
-	status = reserve_archive(context, dest, error);
+	status = reserve_archive(context, dest, true, error);
 	if (status == PUBLISHER_OK)
 		status = pl_archive_view(context->install, dest->path,
 			context->private_fs, key, PL_VIEW_PREPARE,
@@ -3908,6 +3908,44 @@ static publisher_status prepare_retained_archive(install_context *context,
 	if (status == PUBLISHER_OK)
 		status = px_progress(options->progress, options->state,
 			"archive-view", dest->path, 1, 1, error);
+	return status;
+}
+/* The active table is only needed to establish that an edit is needed.
+ * Once the saved target is prepared, verify its metadata before activation.
+ * A failed prepare must fall back to planning with payload verification. */
+static publisher_status probe_retained_edits(install_context *context,
+	destination *dest, const archive_observation &old,
+	publisher_error *error)
+{
+	if (!context->share_channels || !context->reuse_staged_verification ||
+	    dest->checkpoint.kind || !same_archive(&old, &dest->original))
+		return PUBLISHER_OK;
+	const auto *saved = saved_verification(context, dest->path);
+	if (!saved || !same_archive(saved, &old) ||
+	    !archive_redo_absent(context->install, dest->path))
+		return PUBLISHER_OK;
+	char key[160];
+	auto status = archive_cache_key(context, dest->path, true, "view",
+		key, error);
+	int kind = 0;
+	if (status == PUBLISHER_OK)
+		status = pl_fs_stat(context->private_fs, key, &kind, NULL,
+			error);
+	bool bound = false;
+	if (status == PUBLISHER_OK && kind == 1)
+		status = bind_archive_view(context->private_fs, key, false,
+			&bound, error);
+	if (status != PUBLISHER_OK || !bound)
+		return status;
+
+	pl_archive_edits probe = {};
+	status = pl_archive_plan_edits(context->install, dest->path,
+		dest->files, dest->count, &probe, false, NULL,
+		NULL, NULL, error, false, true);
+	bool changed = probe.write_count || probe.removal_count;
+	pl_archive_edits_free(&probe);
+	if (status == PUBLISHER_OK && changed)
+		status = prepare_retained_archive(context, dest, true, error);
 	return status;
 }
 #endif
@@ -3935,6 +3973,11 @@ static publisher_status plan_archive_update(install_context *context,
 	if (!old.writable || old.links != 1)
 		return verify_destination(context, dest, error);
 
+#ifdef PL_PIGGLE_RETENTION
+	status = probe_retained_edits(context, dest, old, error);
+	if (status != PUBLISHER_OK || dest->check_prepared_view)
+		return status;
+#endif
 	const archive_observation *verified = &old;
 #ifdef PL_PIGGLE_SESSION
 	if (dest->checkpoint_base_verified)
@@ -3999,7 +4042,10 @@ static publisher_status plan_archive_update(install_context *context,
 			}
 			*dest->edit = {old, edits, rebuild};
 #ifdef PL_PIGGLE_RETENTION
-			return prepare_retained_archive(context, dest, error);
+			if (!dest->retain_payloads)
+				return prepare_retained_archive(context, dest,
+					true, error);
+			return PUBLISHER_OK;
 #else
 			return PUBLISHER_OK;
 #endif
@@ -4011,7 +4057,7 @@ static publisher_status plan_archive_update(install_context *context,
 	pl_archive_edits_free(&edits);
 #ifdef PL_PIGGLE_RETENTION
 	if (status == PUBLISHER_OK)
-		status = prepare_retained_archive(context, dest, error);
+		status = prepare_retained_archive(context, dest, false, error);
 #endif
 	return status;
 }
@@ -4416,7 +4462,9 @@ static publisher_status preflight_archive_checkpoints(install_context *context,
 		".piggle-redo"};
 	for (size_t i = 0; i < context->count; ++i) {
 		const auto *dest = &context->destinations[i];
-		if (!dest->direct || !dest->edit)
+		if (!dest->direct || (!dest->edit &&
+		    (dest->checkpoint.kind != PL_TXN_ARCHIVE ||
+		     *dest->checkpoint.staged)))
 			continue;
 		size_t size = strlen(dest->path);
 		for (const char *suffix : suffixes) {
@@ -4674,7 +4722,8 @@ static publisher_status stage_destinations(install_context *context,
 			status = dest->archive ?
 				plan_archive_update(context, dest, error) :
 				verify_destination(context, dest, error);
-			if (status == PUBLISHER_OK && !dest->edit) {
+			if (status == PUBLISHER_OK && !dest->edit &&
+			    !dest->checkpoint.kind) {
 				dest->retained = 1;
 				status = checkpoint_destination(context, dest,
 					error);
