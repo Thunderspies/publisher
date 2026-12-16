@@ -135,12 +135,24 @@ static publisher_status resolve_location(const index_origin *origin,
 	return *out ? PUBLISHER_OK : index_memory(error);
 }
 
+static void free_repositories(const char **roots, size_t count)
+{
+	for (size_t i = 0; i < count; ++i)
+		free((void *)roots[i]);
+	free(roots);
+}
+
+static void free_entry(pl_index_entry *entry)
+{
+	free(entry->name);
+	free(entry->location);
+	free_repositories(entry->repositories, entry->repository_count);
+}
+
 static void free_entries(pl_index_entry *entries, size_t count)
 {
-	for (size_t i = 0; i < count; ++i) {
-		free(entries[i].name);
-		free(entries[i].location);
-	}
+	for (size_t i = 0; i < count; ++i)
+		free_entry(&entries[i]);
 	free(entries);
 }
 
@@ -148,25 +160,23 @@ void pl_index_free(pl_index *index)
 {
 	if (!index)
 		return;
-	for (size_t i = 0; i < index->repository_count; ++i)
-		free((void *)index->repositories[i]);
-	free(index->repositories);
+	free_repositories(index->repositories, index->repository_count);
 	free_entries(index->channels, index->channel_count);
 	free_entries(index->snapshots, index->snapshot_count);
 	*index = {};
 }
 
 static publisher_status read_repositories(yyjson_val *array,
-	const index_origin *origin, pl_index *out, publisher_error *error)
+	const index_origin *origin, const char ***out, size_t *out_count,
+	publisher_error *error)
 {
 	size_t count = yyjson_arr_size(array);
 	if (!count)
 		return PUBLISHER_OK;
-	out->repositories = (const char **)calloc(count,
-		sizeof(*out->repositories));
-	if (!out->repositories)
+	*out = (const char **)calloc(count, sizeof(**out));
+	if (!*out)
 		return index_memory(error);
-	out->repository_count = count;
+	*out_count = count;
 	size_t position, maximum;
 	yyjson_val *value;
 	yyjson_arr_foreach(array, position, maximum, value) {
@@ -175,7 +185,7 @@ static publisher_status read_repositories(yyjson_val *array,
 			&location, error);
 		if (status != PUBLISHER_OK)
 			return status;
-		out->repositories[position] = location;
+		(*out)[position] = location;
 	}
 	return PUBLISHER_OK;
 }
@@ -191,8 +201,8 @@ static int compare_entries(const void *left, const void *right)
 }
 
 static publisher_status read_entries(yyjson_val *object,
-	const index_origin *origin, pl_index_entry **out, size_t *count,
-	publisher_error *error)
+	const index_origin *origin, bool channel, pl_index_entry **out,
+	size_t *count, publisher_error *error)
 {
 	size_t size = yyjson_obj_size(object);
 	if (!size)
@@ -214,8 +224,22 @@ static publisher_status read_entries(yyjson_val *object,
 		entry->name = px_strdup(name);
 		if (!entry->name)
 			return index_memory(error);
-		publisher_status status = resolve_location(origin, value, 0,
+		yyjson_val *source = value;
+		yyjson_val *roots = NULL;
+		if (channel && yyjson_is_obj(value)) {
+			source = yyjson_obj_get(value, "source");
+			roots = yyjson_obj_get(value, "file_repositories");
+			if (!source || yyjson_obj_size(value) != 1u + !!roots ||
+			    (roots && !yyjson_is_arr(roots)))
+				return invalid_index(error,
+					"Invalid channel fields");
+		}
+		publisher_status status = resolve_location(origin, source, 0,
 			&entry->location, error);
+		if (status == PUBLISHER_OK && roots)
+			status = read_repositories(roots, origin,
+				&entry->repositories, &entry->repository_count,
+				error);
 		if (status != PUBLISHER_OK)
 			return status;
 	}
@@ -232,7 +256,7 @@ static publisher_status decode_index(yyjson_val *root,
 	const index_origin *origin, pl_index *out, publisher_error *error)
 {
 	const char *schema = index_text(yyjson_obj_get(root, "schema"));
-	if (!schema || strcmp(schema, "publisher.launcher-index/1"))
+	if (!schema || strcmp(schema, "publisher.launcher-index/2"))
 		return invalid_index(error, "Invalid launcher index schema");
 	yyjson_val *repositories = yyjson_obj_get(root, "file_repositories");
 	yyjson_val *channels = yyjson_obj_get(root, "channels");
@@ -243,13 +267,13 @@ static publisher_status decode_index(yyjson_val *root,
 		(channels && !yyjson_is_obj(channels)) ||
 		(snapshots && !yyjson_is_obj(snapshots)))
 		return invalid_index(error, "Invalid launcher index fields");
-	publisher_status status = read_repositories(repositories, origin, out,
-		error);
+	publisher_status status = read_repositories(repositories, origin,
+		&out->repositories, &out->repository_count, error);
 	if (status == PUBLISHER_OK)
-		status = read_entries(channels, origin, &out->channels,
+		status = read_entries(channels, origin, true, &out->channels,
 			&out->channel_count, error);
 	if (status == PUBLISHER_OK)
-		status = read_entries(snapshots, origin, &out->snapshots,
+		status = read_entries(snapshots, origin, false, &out->snapshots,
 			&out->snapshot_count, error);
 	return status;
 }
@@ -365,8 +389,7 @@ static size_t unique_entries(pl_index_entry *entries, size_t count)
 	size_t used = 0;
 	for (size_t i = 0; i < count; ++i) {
 		if (used && !strcmp(entries[used - 1].name, entries[i].name)) {
-			free(entries[i].name);
-			free(entries[i].location);
+			free_entry(&entries[i]);
 		} else {
 			entries[used++] = entries[i];
 		}
@@ -459,4 +482,37 @@ publisher_status pl_read_indexes(const char *const *locations, size_t count,
 		pl_index_free(&indexes[i]);
 	free(indexes);
 	return status;
+}
+
+publisher_status pl_index_repositories(const pl_index *index,
+	const pl_index_entry *entry, const char *const *explicit_roots,
+	size_t explicit_count, const char ***out, size_t *count,
+	publisher_error *error)
+{
+	const char *const *groups[] = {explicit_roots, entry->repositories,
+		index->repositories};
+	const size_t sizes[] = {explicit_count, entry->repository_count,
+		index->repository_count};
+	*out = NULL;
+	*count = 0;
+	size_t total = 0;
+	for (size_t size : sizes) {
+		if (size > SIZE_MAX / sizeof(**out) - total)
+			return px_fail(error, PUBLISHER_CAPACITY,
+				"Too many selected file repositories");
+		total += size;
+	}
+	if (!total)
+		return PUBLISHER_OK;
+	auto **roots = (const char **)malloc(total * sizeof(**out));
+	if (!roots)
+		return index_memory(error);
+	for (size_t i = 0; i < 3; ++i) {
+		if (sizes[i])
+			memcpy(roots + *count, groups[i],
+				sizes[i] * sizeof(*roots));
+		*count += sizes[i];
+	}
+	*out = roots;
+	return PUBLISHER_OK;
 }

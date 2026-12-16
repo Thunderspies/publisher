@@ -327,7 +327,7 @@ TEST(LauncherIndex, ListsResolvedLocationsWithoutFetchingEntries)
 	const std::string target = "/catalog/current/index.json?index-secret";
 	aliases.redirect("/index", base + target);
 	documents.respond(target, 200, publisher_test::gzip(
-		"{\"schema\":\"publisher.launcher-index/1\","
+		"{\"schema\":\"publisher.launcher-index/2\","
 		"\"file_repositories\":[\"../primary\",\"../mirror/\"],"
 		"\"channels\":{\"play\":\"/channels/live.json?channel-secret\""
 		"},\"snapshots\":{\"pinned\":\"http://"
@@ -386,7 +386,7 @@ TEST(LauncherIndex, KeepsIndexedSnapshotQueryWhenFetching)
 		const std::string path = "/snapshots/first.bin" + query;
 		documents.respond(path, 200, publisher_test::read(snapshot));
 		documents.respond(index, 200,
-			"{\"schema\":\"publisher.launcher-index/1\","
+			"{\"schema\":\"publisher.launcher-index/2\","
 			"\"channels\":{\"pinned\":\"/channels/live.json\"},"
 			"\"snapshots\":{\"pinned\":\".." + path +
 			"#section\"}}");
@@ -410,7 +410,7 @@ TEST(LauncherIndex, IndexedChannelSupportsAnExplicitReleaseRoot)
 	fs::copy_file(fixture.channel(), renamed);
 	auto index = fixture.temporary.path / "index.json";
 	std::ostringstream document;
-	document << "{\"schema\":\"publisher.launcher-index/1\","
+	document << "{\"schema\":\"publisher.launcher-index/2\","
 		"\"file_repositories\":["
 		<< std::quoted(fixture.repository.generic_u8string()) << "],"
 		"\"channels\":{\"live\":"
@@ -443,7 +443,7 @@ TEST(LauncherIndex, ExplicitOfflineSkipsIndexAndOnlineHonorsItsResponse)
 	fixture.channel();
 	publisher_test::HttpServer server(fixture.releases);
 	auto index = server.url + "/index.json";
-	const std::string schema = "{\"schema\":\"publisher.launcher-index/1\"";
+	const std::string schema = "{\"schema\":\"publisher.launcher-index/2\"";
 	server.respond("/index.json", 200, schema +
 		",\"channels\":{\"play\":\"channels/live.json\"}}");
 	auto result = fixture.install_index(index, "--channel", "play");
@@ -497,7 +497,7 @@ TEST(LauncherIndex, PartlyUnavailableIndexSetCannotMaskChannelRebinding)
 	fixture.channel();
 	auto first = fixture.temporary.path / "first.json";
 	auto second = fixture.temporary.path / "second.json";
-	const std::string schema = "{\"schema\":\"publisher.launcher-index/1\"";
+	const std::string schema = "{\"schema\":\"publisher.launcher-index/2\"";
 	publisher_test::write(first, schema +
 		",\"channels\":{\"play\":"
 		"\"Release Repository/channels/live.json\"}}");
@@ -524,7 +524,7 @@ TEST(LauncherIndex, LiveChannelReusesRetainedDescriptorsAndAssets)
 	publisher_test::HttpServer releases(fixture.releases);
 	auto index = releases.url + "/index.json";
 	releases.respond("/index.json", 200,
-		"{\"schema\":\"publisher.launcher-index/1\","
+		"{\"schema\":\"publisher.launcher-index/2\","
 		"\"file_repositories\":[\"" + files.url + "\"],\"channels\":{"
 		"\"one\":\"channels/one.json\","
 		"\"two\":\"channels/two.json\"}}");
@@ -561,7 +561,7 @@ TEST(LauncherIndex, SingleChannelUpdatesAndRepairsKeepOnlyCurrentRelease)
 	Fixture fixture;
 	auto index = fixture.temporary.path / "index.json";
 	publisher_test::write(index,
-		"{\"schema\":\"publisher.launcher-index/1\","
+		"{\"schema\":\"publisher.launcher-index/2\","
 		"\"file_repositories\":[\"File Repository\"],\"channels\":{"
 		"\"one\":\"Release Repository/channels/one.json\"}}");
 	for (const auto *release : {"first", "second"}) {
@@ -612,7 +612,7 @@ TEST(LauncherIndex, EarlierIndexedRepositoryIntegrityFailureStopsInstall)
 	publisher_test::write(corrupt / "versions" /
 		(std::string(info->version) + ".json"), "broken metadata");
 	publisher_test::write(index,
-		"{\"schema\":\"publisher.launcher-index/1\","
+		"{\"schema\":\"publisher.launcher-index/2\","
 		"\"file_repositories\":[\"corrupt\",\"File Repository\"],"
 		"\"snapshots\":{\"pinned\":"
 		"\"Release Repository/snapshots/first.bin\"}}");
@@ -632,20 +632,30 @@ TEST(LauncherIndex, MalformedIndexFailsBeforeCreatingInstallation)
 	const char *const invalid[] = {
 		"{",
 		"{}",
-		"{\"schema\":\"publisher.launcher-index/2\"}",
-		"{\"schema\":\"publisher.launcher-index/1\",\"unknown\":[]}",
-		"{\"schema\":\"publisher.launcher-index/1\",\"channels\":[]}",
-		"{\"schema\":\"publisher.launcher-index/1\","
+		R"({"schema":"publisher.launcher-index/3"})",
+		R"({"schema":"publisher.launcher-index/1"})",
+		R"({"schema":"publisher.launcher-index/2",
+		"channels":{"live":{"file_repositories":["files"]}}})",
+		R"({"schema":"publisher.launcher-index/2",
+		"channels":{"live":{"source":"a","source":"b"}}})",
+		R"({"schema":"publisher.launcher-index/2",
+		"channels":{"live":{"source":"a",
+		"file_repositories":"files"}}})",
+		R"({"schema":"publisher.launcher-index/2",
+		"snapshots":{"first":{"source":"a"}}})",
+		"{\"schema\":\"publisher.launcher-index/2\",\"unknown\":[]}",
+		"{\"schema\":\"publisher.launcher-index/2\",\"channels\":[]}",
+		"{\"schema\":\"publisher.launcher-index/2\","
 		"\"channels\":{},\"channels\":{}}",
-		"{\"schema\":\"publisher.launcher-index/1\","
+		"{\"schema\":\"publisher.launcher-index/2\","
 		"\"snapshots\":{\"name\":\"one.json\",\"name\":\"two.json\"}}",
-		"{\"schema\":\"publisher.launcher-index/1\","
+		"{\"schema\":\"publisher.launcher-index/2\","
 		"\"snapshots\":{\"invalid name\":\"one.json\"}}",
-		"{\"schema\":\"publisher.launcher-index/1\","
+		"{\"schema\":\"publisher.launcher-index/2\","
 		"\"snapshots\":{\"name\":\"one\\u0000.json\"}}",
-		"{\"schema\":\"publisher.launcher-index/1\","
+		"{\"schema\":\"publisher.launcher-index/2\","
 		"\"snapshots\":{\"name\":\"ftp://example.org/one.json\"}}",
-		"{\"schema\":\"publisher.launcher-index/1\","
+		"{\"schema\":\"publisher.launcher-index/2\","
 		"\"file_repositories\":[\"https://example.org/files?token\"]}",
 	};
 	for (const char *document : invalid) {
@@ -674,7 +684,7 @@ TEST(LauncherIndex, MissingSelectionAndMismatchedKindFailBeforeInstall)
 	fixture.publish();
 	auto index = fixture.temporary.path / "index.json";
 	publisher_test::write(index,
-		"{\"schema\":\"publisher.launcher-index/1\","
+		"{\"schema\":\"publisher.launcher-index/2\","
 		"\"channels\":{\"play\":"
 		"\"Release Repository/snapshots/first.bin\"}}");
 	auto missing = fixture.install_index(index.u8string(), "--channel",
@@ -703,12 +713,12 @@ TEST(LauncherIndex, CombinesLocationsAndKeepsFirstMatchingAlias)
 	const std::string remote = documents.url + path;
 	const std::string mirror = documents.url + "/repeated-mirror";
 	publisher_test::write(local,
-		"{\"schema\":\"publisher.launcher-index/1\","
+		"{\"schema\":\"publisher.launcher-index/2\","
 		"\"file_repositories\":[\"first-repo\",\"" + mirror + "\"],"
 		"\"channels\":{\"game\":\"local-channel.json\"},"
 		"\"snapshots\":{\"game\":\"local-snapshot.json\"}}");
 	documents.respond(path, 200,
-		"{\"schema\":\"publisher.launcher-index/1\","
+		"{\"schema\":\"publisher.launcher-index/2\","
 		"\"file_repositories\":[\"../second-repo\",\"" + mirror + "\"],"
 		"\"channels\":{\"game\":\"../remote-channel.json\","
 		"\"extra\":\"unique-channel.json\"},"
@@ -756,7 +766,7 @@ TEST(LauncherIndex, ValidatesLaterIndexBeforeListingOrInstalling)
 	auto first = fixture.temporary.path / "first.json";
 	auto second = fixture.temporary.path / "second.json";
 	publisher_test::write(first,
-		"{\"schema\":\"publisher.launcher-index/1\","
+		"{\"schema\":\"publisher.launcher-index/2\","
 		"\"snapshots\":{\"pinned\":"
 		"\"Release Repository/snapshots/first.bin\"}}");
 	publisher_test::write(second, "{");
@@ -791,8 +801,6 @@ TEST(LauncherIndex, RejectsMixedOrIncompleteCommandForms)
 		{"install", "--index", "index.json", "--channel", "play",
 			"--snapshot", "pinned", "--install", destination},
 		{"install", "--index", "index.json", "--channel", "play",
-			"--file-repository", "files", "--install", destination},
-		{"install", "--index", "index.json", "--channel", "play",
 			"source.json", "--install", destination},
 		{"install", "--index", "index.json", "--snapshot", "pinned",
 			"--release-root", "releases", "--install", destination},
@@ -812,4 +820,62 @@ int main(int argc, char **argv)
 {
 	testing::InitGoogleTest(&argc, argv);
 	return RUN_ALL_TESTS();
+}
+
+TEST(LauncherIndex, SearchesExplicitThenSelectedChannelThenSharedRoots)
+{
+	Fixture fixture;
+	fixture.add("game.exe", "channel executable");
+	fixture.publish();
+	fixture.channel("live");
+	publisher_test::HttpServer unavailable(fixture.temporary.path);
+	unavailable.respond("/bad/catalog.bin", 503, "unavailable");
+	const auto bad = unavailable.url + "/bad";
+	const auto index = fixture.temporary.path / "index.json";
+	const auto later = fixture.temporary.path / "later.json";
+	publisher_test::write(index,
+		"{\"schema\":\"publisher.launcher-index/2\","
+		"\"file_repositories\":[\"" + bad + "\"],\"channels\":{"
+		"\"play\":{\"source\":"
+		"\"Release Repository/channels/live.json\","
+		"\"file_repositories\":[\"missing\",\"File Repository\"]},"
+		"\"other\":{\"source\":"
+		"\"Release Repository/channels/live.json\","
+		"\"file_repositories\":[\"" + bad + "\"]}}}");
+	publisher_test::write(later,
+		"{\"schema\":\"publisher.launcher-index/2\",\"channels\":{"
+		"\"play\":{\"source\":\"ignored\","
+		"\"file_repositories\":[\"" + bad + "\"]}}}");
+	auto listed = fixture.run({"list", index.u8string(), "--json"});
+	ASSERT_EQ(listed.exit_code, 0) << listed.error;
+	EXPECT_NE(listed.output.find("\"play\":{\"source\":"),
+		std::string::npos);
+	auto result = fixture.install_index(index.u8string(), "--channel",
+		"play", {"--index", later.u8string()});
+	ASSERT_EQ(result.exit_code, 0) << result.error;
+	EXPECT_EQ(unavailable.requests(), 0u);
+
+	fixture.install = fixture.temporary.path / "Other Install";
+	result = fixture.install_index(index.u8string(), "--channel",
+		"other", {"--file-repository", fixture.repository.u8string(),
+			"--file-repository", bad});
+	ASSERT_EQ(result.exit_code, 0) << result.error;
+	EXPECT_EQ(unavailable.requests(), 0u);
+
+	fixture.install = fixture.temporary.path / "Failed Install";
+	result = fixture.install_index(index.u8string(), "--channel",
+		"play", {"--file-repository", bad,
+			"--file-repository", fixture.repository.u8string()});
+	EXPECT_EQ(result.exit_code, 1);
+	EXPECT_EQ(unavailable.requests("/bad/catalog.bin"), 1u);
+
+	publisher_test::write(index,
+		R"({"schema":"publisher.launcher-index/2",
+		"file_repositories":["File Repository"],
+		"channels":{"play":{
+		"source":"Release Repository/channels/live.json",
+		"file_repositories":["missing"]}}})");
+	fixture.install = fixture.temporary.path / "Fallback Install";
+	result = fixture.install_index(index.u8string(), "--channel", "play");
+	ASSERT_EQ(result.exit_code, 0) << result.error;
 }

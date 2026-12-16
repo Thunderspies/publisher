@@ -131,6 +131,14 @@ validated release/channel identifiers, and lowercase hexadecimal digests/identif
 in the wire format. Logical Unicode file names are inside documents; they are
 not interpolated into repository resource paths.
 
+The launcher CLI searches explicit `--file-repository` arguments first,
+in order of occurrence. When using indexes, it then searches the winning
+channel entry's repository array, if present, followed by the shared arrays
+in index input order. Each array is searched in its declared order. Retain
+repeated roots. A snapshot selection uses the explicit and shared roots.
+Repository selection comes from consumer configuration rather than release
+or channel documents.
+
 For one resource, try each configured file root in order:
 
 1. Read and validate its `catalog.bin` (128 MiB decoded byte limit), or

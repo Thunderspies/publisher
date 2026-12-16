@@ -659,21 +659,31 @@ for range response rules.
 
 ## 11. Launcher index
 
-An optional index supplies consumer configuration without embedding file
-providers in a release. It is a JSON object with a required `schema` string,
-exactly `publisher.launcher-index/1`, and these optional collections: an
-ordered `file_repositories` array of location strings, a `channels` object
-mapping identifier aliases to channel-document locations and a `snapshots`
-object mapping identifier aliases to snapshot-document locations. Omitted
-collections are empty. Reject duplicate or unknown members, invalid aliases,
-empty locations, and non-string location values.
+An optional index supplies consumer configuration independently of release
+snapshots and channel documents. It is a JSON object with a required
+`schema` string of `publisher.launcher-index/2`. It allows these optional
+collections.
+
+- `file_repositories` is an ordered array of shared file-root location strings.
+- `channels` maps identifier aliases to channel-document location strings.
+  A channel entry can also be an object with a required `source` location string
+  and an optional ordered `file_repositories` array of file-root location
+  strings. These roots apply only when that alias is selected.
+- `snapshots` maps identifier aliases to snapshot-document location strings.
+
+Omitted collections are empty. Reject duplicate or unknown members at every
+level, invalid aliases, empty locations, and non-string location values.
 
 Locations in a native index may be relative to the index's directory, native
 absolute paths or HTTP(S) URLs. In a remote index, resolve HTTP(S) references
-against the final index URL after redirects; native paths and other schemes
-are invalid. HTTP(S) file-root locations are directory URLs with no query
-or fragment. All indexes are read before selecting an entry. Concatenate
-their repository arrays in input order, retaining repetitions; within each
-entry collection the first definition of an alias wins. Channel and snapshot
-aliases have independent namespaces. Fetch a selected channel or snapshot
-according to its declared type. See the [launcher guide](launcher.md#list-and-install-from-indexes).
+against the final index URL after redirects. Native paths and other schemes
+are invalid. HTTP(S) file-root locations are directory URLs without query
+strings or fragments.
+
+Read all indexes before selecting an entry. The first definition of an alias
+wins, including its entire channel-specific repository list. Channel and
+snapshot aliases have independent namespaces. Search channel-specific roots
+in array order before the shared roots. Concatenate shared arrays in index
+input order, preserving each array's order and all repeated roots. The
+launcher CLI prepends any explicit `--file-repository` roots in option order.
+See the [launcher guide](launcher.md#list-and-install-from-indexes).

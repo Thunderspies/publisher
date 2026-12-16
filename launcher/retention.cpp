@@ -277,6 +277,7 @@ static int list_binding(const char *name, int kind, void *opaque)
 			(n + 1) * sizeof(pl_index_entry));
 	if (entries) {
 		index->channels = entries;
+		entries[n] = {};
 		entries[n].name = px_strdup(alias);
 	}
 	if (!entries || !entries[n].name) {
@@ -284,8 +285,6 @@ static int list_binding(const char *name, int kind, void *opaque)
 			"Allocate cached channel listing");
 		return 0;
 	}
-	entries[n].location = NULL;
-	entries[n].index_order = 0;
 	memcpy(entries[n].source_digest, value.source, sizeof(value.source));
 	++index->channel_count;
 	return 1;

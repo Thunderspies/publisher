@@ -22,12 +22,12 @@ TEST_F(LauncherCatalog, ReadsWinningChannelCardsWithoutFetchingSnapshots)
 {
 	server.redirect("/first", "/nested/index.json");
 	server.respond("/nested/index.json", 200,
-		R"({"schema":"publisher.launcher-index/1",
+		R"({"schema":"publisher.launcher-index/2",
 		"file_repositories":["../primary"],
 		"channels":{"live":"channel","missing":"missing?token=secret"},
 		"snapshots":{"preview":"snapshot"}})");
 	server.respond("/second", 200,
-		R"({"schema":"publisher.launcher-index/1",
+		R"({"schema":"publisher.launcher-index/2",
 		"file_repositories":["/mirror"],
 		"channels":{"live":"/shadow","plain":"/plain"}})");
 	server.redirect("/nested/channel", "/channels/stable.json");
@@ -69,7 +69,7 @@ TEST_F(LauncherCatalog, ReadsWinningChannelCardsWithoutFetchingSnapshots)
 
 TEST_F(LauncherCatalog, RejectsFailedIndexMergeAndCancelsCardReads)
 {
-	server.respond("/index", 200, R"({"schema":"publisher.launcher-index/1",
+	server.respond("/index", 200, R"({"schema":"publisher.launcher-index/2",
 		"channels":{"live":"/channel"}})");
 	server.respond("/bad", 200, "{}");
 	const auto index = server.url + "/index";

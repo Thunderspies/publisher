@@ -62,7 +62,7 @@ GIVEN("^I have installed two indexed channels using the default options$")
 	publisher_test::HttpServer files(fixture.repository);
 	scenario->index = releases.url + "/index.json";
 	releases.respond("/index.json", 200,
-		"{\"schema\":\"publisher.launcher-index/1\","
+		"{\"schema\":\"publisher.launcher-index/2\","
 		"\"file_repositories\":[\"" + files.url + "\"],\"channels\":{"
 		"\"one\":\"channels/live.json\","
 		"\"two\":\"channels/other.json\"}}");
@@ -164,7 +164,7 @@ WHEN("^I install the indexed launcher snapshot from a local index$")
 	auto &fixture = scenario->fixture;
 	auto index = fixture.temporary.path / "catalog/index.json";
 	publisher_test::write(index,
-		"{\"schema\":\"publisher.launcher-index/1\","
+		"{\"schema\":\"publisher.launcher-index/2\","
 		"\"file_repositories\":[\"../missing\",\"../File Repository\"],"
 		"\"snapshots\":{\"pinned\":"
 		"\"../Release Repository/snapshots/first.bin\"}}");
@@ -182,7 +182,7 @@ WHEN("^I list and install the indexed launcher channel over HTTP$")
 	const char *path = "/catalog/index.json";
 	documents.redirect(alias, path);
 	documents.respond(path, 200,
-		"{\"schema\":\"publisher.launcher-index/1\","
+		"{\"schema\":\"publisher.launcher-index/2\","
 		"\"file_repositories\":[\"../missing\",\"" + files.url + "\"],"
 		"\"channels\":{\"play\":\"../channels/live.json\"},"
 		"\"snapshots\":{\"pinned\":\"../snapshots/first.bin\"}}");
@@ -213,12 +213,12 @@ WHEN("^I install the first indexed channel using a second index's repository$")
 	auto first = fixture.temporary.path / "catalog/index.json";
 	auto second = fixture.temporary.path / "catalog/extra/index.json";
 	publisher_test::write(first,
-		"{\"schema\":\"publisher.launcher-index/1\","
+		"{\"schema\":\"publisher.launcher-index/2\","
 		"\"file_repositories\":[\"../absent\"],"
 		"\"channels\":{\"play\":"
 		"\"../Release Repository/channels/live.json\"}}");
 	publisher_test::write(second,
-		"{\"schema\":\"publisher.launcher-index/1\","
+		"{\"schema\":\"publisher.launcher-index/2\","
 		"\"file_repositories\":[\"../../File Repository\"],"
 		"\"channels\":{\"play\":\"channels/other.json\"}}");
 	scenario->result = fixture.install_index(first.u8string(),

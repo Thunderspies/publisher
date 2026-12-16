@@ -459,9 +459,10 @@ and object identities.
 The sole file-version schema is `publisher.file-version/1`. Binary snapshots
 and packed catalogs carry version-1 signatures. JSON release manifests and
 channels use `publisher.release/1` and `publisher.channel/1`. Launcher indexes
-use their version-1 JSON schema. Obsolete development
-schemas are unsupported. Private tree, repository inventory, release-workspace,
-and launcher state have distinct identities; incompatible development state is
-rejected without migration. Preserve old authoritative state and create a new
-compatible workspace rather than discarding old drafts. See
+use `publisher.launcher-index/2`, which supports roots for individual
+channels. Obsolete development schemas are unsupported. Private tree,
+repository inventory, release-workspace, and launcher state have distinct
+identities. The publisher rejects incompatible development state. Preserve
+old authoritative state and create a compatible workspace to keep old drafts.
+See
 [Maintainers](maintainers.md).

@@ -64,11 +64,11 @@ struct LauncherGuiScenario {
 		first_source = documents->url + "/channels/stable.json";
 		other_source = documents->url + "/channels/preview.json";
 		documents->respond("/index-first.json", 200,
-			"{\"schema\":\"publisher.launcher-index/1\","
+			"{\"schema\":\"publisher.launcher-index/2\","
 			"\"file_repositories\":[\"" + files->url + "\"],"
 			"\"channels\":{\"stable\":\"channels/stable.json\"}}");
 		documents->respond("/index-other.json", 200,
-			"{\"schema\":\"publisher.launcher-index/1\","
+			"{\"schema\":\"publisher.launcher-index/2\","
 			"\"channels\":{\"stable\":\"channels/shadowed.json\","
 			"\"preview\":\"channels/preview.json\"}}");
 	}
@@ -561,7 +561,7 @@ WHEN("^the index changes the selected channel's location$")
 {
 	ScenarioScope<LauncherGuiScenario> scenario;
 	scenario->documents->respond("/index-first.json", 200,
-		"{\"schema\":\"publisher.launcher-index/1\",\"channels\":{"
+		"{\"schema\":\"publisher.launcher-index/2\",\"channels\":{"
 		"\"stable\":\"channels/preview.json\"}}");
 }
 

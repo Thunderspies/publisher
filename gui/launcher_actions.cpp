@@ -2,6 +2,7 @@
 #include "arguments.h"
 #include "../launcher/catalog.h"
 #include "../src/internal.h"
+#include <stdlib.h>
 
 publisher_status launcher_read_catalog(const launcher_settings *settings,
 	publisher_progress_fn progress, void *state, pl_catalog *out,
@@ -73,6 +74,8 @@ publisher_status launcher_update_channel(const launcher_settings *settings,
 	if (status != PUBLISHER_OK)
 		return status;
 	pl_index index = {};
+	const pl_index_entry *selected = nullptr;
+	const char **repositories = nullptr;
 	char digest[65];
 	publisher_error live = {};
 	if (!cached) {
@@ -84,6 +87,7 @@ publisher_status launcher_update_channel(const launcher_settings *settings,
 			for (size_t i = 0; i < index.channel_count; ++i) {
 				const auto &entry = index.channels[i];
 				if (!strcmp(entry.name, alias)) {
+					selected = &entry;
 					options.source = entry.location;
 					break;
 				}
@@ -107,9 +111,13 @@ publisher_status launcher_update_channel(const launcher_settings *settings,
 		if (cached)
 			options.source = observed_source;
 		else {
-			options.repositories = index.repositories;
-			options.repository_count = index.repository_count;
+			status = pl_index_repositories(&index, selected,
+				nullptr, 0, &repositories,
+				&options.repository_count, error);
+			options.repositories = repositories;
 		}
+	}
+	if (status == PUBLISHER_OK) {
 		pl_result result = {};
 		status = pl_update(&options, alias, display_name, &result,
 			error);
@@ -122,6 +130,7 @@ publisher_status launcher_update_channel(const launcher_settings *settings,
 				*error = live;
 		}
 	}
+	free(repositories);
 	pl_index_free(&index);
 	return status;
 }

@@ -97,7 +97,7 @@ repository root.
 
 ```json
 {
-  "schema": "publisher.launcher-index/1",
+  "schema": "publisher.launcher-index/2",
   "file_repositories": ["docs/examples/repository/files"],
   "channels": {
     "test": "docs/examples/repository/releases/channels/test.json"
@@ -121,12 +121,34 @@ To select the fixed snapshot, use `--snapshot bundled` in place of
 `--channel test`. For a channel outside the conventional `channels/NAME.json`
 layout, add `--release-root ROOT` as in a direct channel install.
 
-Use `publisher.launcher-index/1` as the `schema` value. `file_repositories`
-lists directory roots in lookup order. `channels` and `snapshots` map names to
-document locations. The names follow the [release and channel identifier
+Use `publisher.launcher-index/2` as the `schema` value.
+The top-level `file_repositories` lists shared roots. `channels` and
+`snapshots` map names to document locations. The names follow the
+[release and channel identifier
 rules](repository-format.md#release-and-channel-identifiers) and can differ
 from the document names. An omitted collection is empty. Use unique JSON keys
-and the fields shown in the example.
+and the fields defined in the
+[index format](repository-format.md#11-launcher-index).
+
+A channel entry can supply its source and its own repositories. Put the
+channel's content first and the common base in the shared list.
+
+```json
+{
+  "schema": "publisher.launcher-index/2",
+  "file_repositories": ["i24"],
+  "channels": {
+    "tspy": {
+      "source": "releases/channels/tspy.json",
+      "file_repositories": ["files/tspy"]
+    },
+    "rebirth": {
+      "source": "releases/channels/rebirth.json",
+      "file_repositories": ["files/rebirth"]
+    }
+  }
+}
+```
 
 The index argument accepts an HTTP(S) URL or a native file path. A relative
 index path is relative to the command's working directory. Entries in a local
@@ -137,8 +159,11 @@ URLs without query strings or fragments.
 
 `list` shows resolved entry locations without fetching those destinations. Add
 `--json` for an object with `ok`, `file_repositories`, `channels`, and
-`snapshots` fields. Both output modes omit URL credentials, query strings, and
-fragments. Installation requests use the full resolved locations.
+`snapshots` fields. A channel with its own roots appears as an object with
+`source` and
+`file_repositories` in JSON output. Other entries appear as location strings.
+Both output modes omit URL credentials, query strings, and fragments.
+Installation requests use the full resolved locations.
 
 ### Combine multiple indexes
 
@@ -156,10 +181,15 @@ The order on the command line applies to both forms. The launcher loads every
 index before listing or installing and resolves each index's entries from its
 own location.
 
-The launcher searches file repositories in index order, then in the order
-written in each index. Repeated roots retain their positions. The first
-definition of each channel or snapshot name wins. A channel and a snapshot can
-share a name.
+For install and repair, the launcher searches these lists in order.
+
+1. Any explicit `--file-repository` roots, in the order the flags occur.
+2. The selected channel's roots, in their declared order.
+3. Shared roots, in index input order and then in each index's array order.
+
+Repeated roots retain their positions. The first definition of each channel
+or snapshot name wins, including its repository list. A channel and a
+snapshot can share a name. A direct install uses only the explicit roots.
 
 ## Use the desktop launcher
 

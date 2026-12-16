@@ -100,6 +100,8 @@ struct pl_index_entry {
 	char *location;
 	size_t index_order;
 	char source_digest[65] = {};
+	const char **repositories = NULL;
+	size_t repository_count = 0;
 };
 
 struct pl_index {
@@ -118,6 +120,11 @@ publisher_status pl_read_indexes(const char *const *locations, size_t count,
 	publisher_progress_fn progress, void *state, pl_index *out,
 	publisher_error *error, bool *unavailable = NULL);
 void pl_index_free(pl_index *index);
+/* The caller frees only the returned array. The strings are borrowed. */
+publisher_status pl_index_repositories(const pl_index *index,
+	const pl_index_entry *entry, const char *const *explicit_roots,
+	size_t explicit_count, const char ***out, size_t *count,
+	publisher_error *error);
 publisher_status pl_read_retained_channels(const char *install,
 	const char *const *indexes, size_t count, pl_index *out,
 	publisher_error *error);

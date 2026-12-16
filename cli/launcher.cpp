@@ -18,6 +18,7 @@
 struct launcher_options {
 	pl_options install;
 	const char **repositories;
+	const char **selected_repositories;
 	const char **indexes;
 	size_t index_count;
 	const char *selection;
@@ -73,8 +74,8 @@ static void usage(void)
 		"indexes.\n"
 		"  --file-repository ROOT  Root for file versions, payloads, "
 		"and headers.\n"
-		"                          Repeat in lookup order. Only "
-		"absence allows fallback.\n"
+		"                          Repeat in lookup order before "
+		"index roots.\n"
 		"  --release-root ROOT     Root containing snapshots/ for a "
 		"channel.\n"
 		"                          Defaults to ROOT for "
@@ -217,7 +218,22 @@ static void print_entries(const char *group, const char *label,
 		} else {
 			printf("  %s  ", entries[i].name);
 		}
-		print_location(entries[i].location, json);
+		const auto &entry = entries[i];
+		bool scoped = entry.repository_count != 0;
+		if (json && scoped)
+			fputs("{\"source\":", stdout);
+		print_location(entry.location, json);
+		if (json && scoped)
+			fputs(",\"file_repositories\":[", stdout);
+		for (size_t j = 0; j < entry.repository_count; ++j) {
+			if (json && j)
+				fputc(',', stdout);
+			if (!json)
+				fputs("\n    ", stdout);
+			print_location(entry.repositories[j], json);
+		}
+		if (json && scoped)
+			fputs("]}", stdout);
 		if (!json)
 			fputc('\n', stdout);
 	}
@@ -478,9 +494,9 @@ static int parse(int argc, char **argv, launcher_options *options)
 			return invalid(options, "Indexed install requires "
 				"--channel NAME or --snapshot NAME and "
 				"--install DIR");
-		if (location || options->install.repository_count)
+		if (location)
 			return invalid(options, "Indexed install uses its "
-				"selected source and file repositories");
+				"selected source");
 		if (options->install.release_root &&
 		    options->install.source_kind == PL_SOURCE_SNAPSHOT)
 			return invalid(options, "--release-root requires a "
@@ -536,9 +552,13 @@ static publisher_status select_source(launcher_options *options,
 		if (strcmp(options->selection, entries[i].name))
 			continue;
 		options->install.source = entries[i].location;
-		options->install.repositories = index->repositories;
-		options->install.repository_count = index->repository_count;
-		return PUBLISHER_OK;
+		auto status = pl_index_repositories(index, &entries[i],
+			options->repositories,
+			options->install.repository_count,
+			&options->selected_repositories,
+			&options->install.repository_count, error);
+		options->install.repositories = options->selected_repositories;
+		return status;
 	}
 	error->status = PUBLISHER_NOT_FOUND;
 	snprintf(error->message, sizeof(error->message),
@@ -673,6 +693,7 @@ static int run(int argc, char **argv)
 	cli_progress_clear(&options.display);
 	free(options.indexes);
 	free(options.repositories);
+	free(options.selected_repositories);
 	return result < 0 ? 0 : result;
 }
 
