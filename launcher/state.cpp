@@ -639,8 +639,99 @@ static publisher_status check_inventory(const pl_inventory *inventory,
 	return status;
 }
 
+static const char *record_version(const pl_record *record)
+{
+	return publisher_version_info(record->version)->version;
+}
+
+static pl_record *find_version(pl_record **index, size_t count,
+	const char *version)
+{
+	auto **found = count ? (pl_record **)bsearch(version, index, count,
+		sizeof(*index), [](const void *key, const void *row) {
+			return strcmp((const char *)key,
+				record_version(*(pl_record *const *)row));
+		}) : NULL;
+	return found ? *found : NULL;
+}
+
+static publisher_status restore_checkpoint_records(pl_inventory *out,
+	const pl_inventory *base, const publisher_release_info *release,
+	publisher_error *error)
+{
+	if (out->count > release->entry_count)
+		return invalid_state(error);
+	const size_t limit = SIZE_MAX / sizeof(pl_record *);
+	if (base->count > limit || out->count > limit - base->count ||
+	    release->entry_count > SIZE_MAX / sizeof(pl_record))
+		return px_fail(error, PUBLISHER_CAPACITY,
+			"Launcher checkpoint has too many records");
+	size_t total = base->count + out->count;
+	auto **index = (pl_record **)calloc(total ? total : 1,
+		sizeof(pl_record *));
+	auto *records = (pl_record *)calloc(release->entry_count ?
+		release->entry_count : 1, sizeof(pl_record));
+	if (!index || !records) {
+		free(index);
+		free(records);
+		return px_fail(error, PUBLISHER_MEMORY,
+			"Cannot restore launcher checkpoint records");
+	}
+	auto **added = index + base->count;
+	for (size_t i = 0; i < base->count; ++i)
+		index[i] = base->records + i;
+	for (size_t i = 0; i < out->count; ++i)
+		added[i] = out->records + i;
+	qsort(index, base->count, sizeof(*index), compare_records);
+	qsort(added, out->count, sizeof(*added), compare_records);
+
+	size_t used = 0;
+	publisher_status status = PUBLISHER_OK;
+	for (size_t i = 0; i < release->entry_count; ++i) {
+		const auto &entry = release->entries[i];
+		auto *record = find_version(added, out->count, entry.version);
+		if (record && record_order(entry.version, entry.archive, record)) {
+			status = invalid_state(error);
+			break;
+		}
+		auto *previous = record ? record :
+			find_version(index, base->count, entry.version);
+		if (!previous) {
+			status = invalid_state(error);
+			break;
+		}
+		auto &target = records[i];
+		if (entry.archive && !(target.archive = px_strdup(entry.archive))) {
+			status = px_fail(error, PUBLISHER_MEMORY,
+				"Cannot restore launcher checkpoint placement");
+			break;
+		}
+		target.version = previous->version;
+		target.borrowed_version = !record;
+		if (record)
+			record->borrowed_version = true;
+		used += record != NULL;
+	}
+	if (status == PUBLISHER_OK && used != out->count)
+		status = invalid_state(error);
+	pl_inventory discard = {};
+	discard.records = records;
+	discard.count = release->entry_count;
+	if (status == PUBLISHER_OK) {
+		discard.records = out->records;
+		discard.count = out->count;
+		out->records = records;
+		out->count = release->entry_count;
+	}
+	pl_inventory_free(&discard);
+	free(index);
+	return status;
+}
+
 static publisher_status decode_state(char *bytes, size_t size,
-	const char *identity, pl_inventory *out, publisher_error *error)
+	const char *identity, pl_inventory *out, publisher_error *error,
+	const char *token, publisher_release **pinned,
+	const pl_inventory *base)
 {
 	yyjson_read_err detail = {};
 	yyjson_doc *doc = yyjson_read_opts(bytes, size, YYJSON_READ_INSITU,
@@ -654,28 +745,43 @@ static publisher_status decode_state(char *bytes, size_t size,
 	static const char *const fields[] = {"schema", "identity", "incomplete",
 		"release", "records", "owned", "directories", "attempts",
 		"verified", "bindings"};
+	static const char *const checkpoint_fields[] = {"schema", "identity",
+		"incomplete", "transaction", "records", "owned", "directories",
+		"attempts", "verified", "bindings"};
 	publisher_status status = PUBLISHER_OK;
 	const char *schema = state_text(yyjson_obj_get(root, "schema"));
 	const char *saved_identity = state_text(yyjson_obj_get(root,
 		"identity"));
-	bool bindings = schema && !strcmp(schema, "publisher.launcher/5");
+	bool checkpoint = schema && !strcmp(schema,
+		"publisher.launcher-checkpoint/1");
+	bool bindings = checkpoint ? yyjson_obj_get(root, "bindings") != NULL :
+		schema && !strcmp(schema, "publisher.launcher/5");
 	if (!schema)
 		status = invalid_state(error);
-	else if (!bindings && strcmp(schema, "publisher.launcher/4"))
+	else if (!checkpoint && !bindings &&
+		 strcmp(schema, "publisher.launcher/4"))
 		status = px_fail(error, PUBLISHER_UNSUPPORTED,
 			"Unsupported launcher inventory schema");
-	else if (!state_fields(root, fields, bindings ? 10 : 9) ||
+	else if (!state_fields(root, checkpoint ? checkpoint_fields : fields,
+			 bindings ? 10 : 9) ||
 		!saved_identity ||
 		!yyjson_is_bool(yyjson_obj_get(root, "incomplete")))
 		status = invalid_state(error);
 	else if (strcmp(saved_identity, identity))
 		status = px_fail(error, PUBLISHER_CONFLICT,
 			"Launcher state belongs to a different installation");
+	if (status == PUBLISHER_OK && checkpoint) {
+		const char *saved_token = state_text(yyjson_obj_get(root,
+			"transaction"));
+		if (!token || !pinned || !*pinned || !base ||
+		    !saved_token || strcmp(saved_token, token))
+			status = invalid_state(error);
+	}
 	if (status == PUBLISHER_OK) {
 		out->incomplete = yyjson_get_bool(yyjson_obj_get(root,
 			"incomplete"));
 		yyjson_val *release = yyjson_obj_get(root, "release");
-		if (!yyjson_is_null(release)) {
+		if (!checkpoint && !yyjson_is_null(release)) {
 			char *encoded = NULL;
 			size_t length = 0;
 			status = state_json_bytes(release, &encoded, &length,
@@ -704,14 +810,24 @@ static publisher_status decode_state(char *bytes, size_t size,
 	if (status == PUBLISHER_OK && bindings)
 		status = decode_bindings(yyjson_obj_get(root, "bindings"), out,
 			error);
+	if (status == PUBLISHER_OK && checkpoint) {
+		status = restore_checkpoint_records(out, base,
+			publisher_release_info_get(*pinned), error);
+		if (status == PUBLISHER_OK) {
+			out->release = *pinned;
+			*pinned = NULL;
+		}
+	}
 	if (status == PUBLISHER_OK)
 		status = check_inventory(out, error);
 	yyjson_doc_free(doc);
 	return status;
 }
 
-publisher_status pl_state_load(pl_fs *fs, const char *identity,
-	pl_inventory *out, char generation[256], publisher_error *error)
+static publisher_status load_state(pl_fs *fs, const char *identity,
+	pl_inventory *out, char generation[256], publisher_error *error,
+	const char *token, publisher_release **pinned,
+	const pl_inventory *base)
 {
 	px_clear(error);
 	if (generation)
@@ -726,7 +842,8 @@ publisher_status pl_state_load(pl_fs *fs, const char *identity,
 	auto status = pl_read_private(fs, "state.json", SIZE_MAX - 1,
 		&bytes, &size, generation, error);
 	if (status == PUBLISHER_OK && bytes)
-		status = decode_state(bytes, size, identity, out, error);
+		status = decode_state(bytes, size, identity, out, error, token,
+			pinned, base);
 	free(bytes);
 	if (status != PUBLISHER_OK) {
 		pl_inventory_free(out);
@@ -736,6 +853,20 @@ publisher_status pl_state_load(pl_fs *fs, const char *identity,
 	return status;
 }
 
+publisher_status pl_state_load(pl_fs *fs, const char *identity,
+	pl_inventory *out, char generation[256], publisher_error *error)
+{
+	return load_state(fs, identity, out, generation, error, NULL, NULL,
+		NULL);
+}
+
+publisher_status pl_checkpoint_load(pl_fs *fs, const char *identity,
+	const char *token, publisher_release **pinned,
+	const pl_inventory *base, pl_inventory *out, publisher_error *error)
+{
+	return load_state(fs, identity, out, NULL, error, token, pinned,
+		base);
+}
 publisher_status pl_state_load(pl_fs *fs, const char *identity,
 	pl_inventory *out, publisher_error *error)
 {
@@ -839,24 +970,34 @@ static publisher_status write_record(inventory_output *output,
 	return status;
 }
 
-static publisher_status write_snapshot(inventory_output *output,
-	const pl_inventory *inventory, publisher_error *error)
+static publisher_status write_release_records(inventory_output *output,
+	const pl_inventory *inventory, const char *token,
+	publisher_error *error)
 {
-	auto status = write_bytes(output, ",\"release\":", 11, error);
-	publisher_buffer *release = NULL;
-	if (status == PUBLISHER_OK && inventory->release)
-		status = publisher_release_encode(publisher_release_info_get(
-			inventory->release), &release, error);
-	if (status == PUBLISHER_OK)
-		status = release ? write_bytes(output,
-			(const char *)release->data, release->size - 1, error) :
-			write_bytes(output, "null", 4, error);
-	publisher_buffer_free(&release);
+	publisher_status status = PUBLISHER_OK;
+	if (!token) {
+		status = write_bytes(output, ",\"release\":", 11, error);
+		publisher_buffer *release = NULL;
+		if (status == PUBLISHER_OK && inventory->release)
+			status = publisher_release_encode(
+				publisher_release_info_get(inventory->release),
+				&release, error);
+		if (status == PUBLISHER_OK)
+			status = release ? write_bytes(output,
+				(const char *)release->data, release->size - 1,
+				error) : write_bytes(output, "null", 4, error);
+		publisher_buffer_free(&release);
+	}
 	if (status == PUBLISHER_OK)
 		status = write_bytes(output, ",\"records\":[", 12, error);
-	for (size_t i = 0; status == PUBLISHER_OK && i < inventory->count; ++i)
-		status = write_record(output, &inventory->records[i],
-			i == 0, error);
+	bool first = true;
+	for (size_t i = 0; status == PUBLISHER_OK && i < inventory->count; ++i) {
+		const auto *record = &inventory->records[i];
+		if (token && record->borrowed_version)
+			continue;
+		status = write_record(output, record, first, error);
+		first = false;
+	}
 	if (status == PUBLISHER_OK)
 		status = write_bytes(output, "],", 2, error);
 	return status;
@@ -864,16 +1005,20 @@ static publisher_status write_snapshot(inventory_output *output,
 
 static publisher_status write_inventory(inventory_output *output,
 	const char *identity, const pl_inventory *inventory,
-	bool fixed_snapshot, publisher_error *error)
+	bool fixed_snapshot, const char *token, publisher_error *error)
 {
 	yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
 	yyjson_mut_val *head = doc ? yyjson_mut_obj(doc) : NULL;
-	bool ok = head && yyjson_mut_obj_add_str(doc, head, "schema",
+	const char *schema = token ? "publisher.launcher-checkpoint/1" :
 		inventory->binding_count ? "publisher.launcher/5" :
-			"publisher.launcher/4") &&
+		"publisher.launcher/4";
+	bool ok = head && yyjson_mut_obj_add_str(doc, head, "schema", schema) &&
 		yyjson_mut_obj_add_str(doc, head, "identity", identity) &&
 		yyjson_mut_obj_add_bool(doc, head, "incomplete",
 			inventory->incomplete != 0);
+	if (token)
+		ok = ok && yyjson_mut_obj_add_str(doc, head, "transaction",
+			token);
 	size_t size = 0;
 	char *bytes = ok ? yyjson_mut_val_write(head, 0, &size) : NULL;
 	publisher_status status = bytes ?
@@ -883,12 +1028,12 @@ static publisher_status write_inventory(inventory_output *output,
 	free(bytes);
 	/* A transaction pins the release and resolved records. Only the
 	 * surrounding fields participate in its checkpoint comparison.
-	 * Actual writes always include the entire snapshot. */
+	 * The checkpoint writes only descriptors absent from the base. */
 	if (status == PUBLISHER_OK && (!fixed_snapshot || output->file)) {
-		inventory_output snapshot = *output;
+		inventory_output records = *output;
 		if (fixed_snapshot)
-			snapshot.hash = NULL;
-		status = write_snapshot(&snapshot, inventory, error);
+			records.hash = NULL;
+		status = write_release_records(&records, inventory, token, error);
 	}
 	if (status != PUBLISHER_OK) {
 		yyjson_mut_doc_free(doc);
@@ -968,6 +1113,7 @@ struct inventory_save {
 	const pl_inventory *inventory;
 	char *digest;
 	bool fixed_snapshot;
+	const char *token;
 };
 
 static publisher_status serialize_state(FILE *file, void *state,
@@ -985,7 +1131,8 @@ static publisher_status serialize_state(FILE *file, void *state,
 			"Cannot hash launcher inventory");
 	if (status == PUBLISHER_OK)
 		status = write_inventory(&output, save->identity,
-			save->inventory, save->fixed_snapshot, error);
+			save->inventory, save->fixed_snapshot, save->token,
+			error);
 	if (status == PUBLISHER_OK && output.hash) {
 		unsigned char raw[32];
 		if (mbedtls_sha256_finish(&hash, raw))
@@ -998,9 +1145,9 @@ static publisher_status serialize_state(FILE *file, void *state,
 	return status;
 }
 
-publisher_status pl_state_save(pl_fs *fs, const char *identity,
+static publisher_status save_state(pl_fs *fs, const char *identity,
 	const pl_inventory *inventory, publisher_error *error,
-	char saved_digest[65], bool fixed_snapshot)
+	char saved_digest[65], bool fixed_snapshot, const char *token)
 {
 	px_clear(error);
 	if (!fs || !identity || !*identity || !inventory)
@@ -1011,7 +1158,7 @@ publisher_status pl_state_save(pl_fs *fs, const char *identity,
 		return status;
 	char digest[65];
 	inventory_save save{identity, inventory, saved_digest ? digest : NULL,
-		fixed_snapshot};
+		fixed_snapshot, token};
 	if (saved_digest && *saved_digest) {
 		/* An unchanged checkpoint needs no temporary file. */
 		status = serialize_state(NULL, &save, error);
@@ -1024,6 +1171,22 @@ publisher_status pl_state_save(pl_fs *fs, const char *identity,
 	if (status == PUBLISHER_OK && saved_digest)
 		memcpy(saved_digest, digest, sizeof(digest));
 	return status;
+}
+
+publisher_status pl_state_save(pl_fs *fs, const char *identity,
+	const pl_inventory *inventory, publisher_error *error,
+	char saved_digest[65], bool fixed_snapshot)
+{
+	return save_state(fs, identity, inventory, error, saved_digest,
+		fixed_snapshot, NULL);
+}
+
+publisher_status pl_checkpoint_save(pl_fs *fs, const char *identity,
+	const char *token, const pl_inventory *inventory, char digest[65],
+	publisher_error *error)
+{
+	return save_state(fs, identity, inventory, error, digest, true,
+		token);
 }
 
 enum { PLAY_NAME_LIMIT = 4096, PLAY_RECORD_LIMIT = 32 * 1024 };

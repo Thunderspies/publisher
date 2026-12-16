@@ -51,6 +51,7 @@ void pl_transaction_close(pl_transaction **transaction);
 const publisher_release *pl_transaction_release(
 	const pl_transaction *transaction);
 const char *pl_transaction_snapshot_digest(const pl_transaction *transaction);
+const char *pl_transaction_token(const pl_transaction *transaction);
 /* Transfer the decoded snapshot from a reopened transaction. Begin can
  * omit this copy when its caller already owns the validated release. */
 publisher_release *pl_transaction_take_release(pl_transaction *transaction);

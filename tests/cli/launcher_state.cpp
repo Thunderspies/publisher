@@ -301,6 +301,21 @@ TEST_F(LauncherState, FixedSnapshotTracksMutableCheckpointFields)
 	EXPECT_EQ(incomplete, saved());
 }
 
+TEST_F(LauncherState, LoadsLegacyPendingInventory)
+{
+	populate();
+	ASSERT_FALSE(saved().empty());
+	auto *pinned = base.release;
+	pl_inventory restored{};
+	ASSERT_EQ(pl_checkpoint_load(root, "test-root", "test-transaction",
+		&pinned, &base, &restored, &error), PUBLISHER_OK)
+		<< error.message;
+	EXPECT_EQ(pinned, base.release);
+	EXPECT_STREQ(publisher_release_info_get(restored.release)->name, "base");
+	EXPECT_EQ(restored.count, base.count);
+	pl_inventory_free(&restored);
+}
+
 TEST_F(LauncherState, LargeInventoryPreservesOrderAndRejectsBadMetadata)
 {
 	const size_t count = 4099;

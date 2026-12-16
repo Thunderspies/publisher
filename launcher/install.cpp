@@ -5252,8 +5252,9 @@ static publisher_status save_transaction_target(install_context *context,
 	     PUBLISHER_OK ||
 	     !same_archive(&current, &context->target_saved)))
 		*context->checkpoint_digest = 0;
-	publisher_status status = pl_state_save(fs, context->identity,
-		&context->target, error, context->checkpoint_digest, true);
+	publisher_status status = pl_checkpoint_save(fs, context->identity,
+		pl_transaction_token(context->transaction),
+		&context->target, context->checkpoint_digest, error);
 
 	if (status == PUBLISHER_OK &&
 	    (observe_archive(fs, "state.json", &context->target_saved, NULL) !=
@@ -5601,7 +5602,8 @@ static publisher_status activate(
 	if (status == PUBLISHER_OK)
 		status = record_verified_destinations(context, error);
 	if (status == PUBLISHER_OK)
-		status = save_transaction_target(context, error);
+		status = pl_state_save(pl_transaction_target(context->transaction),
+			context->identity, &context->target, error);
 	if (status == PUBLISHER_OK)
 		status = pl_transaction_complete(&context->transaction, error);
 	return status;
@@ -5764,25 +5766,27 @@ static publisher_status read_install_target(install_context *context,
 	/* A concurrent installation may have created a transaction after the
 		* initial no-create probe. Its pinned target wins. */
 	publisher_release_free(&context->target.release);
-	publisher_status status = pl_state_load(pl_transaction_target(
-		context->transaction), context->identity, &context->target,
-		error);
-	if (status != PUBLISHER_OK)
-		return status;
-	if (context->target.release) {
-		auto *pinned = pl_transaction_take_release(
-			context->transaction);
+	auto *pinned = pl_transaction_take_release(context->transaction);
+	publisher_status status = pl_checkpoint_load(pl_transaction_target(
+		context->transaction), context->identity,
+		pl_transaction_token(context->transaction), &pinned,
+		&context->saved, &context->target, error);
+	if (status != PUBLISHER_OK || context->target.release) {
+		bool full_inventory = pinned != NULL;
 		publisher_release_free(&pinned);
-		status = pl_transaction_verify_release(context->transaction,
-			context->target.release, error);
+		if (status == PUBLISHER_OK && full_inventory)
+			status = pl_transaction_verify_release(
+				context->transaction, context->target.release,
+				error);
 		context->target_resolved = status == PUBLISHER_OK;
 		return status;
 	}
-	if (pl_transaction_committed(context->transaction))
+	if (pl_transaction_committed(context->transaction)) {
+		publisher_release_free(&pinned);
 		return px_fail(error, PUBLISHER_INTEGRITY,
 			"Committed update has no target inventory");
-	context->target.release =
-		pl_transaction_take_release(context->transaction);
+	}
+	context->target.release = pinned;
 	return PUBLISHER_OK;
 }
 

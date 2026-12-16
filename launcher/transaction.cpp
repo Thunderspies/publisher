@@ -783,6 +783,11 @@ const char *pl_transaction_snapshot_digest(const pl_transaction *transaction)
 	return transaction->snapshot_hash;
 }
 
+const char *pl_transaction_token(const pl_transaction *transaction)
+{
+	return transaction->token;
+}
+
 publisher_release *pl_transaction_take_release(pl_transaction *transaction)
 {
 	publisher_release *release = transaction->release;

@@ -2703,6 +2703,54 @@ TEST_F(LauncherInstall, ReplacesLooseDestinationWithEmptyArchive)
 	verify_archive(path, {});
 }
 
+TEST_F(LauncherInstall, ResumesCompactCheckpointWithoutProviders)
+{
+	const auto keep = capture("keep.bin", "retained bytes");
+	const auto add = capture("new.bin", "new bytes");
+	const publisher_release_entry retained{nullptr, keep.c_str(),
+		PUBLISHER_LOOSE, nullptr};
+	publish("first", {retained});
+	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_OK)
+		<< error.message;
+	publish("second", {retained, {nullptr, add.c_str(), PUBLISHER_LOOSE,
+		nullptr}});
+	InstallInterruption stop;
+	stop.phase = "install";
+	stop.path = "new.bin";
+	options.progress = interrupt_install;
+	options.state = &stop;
+	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_CANCELLED)
+		<< error.message;
+	expect_pending("second", true);
+
+	const auto path = sidecar() / "transaction/target/state.json";
+	const auto checkpoint = publisher_test::read(path);
+	EXPECT_EQ(checkpoint.find(keep), std::string::npos);
+	EXPECT_NE(checkpoint.find(add), std::string::npos);
+	EXPECT_EQ(checkpoint.find("\"release\""), std::string::npos);
+
+	auto invalid = checkpoint;
+	const auto field = invalid.find("\"transaction\":\"");
+	ASSERT_NE(field, std::string::npos);
+	const auto start = field + strlen("\"transaction\":\"");
+	invalid[start] = invalid[start] == '0' ? '1' : '0';
+	publisher_test::write(path, invalid);
+	options.progress = nullptr;
+	options.repository_count = 0;
+	ASSERT_TRUE(fs::remove(source));
+	EXPECT_EQ(pl_install(&options, &result, &error), PUBLISHER_INTEGRITY);
+	publisher_test::write(path, checkpoint);
+
+	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_OK)
+		<< error.message;
+	EXPECT_EQ(publisher_test::read(install / "keep.bin"), "retained bytes");
+	EXPECT_EQ(publisher_test::read(install / "new.bin"), "new bytes");
+	auto completed = inventory();
+	EXPECT_EQ(completed.count, 2u);
+	EXPECT_EQ(completed.verified_count, 2u);
+	pl_inventory_free(&completed);
+}
+
 TEST_F(LauncherInstall, TransitionsOwnedFileIntoDirectory)
 {
 	std::string first = capture("config", "old file");

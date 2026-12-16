@@ -87,6 +87,15 @@ publisher_status pl_state_load(pl_fs *fs, const char *identity,
 publisher_status pl_state_save(pl_fs *fs, const char *identity,
 	const pl_inventory *inventory, publisher_error *error,
 	char saved_digest[65] = NULL, bool fixed_snapshot = false);
+/* Pending state uses the journal snapshot and borrows exact descriptors from
+	* the saved inventory, which must outlive the restored checkpoint.
+	* Loading a compact checkpoint takes ownership of the pinned release. */
+publisher_status pl_checkpoint_load(pl_fs *fs, const char *identity,
+	const char *token, publisher_release **pinned,
+	const pl_inventory *base, pl_inventory *out, publisher_error *error);
+publisher_status pl_checkpoint_save(pl_fs *fs, const char *identity,
+	const char *token, const pl_inventory *inventory, char digest[65],
+	publisher_error *error);
 void pl_inventory_free(pl_inventory *inventory);
 
 publisher_status pl_play_record_load(pl_fs *fs, const char *generation,
