@@ -652,6 +652,18 @@ static publisher_status plan_removal(pl_archive_edits *edits,
 	return PUBLISHER_OK;
 }
 
+static publisher_status confirm_payload_damage(pg_file *file,
+	publisher_error *error)
+{
+	/* Preserve operational failures when accepting damage for repair. */
+	pg_error detail = {};
+	pg_status pg = pg_file_verify(file, &detail);
+	if (pg != PG_OK && pg != PG_CHECKSUM && pg != PG_CORRUPT)
+		return piggle_error(pg, &detail, "Verify archive entry",
+			error);
+	return PUBLISHER_OK;
+}
+
 static publisher_status inspect_target_entry(pg_file *file,
 	const pg_file_info *entry, const pl_archive_file *expected,
 	pl_archive_edits *edits, repair_payloads *input,
@@ -664,14 +676,9 @@ static publisher_status inspect_target_entry(pg_file *file,
 			progress, state, error);
 		if (edits && status == PUBLISHER_INTEGRITY) {
 			bad_payload = true;
-			/* A damaged payload can be replaced in an otherwise
-			 * editable archive. Propagate operational failures. */
-			pg_error detail = {};
-			pg_status pg = pg_file_verify(file, &detail);
-			if (pg != PG_OK && pg != PG_CHECKSUM &&
-			    pg != PG_CORRUPT)
-				return piggle_error(pg, &detail,
-					"Verify existing archive entry", error);
+			auto confirmed = confirm_payload_damage(file, error);
+			if (confirmed != PUBLISHER_OK)
+				return confirmed;
 		}
 	}
 	/* Piggle preserves the existing spelling when replacing a name. */
@@ -688,11 +695,15 @@ static publisher_status inspect_target_entry(pg_file *file,
 struct verify_job {
 	pg_file *file;
 	const pl_archive_file *expected;
+	repair_payloads *input;
+	pg_file_info entry;
 };
 
 struct verify_pool {
 	pl_pool *pool;
 	verify_job jobs[PL_MAX_JOBS];
+	repair_payloads inputs[PL_MAX_JOBS];
+	pl_archive_edits *edits;
 	size_t count;
 	size_t active;
 };
@@ -707,10 +718,31 @@ static publisher_status close_verified_file(pg_file **file,
 	return status;
 }
 
+static void open_repair_readers(verify_pool *queue, pl_fs *fs,
+	const char *path, const repair_payloads &input)
+{
+	for (size_t i = 0; i < queue->count; ++i) {
+		FILE *file = NULL;
+		char observation[256];
+		if (pl_fs_read_stable(fs, path, &file, NULL) ==
+		    PUBLISHER_OK &&
+		    px_observe_file(file, observation, NULL, NULL) ==
+		    PUBLISHER_OK && !strcmp(input.observation, observation)) {
+			queue->inputs[i] = input;
+			queue->inputs[i].file = file;
+		} else if (file) {
+			fclose(file);
+		}
+	}
+}
+
 static publisher_status verify_job_step(void *opaque,
 	publisher_progress_fn progress, void *state, publisher_error *error)
 {
 	const auto *job = (const verify_job *)opaque;
+	if (job->input->file)
+		return verify_repair_payload(job->input, job->file, &job->entry,
+			job->expected, progress, state, error);
 	return verify_entry_payload(job->file, job->expected, progress, state,
 		error);
 }
@@ -723,16 +755,23 @@ static publisher_status reap_verification(verify_pool *queue,
 		&result, error);
 	if (status != PUBLISHER_OK)
 		return status;
-	if (result.status != PUBLISHER_OK && error)
+	auto *job = &queue->jobs[result.worker];
+	status = result.status;
+	if (status == PUBLISHER_INTEGRITY && queue->edits) {
+		status = confirm_payload_damage(job->file, error);
+		if (status == PUBLISHER_OK)
+			queue->edits->writes[queue->edits->write_count++] = {
+				job->expected, true, true};
+	} else if (status != PUBLISHER_OK && error) {
 		*error = result.error;
+	}
 	--queue->active;
-	return close_verified_file(&queue->jobs[result.worker].file,
-		result.status, error);
+	return close_verified_file(&job->file, status, error);
 }
 
 static publisher_status queue_verification(verify_pool *queue, pg_file **file,
-	const pl_archive_file *expected, publisher_progress_fn progress,
-	void *state, publisher_error *error)
+	const pg_file_info &entry, const pl_archive_file *expected,
+	publisher_progress_fn progress, void *state, publisher_error *error)
 {
 	if (queue->active == queue->count) {
 		publisher_status status = reap_verification(queue, progress,
@@ -744,7 +783,7 @@ static publisher_status queue_verification(verify_pool *queue, pg_file **file,
 	while (queue->jobs[slot].file)
 		++slot;
 	auto *job = &queue->jobs[slot];
-	*job = {*file, expected};
+	*job = {*file, expected, &queue->inputs[slot], entry};
 	*file = NULL;
 	++queue->active;
 	pl_pool_submit(queue->pool, slot, verify_job_step, job);
@@ -806,14 +845,18 @@ static publisher_status inspect_archive(pl_fs *fs, const char *path,
 	verify_pool queue = {};
 	repair_payloads input = {};
 	load_repair_payloads(&input, view.guard);
-	if (status == PUBLISHER_OK && !edits && jobs > 1 &&
+	if (status == PUBLISHER_OK && (!edits || repair) && jobs > 1 &&
 	    jobs <= PL_MAX_JOBS && count >= min_parallel_entries) {
 		size_t unchecked = 0;
 		for (size_t i = 0; i < count; ++i)
 			unchecked += !files[i].payload_verified;
 		if (unchecked >= min_parallel_entries &&
-		    pl_pool_open(jobs, &queue.pool, NULL) == PUBLISHER_OK)
+		    pl_pool_open(jobs, &queue.pool, NULL) == PUBLISHER_OK) {
 			queue.count = jobs;
+			queue.edits = edits;
+			if (input.file)
+				open_repair_readers(&queue, fs, path, input);
+		}
 	}
 	size_t index = 0, visible = 0, removal_capacity = 0;
 	while (status == PUBLISHER_OK) {
@@ -845,11 +888,18 @@ static publisher_status inspect_archive(pl_fs *fs, const char *path,
 				if (queue.pool) {
 					status = check_entry(&entry,
 						expected->info, error);
-					if (status == PUBLISHER_OK &&
-					    !expected->payload_verified)
+					if (status == PUBLISHER_INTEGRITY &&
+					    edits)
+						status = inspect_target_entry(
+							file, &entry, expected,
+							edits, NULL, progress,
+							state, error);
+					else if (status == PUBLISHER_OK &&
+						 !expected->payload_verified)
 						status = queue_verification(
-							&queue, &file, expected,
-							progress, state, error);
+							&queue, &file, entry,
+							expected, progress,
+							state, error);
 				} else
 					status = inspect_target_entry(file,
 						&entry, expected, edits,
@@ -867,6 +917,8 @@ static publisher_status inspect_archive(pl_fs *fs, const char *path,
 	if (status == PUBLISHER_OK && pg != PG_OK)
 		status = piggle_error(pg, &detail, "Close archive listing",
 			error);
+	while (status == PUBLISHER_OK && queue.active)
+		status = reap_verification(&queue, progress, state, error);
 	if (status == PUBLISHER_OK && edits) {
 		while (index < count)
 			edits->writes[edits->write_count++] =
@@ -877,13 +929,13 @@ static publisher_status inspect_archive(pl_fs *fs, const char *path,
 		status = px_fail(error, PUBLISHER_INTEGRITY,
 			"Archive is missing expected entries");
 	}
-	while (status == PUBLISHER_OK && queue.active)
-		status = reap_verification(&queue, progress, state, error);
 	/* Join readers before closing their captured files or archive view. */
 	pl_pool_close(&queue.pool);
-	for (size_t i = 0; i < queue.count; ++i)
+	for (size_t i = 0; i < queue.count; ++i) {
 		status = close_verified_file(&queue.jobs[i].file, status,
 			error);
+		status = close_stream(&queue.inputs[i].file, status, error);
+	}
 	if (status == PUBLISHER_OK && input.file) {
 		char observation[256];
 		status = px_observe_file(input.file, observation, NULL, error);
@@ -912,14 +964,14 @@ publisher_status pl_archive_verify(pl_fs *fs, const char *path,
 publisher_status pl_archive_plan_edits(pl_fs *fs, const char *path,
 	const pl_archive_file *files, size_t count, pl_archive_edits *edits,
 	bool recover, bool *recovered, publisher_progress_fn progress,
-	void *state, publisher_error *error, bool repair)
+	void *state, publisher_error *error, bool repair, size_t jobs)
 {
 	if (!edits || (recover && !recovered))
 		return px_fail(error, PUBLISHER_INVALID,
 			"Missing archive edit plan output");
 	*edits = {};
 	return inspect_archive(fs, path, files, count, edits, recover, recovered,
-		progress, state, error, 1, repair);
+		progress, state, error, jobs, repair);
 }
 
 static pg_stored_write_options stored_options(const publisher_file_info *info,

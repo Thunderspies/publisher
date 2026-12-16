@@ -4046,11 +4046,13 @@ static publisher_status plan_archive_update(install_context *context,
 	mark_entry_verification(context, dest, verified);
 	pl_archive_edits edits = {};
 	const auto *options = context->options;
+	size_t jobs = options->jobs ? options->jobs : (size_t)PL_DEFAULT_JOBS;
 	bool recover = may_recover_archive(context, dest->path, old.identity);
 	bool recovered = false;
 	status = pl_archive_plan_edits(context->install, dest->path,
 		dest->files, dest->count, &edits, recover, &recovered,
-		options->progress, options->state, error, options->repair);
+		options->progress, options->state, error, options->repair,
+		jobs);
 	if (status == PUBLISHER_OK && recovered) {
 		pl_archive_edits_free(&edits);
 		archive_observation replayed = {};
@@ -4068,7 +4070,7 @@ static publisher_status plan_archive_update(install_context *context,
 			status = pl_archive_plan_edits(context->install,
 				dest->path, dest->files, dest->count, &edits,
 				false, NULL, options->progress, options->state,
-				error, options->repair);
+				error, options->repair, jobs);
 		}
 	}
 	archive_observation current = {};

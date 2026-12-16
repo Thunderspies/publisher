@@ -458,7 +458,8 @@ TEST_F(LauncherArchive, ChecksLargeRepairPlansAndExistingWriters)
 	auto plan = [&](publisher_progress_fn progress, void *state) {
 		pl_archive_edits_free(&edits);
 		return pl_archive_plan_edits(fs, path, files.data(), count,
-			&edits, false, nullptr, progress, state, &error, true);
+			&edits, false, nullptr, progress, state, &error,
+			true, 4);
 	};
 	EXPECT_EQ(plan(nullptr, nullptr), PUBLISHER_OK) << error.message;
 	EXPECT_EQ(edits.write_count, 0u);

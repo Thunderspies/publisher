@@ -260,7 +260,8 @@ struct pl_archive_edits {
 publisher_status pl_archive_plan_edits(pl_fs *fs, const char *path,
 	const pl_archive_file *files, size_t count, pl_archive_edits *edits,
 	bool recover, bool *recovered, publisher_progress_fn progress,
-	void *state, publisher_error *error, bool repair = false);
+	void *state, publisher_error *error, bool repair = false,
+	size_t jobs = 1);
 void pl_archive_edits_free(pl_archive_edits *edits);
 /* Remove obsolete entries, then apply verified writes from a private stage.
 	* Deletion-only plans need no stage. Validate the anchored destination
