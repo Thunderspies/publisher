@@ -64,7 +64,7 @@ publisher_status px_catalog_decode(pack_repository *repo, size_t provider,
 	publisher_error *error);
 publisher_status px_catalog_encode(pack_repository *repo,
 	publisher_buffer **out, publisher_error *error,
-	bool inline_routes = false);
+	bool inline_routes = true);
 void px_packed_clear(pack_repository *repo);
 /* Discard descriptor lookup data after resolving all selected versions. */
 void px_packed_drop_versions(pack_repository *repo);

@@ -1131,9 +1131,10 @@ TEST_F(LauncherAcquisition, IndexedCatalogPinsAndCachesSelectedRanges)
 	records.versions = &entry;
 	records.version_count = 1;
 	publisher_buffer *encoded = nullptr;
-	ASSERT_EQ(px_catalog_encode(&records, &encoded, &error), PUBLISHER_OK);
+	ASSERT_EQ(px_catalog_encode(&records, &encoded, &error, false),
+		PUBLISHER_OK);
 	publisher_buffer *routed = nullptr;
-	ASSERT_EQ(px_catalog_encode(&records, &routed, &error, true),
+	ASSERT_EQ(px_catalog_encode(&records, &routed, &error),
 		PUBLISHER_OK);
 	std::string with_routes((const char *)routed->data, routed->size);
 	publisher_buffer_free(&routed);
