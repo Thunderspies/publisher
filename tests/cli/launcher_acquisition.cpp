@@ -1105,7 +1105,7 @@ int main(int argc, char **argv)
 
 TEST_F(LauncherAcquisition, IndexedCatalogPinsAndCachesSelectedRanges)
 {
-	ASSERT_NO_FATAL_FAILURE(capture("payload", false, 0));
+	ASSERT_NO_FATAL_FAILURE(capture("payload", false, 3));
 	const auto *info = publisher_version_info(version);
 	publisher_buffer *descriptor = nullptr;
 	ASSERT_EQ(publisher_version_encode(info, &descriptor, &error),
@@ -1122,6 +1122,7 @@ TEST_F(LauncherAcquisition, IndexedCatalogPinsAndCachesSelectedRanges)
 		objects.push_back({key.c_str(), &pack, 0,
 			objects.size(), 1, 0});
 	objects.push_back({info->sha256, &pack, 0, 16000, 7, 0});
+	objects.push_back({info->header_sha256, &pack, 0, 16007, 3, 0});
 	pack_repository records{};
 	records.files = &pack;
 	records.file_count = 1;
@@ -1131,6 +1132,12 @@ TEST_F(LauncherAcquisition, IndexedCatalogPinsAndCachesSelectedRanges)
 	records.version_count = 1;
 	publisher_buffer *encoded = nullptr;
 	ASSERT_EQ(px_catalog_encode(&records, &encoded, &error), PUBLISHER_OK);
+	publisher_buffer *routed = nullptr;
+	ASSERT_EQ(px_catalog_encode(&records, &routed, &error, true),
+		PUBLISHER_OK);
+	std::string with_routes((const char *)routed->data, routed->size);
+	publisher_buffer_free(&routed);
+	ASSERT_EQ(with_routes.at(24), 3);
 	publisher_buffer_free(&descriptor);
 	std::string data((const char *)encoded->data, encoded->size);
 	ASSERT_EQ(data.at(24), 2);
@@ -1161,6 +1168,48 @@ TEST_F(LauncherAcquisition, IndexedCatalogPinsAndCachesSelectedRanges)
 			extra.push_back(i);
 	}
 	ASSERT_EQ(extra.size(), 2u);
+	/* The pack table and version block supply both object routes. */
+	{
+		publisher_test::HttpServer ranged(root);
+		auto serve = [&](size_t start, size_t stop) {
+			const std::string span = std::to_string(start) + "-" +
+				std::to_string(stop - 1);
+			ranged.respond_variant("/catalog.bin", 206,
+				with_routes.substr(start, stop - start),
+				"Content-Range: bytes " + span + "/" +
+				std::to_string(with_routes.size()) + "\r\n",
+				"Range: bytes=" + span);
+		};
+		serve(0, 32768);
+		serve(block(257), with_routes.size());
+		const char *url = ranged.url.c_str();
+		pl_options options{};
+		options.repositories = &url;
+		options.repository_count = 1;
+		pl_packed *packed = nullptr;
+		ASSERT_EQ(pl_packed_open(&options, &packed, &error),
+			PUBLISHER_OK);
+		publisher_release_entry selection{};
+		selection.version = entry.id;
+		publisher_release_info release{};
+		release.entries = &selection;
+		release.entry_count = 1;
+		pl_record found{};
+		ASSERT_EQ(pl_packed_versions(packed, &release, &found, true,
+			&error), PUBLISHER_OK) << error.message;
+		pl_packed_finish_versions(packed);
+		pl_fetch_route payload{}, header{};
+		ASSERT_EQ(pl_packed_resolve(packed, info->sha256, 7, 0,
+			&payload, &error), PUBLISHER_OK) << error.message;
+		ASSERT_EQ(pl_packed_resolve(packed, info->header_sha256, 3, 0,
+			&header, &error), PUBLISHER_OK) << error.message;
+		EXPECT_EQ(payload.offset, 16000u);
+		EXPECT_EQ(header.offset, 16007u);
+		EXPECT_EQ(payload.pack, header.pack);
+		EXPECT_EQ(ranged.requests("/catalog.bin"), 2u);
+		pl_packed_free(&packed);
+		publisher_version_free(&found.version);
+	}
 	/* Reuse a hashed
 	 * catalog block across operations, then recover from cache corruption.
 	 */

@@ -131,7 +131,7 @@ static publisher_status block_hash(const unsigned char *data, size_t size,
 }
 
 static publisher_status encode_blocks(unsigned char *raw, size_t size,
-	const block_layout *layout, publisher_buffer **out,
+	const block_layout *layout, unsigned char flag, publisher_buffer **out,
 	publisher_error *error)
 {
 	auto *bytes = (unsigned char *)malloc(size + directory_size + slots);
@@ -139,7 +139,7 @@ static publisher_status encode_blocks(unsigned char *raw, size_t size,
 		return px_fail(error, PUBLISHER_MEMORY,
 			"Cannot allocate indexed catalog");
 	memcpy(bytes, raw, catalog_header);
-	bytes[24] = 2;
+	bytes[24] = flag;
 	catalog_writer table = {bytes + catalog_header, 0};
 	catalog_writer body = {bytes + directory_size, directory_size};
 	raw += catalog_header;
@@ -214,6 +214,9 @@ static void write_catalog(const pack_repository *repo, catalog_writer *writer,
 		write_digest(writer, version->id, 64);
 		write_number(writer, version->size);
 		catalog_write(writer, version->metadata, version->size);
+		if (version->route_size)
+			catalog_write(writer, version->routes,
+				version->route_size);
 		if (layout)
 			record_size(layout, 257 + bucket(version->id),
 				(size_t)writer->size - start);
@@ -224,8 +227,40 @@ static void write_catalog(const pack_repository *repo, catalog_writer *writer,
 	}
 }
 
+/* A route is a one-based pack index and an offset. Index zero omits the
+ * route. The length and digest remain part of the exact descriptor.
+ */
+static publisher_status encode_routes(pack_repository *repo,
+	unsigned char *routes, publisher_error *error)
+{
+	for (size_t i = 0; i < repo->version_count; ++i) {
+		auto &row = repo->versions[i];
+		publisher_version *version = NULL;
+		auto status = publisher_version_decode(row.metadata, row.size,
+			row.id, &version, error);
+		if (status != PUBLISHER_OK)
+			return status;
+		const auto *info = publisher_version_info(version);
+		const char *digests[] = {info->sha256, info->header_sha256};
+		catalog_writer writer = {routes, 0};
+		for (const char *digest : digests) {
+			const auto *obj = digest ?
+				px_packed_find_object(repo, digest) : NULL;
+			size_t index = obj ? obj->pack - repo->files + 1 : 0;
+			write_number(&writer, index);
+			if (obj)
+				write_number(&writer, obj->offset);
+		}
+		publisher_version_free(&version);
+		row.routes = routes;
+		row.route_size = (uint8_t)writer.size;
+		routes += writer.size;
+	}
+	return PUBLISHER_OK;
+}
+
 publisher_status px_catalog_encode(pack_repository *repo,
-	publisher_buffer **out, publisher_error *error)
+	publisher_buffer **out, publisher_error *error, bool inline_routes)
 {
 	*out = NULL;
 	if (repo->file_count > UINT32_MAX || repo->object_count > UINT32_MAX ||
@@ -251,10 +286,43 @@ publisher_status px_catalog_encode(pack_repository *repo,
 		if (repo->version_count > 1)
 			qsort(repo->versions, repo->version_count,
 				sizeof(pack_version), compare_versions);
-		block_layout layout = {};
-		write_catalog(repo, &writer, &layout);
-		auto status = encode_blocks((unsigned char *)bytes, size,
-			&layout, out, error);
+		unsigned char *routes = NULL;
+		auto status = PUBLISHER_OK;
+		const size_t max_routes = px_catalog_limit - size -
+			directory_size - slots;
+		if (inline_routes && repo->version_count &&
+		    repo->version_count <= max_routes / 40) {
+			routes = (unsigned char *)malloc(
+				repo->version_count * 40);
+			status = routes ? encode_routes(repo, routes, error) :
+				px_fail(error, PUBLISHER_MEMORY,
+					"Cannot allocate inline pack routes");
+			if (status == PUBLISHER_OK) {
+				catalog_writer measured = {};
+				write_catalog(repo, &measured);
+				if (measured.size > size) {
+					free(bytes);
+					size = (size_t)measured.size;
+					bytes = (char *)malloc(size);
+					if (!bytes)
+						status = px_fail(error,
+							PUBLISHER_MEMORY,
+							"Out of memory");
+				}
+			}
+		}
+		if (status == PUBLISHER_OK) {
+			writer = {(unsigned char *)bytes, 0};
+			block_layout layout = {};
+			write_catalog(repo, &writer, &layout);
+			status = encode_blocks((unsigned char *)bytes, size,
+				&layout, routes ? 3 : 2, out, error);
+		}
+		for (size_t i = 0; routes && i < repo->version_count; ++i) {
+			repo->versions[i].routes = NULL;
+			repo->versions[i].route_size = 0;
+		}
+		free(routes);
 		free(bytes);
 		return status;
 	}
@@ -313,6 +381,20 @@ static const char *read_digest(catalog_reader *reader, size_t size)
 	return key;
 }
 
+static bool read_inline_route(catalog_reader *reader,
+	const pack_repository *repo, const pack_file **pack, uint64_t *offset)
+{
+	uint64_t index;
+	*pack = NULL;
+	*offset = 0;
+	if (!read_number(reader, &index) || index > repo->file_count)
+		return false;
+	if (!index)
+		return true;
+	*pack = &repo->files[index - 1];
+	return read_number(reader, offset) && *offset <= (*pack)->size;
+}
+
 static publisher_status allocate_catalog(pack_repository *repo,
 	size_t key_bytes, publisher_error *error)
 {
@@ -340,7 +422,7 @@ static publisher_status allocate_catalog(pack_repository *repo,
 }
 
 static bool read_catalog_records(catalog_reader *reader, pack_repository *repo,
-	size_t provider, bool skip_files = false)
+	size_t provider, bool skip_files = false, bool inline_routes = false)
 {
 	for (size_t i = 0; !skip_files && i < repo->file_count; ++i) {
 		const char *id = read_digest(reader, 32);
@@ -372,7 +454,19 @@ static bool read_catalog_records(catalog_reader *reader, pack_repository *repo,
 			(size_t)size);
 		if (!metadata)
 			return false;
-		repo->versions[i] = {id, metadata, (size_t)size};
+		auto &row = repo->versions[i];
+		row = {id, metadata, (size_t)size};
+		if (inline_routes) {
+			row.routes = reader->next;
+			for (unsigned n = 0; n < 2; ++n) {
+				const pack_file *pack;
+				uint64_t offset;
+				if (!read_inline_route(reader, repo, &pack,
+						&offset))
+					return false;
+			}
+			row.route_size = (uint8_t)(reader->next - row.routes);
+		}
 	}
 	for (size_t i = 0; i < repo->retired_count; ++i) {
 		repo->retired[i] = read_digest(reader, 64);
@@ -439,6 +533,7 @@ struct catalog_index {
 	publisher_buffer *prefix;
 	const pack_repository *owner;
 	const pack_block_cache *cache;
+	bool inline_routes;
 	pack_repository *objects[256];
 	pack_repository selected_objects;
 	bool selected[256];
@@ -446,9 +541,11 @@ struct catalog_index {
 
 static bool read_directory(catalog_index *index, const unsigned char *data)
 {
-	if (memcmp(data, catalog_magic, 8) || data[24] != 2 ||
+	if (memcmp(data, catalog_magic, 8) ||
+	    (data[24] != 2 && data[24] != 3) ||
 	    index->total > px_catalog_limit)
 		return false;
+	index->inline_routes = data[24] == 3;
 	catalog_reader header = {data + 8, 16, NULL};
 	catalog_reader table = {data + catalog_header, slots * 44, NULL};
 	uint64_t stored = directory_size, decoded = directory_size;
@@ -584,7 +681,7 @@ static bool parse_bucket(catalog_reader *reader, pack_repository *repo,
 	}
 	reader->left = block.size;
 	if (!read_catalog_records(reader, &part, index->provider,
-			slot != 0))
+			slot != 0, index->inline_routes))
 		return false;
 	for (size_t i = 0; i < part.object_count; ++i) {
 		auto &o = part.objects[i];
@@ -808,7 +905,7 @@ publisher_status px_catalog_decode(pack_repository *repo, size_t provider,
 	if (size < catalog_header ||
 	    memcmp(data, catalog_magic, sizeof(catalog_magic)))
 		return catalog_error(error);
-	if (data[24] == 2)
+	if (data[24] == 2 || data[24] == 3)
 		return indexed_catalog(repo, provider, error);
 	catalog_reader header = {data + sizeof(catalog_magic), 16, NULL};
 	repo->file_count = read_count(&header);
@@ -1029,6 +1126,32 @@ publisher_status px_packed_find_version(pack_repository *repo,
 	*size = entry->size;
 	return publisher_version_decode(entry->metadata, *size, version, out,
 		error);
+}
+
+publisher_status px_packed_inline_routes(pack_repository *repo,
+	const publisher_version *version, pack_object routes[2],
+	publisher_error *error)
+{
+	if (!repo->index || !repo->index->inline_routes)
+		return PUBLISHER_OK;
+	const auto *info = publisher_version_info(version);
+	const auto *row = find_version(repo, info->version);
+	if (!row || !row->routes)
+		return PUBLISHER_OK;
+	catalog_reader reader = {row->routes, row->route_size, NULL};
+	const char *digests[] = {info->sha256, info->header_sha256};
+	uint64_t sizes[] = {info->stored_size, info->header_size};
+	for (size_t i = 0; i < 2; ++i) {
+		const pack_file *pack;
+		uint64_t offset;
+		if (!read_inline_route(&reader, repo, &pack, &offset) ||
+		    (pack && (!digests[i] || sizes[i] > pack->size - offset)))
+			return catalog_error(error);
+		if (pack)
+			routes[i] = {digests[i], pack, repo->index->provider,
+				offset, sizes[i], 0};
+	}
+	return PUBLISHER_OK;
 }
 
 static publisher_status fetch_packed_range(const char *root,

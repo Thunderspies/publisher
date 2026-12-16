@@ -20,6 +20,9 @@ struct pl_packed {
 	pack_repository *repositories;
 	bool finished_versions;
 	pack_block_cache cache;
+	pack_object *inline_objects;
+	size_t inline_count;
+	size_t inline_capacity;
 };
 
 static publisher_status read_catalog(pl_packed *packed, size_t provider,
@@ -124,8 +127,57 @@ void pl_packed_free(pl_packed **packed)
 	for (size_t i = 0; i < value->options->repository_count; ++i)
 		px_packed_clear(&value->repositories[i]);
 	free(value->repositories);
+	free(value->inline_objects);
 	free(value);
 	*packed = NULL;
+}
+
+static int compare_inline_object(const void *a, const void *b)
+{
+	return strcmp(((const pack_object *)a)->digest,
+		((const pack_object *)b)->digest);
+}
+
+static const pack_object *find_inline_object(const pl_packed *packed,
+	const char *digest, size_t provider)
+{
+	if (!packed->inline_count || provider)
+		return NULL;
+	pack_object key = {};
+	key.digest = digest;
+	return (const pack_object *)bsearch(&key, packed->inline_objects,
+		packed->inline_count, sizeof(key), compare_inline_object);
+}
+
+static publisher_status add_inline_routes(pl_packed *packed,
+	pack_repository *repo, const publisher_version *version,
+	publisher_error *error)
+{
+	pack_object routes[2] = {};
+	auto status = px_packed_inline_routes(repo, version, routes, error);
+	if (status != PUBLISHER_OK)
+		return status;
+	for (const auto &route : routes) {
+		if (!route.pack)
+			continue;
+		if (packed->inline_count == packed->inline_capacity) {
+			const size_t capacity = packed->inline_capacity ?
+				packed->inline_capacity * 2 : 64;
+			if (capacity > SIZE_MAX / sizeof(pack_object))
+				return px_fail(error, PUBLISHER_MEMORY,
+					"Too many inline object routes");
+			auto *objects = (pack_object *)realloc(
+				packed->inline_objects,
+				capacity * sizeof(pack_object));
+			if (!objects)
+				return px_fail(error, PUBLISHER_MEMORY,
+					"Cannot allocate inline object routes");
+			packed->inline_objects = objects;
+			packed->inline_capacity = capacity;
+		}
+		packed->inline_objects[packed->inline_count++] = route;
+	}
+	return PUBLISHER_OK;
 }
 
 publisher_status pl_packed_versions(pl_packed *packed,
@@ -173,6 +225,12 @@ publisher_status pl_packed_versions(pl_packed *packed,
 			if (status != PUBLISHER_OK &&
 			    status != PUBLISHER_NOT_FOUND)
 				return status;
+			if (status == PUBLISHER_OK && !p) {
+				status = add_inline_routes(packed, repo,
+					records[i].version, error);
+				if (status != PUBLISHER_OK)
+					return status;
+			}
 		}
 	}
 	for (size_t i = 0; i < release->entry_count; ++i)
@@ -208,6 +266,8 @@ publisher_status pl_packed_select_objects(pl_packed *packed,
 			bool wanted[256] = {};
 			for (size_t n = 0; n < count; ++n) {
 				const char *digest = required[n]->digest;
+				if (find_inline_object(packed, digest, i))
+					continue;
 				char prefix[] = {digest[0], digest[1], 0};
 				wanted[strtoul(prefix, NULL, 16)] = true;
 			}
@@ -218,7 +278,8 @@ publisher_status pl_packed_select_objects(pl_packed *packed,
 		size_t remaining = 0;
 		for (size_t n = 0; n < count; ++n) {
 			const char *digest = required[n]->digest;
-			if (!px_packed_find_object(repo, digest))
+			if (!find_inline_object(packed, digest, i) &&
+			    !px_packed_find_object(repo, digest))
 				required[remaining++] = required[n];
 		}
 		count = remaining;
@@ -229,6 +290,9 @@ publisher_status pl_packed_select_objects(pl_packed *packed,
 void pl_packed_finish_versions(pl_packed *packed)
 {
 	packed->finished_versions = true;
+	if (packed->inline_count > 1)
+		qsort(packed->inline_objects, packed->inline_count,
+			sizeof(*packed->inline_objects), compare_inline_object);
 	for (size_t i = 0; i < packed->options->repository_count; ++i)
 		px_packed_drop_versions(&packed->repositories[i]);
 }
@@ -255,12 +319,16 @@ static publisher_status resolve_route(pl_packed *packed, const char *digest,
 				NULL, 0};
 			return PUBLISHER_OK;
 		}
-		if (load_catalogs && repo->index) {
-			auto status = px_packed_objects(repo, digest, error);
-			if (status != PUBLISHER_OK)
-				return status;
+		const auto *object = find_inline_object(packed, digest, i);
+		if (!object) {
+			if (load_catalogs && repo->index) {
+				auto status = px_packed_objects(repo, digest,
+					error);
+				if (status != PUBLISHER_OK)
+					return status;
+			}
+			object = px_packed_find_object(repo, digest);
 		}
-		const auto *object = px_packed_find_object(repo, digest);
 		if (!object && !load_catalogs && repo->index)
 			break;
 		if (!object)

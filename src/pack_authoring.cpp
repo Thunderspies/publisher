@@ -579,7 +579,10 @@ static publisher_status encode_catalog(pack_catalog *catalog,
 		for (size_t i = 0; i < catalog->retired_count; ++i)
 			records.retired[records.retired_count++] =
 				catalog->retired[i].id;
-		status = px_catalog_encode(&records, out, error);
+		const char *experiment = getenv(
+			"PUBLISHER_EXPERIMENT_INLINE_ROUTES");
+		status = px_catalog_encode(&records, out, error,
+			experiment && !strcmp(experiment, "1"));
 	}
 	free(file_indexes);
 	px_packed_clear(&records);

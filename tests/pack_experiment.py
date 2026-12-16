@@ -52,7 +52,8 @@ def read_catalog(path):
         raise ValueError(f"Invalid catalog signature in {path}")
     pack_count, object_count, version_count, retired_count = struct.unpack_from(
         "<4I", data, 8)
-    if data[24] == 2:
+    inline_routes = data[24] == 3
+    if data[24] in (2, 3):
         offset = 25 + 514 * 44
         decoded = bytearray()
         for slot in range(514):
@@ -111,6 +112,10 @@ def read_catalog(path):
     for _ in range(version_count):
         fingerprint = take(64).hex()
         versions[fingerprint] = bytes(take(number())).decode("utf-8")
+        if inline_routes:
+            for _ in range(2):
+                if number():
+                    number()
     retired = [take(64).hex() for _ in range(retired_count)]
     if offset != len(data):
         raise ValueError(f"Trailing catalog bytes in {path}")

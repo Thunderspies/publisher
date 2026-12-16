@@ -15,6 +15,8 @@ struct pack_version {
 	const char *id;
 	const char *metadata;
 	size_t size;
+	const unsigned char *routes = NULL;
+	uint8_t route_size = 0;
 };
 
 struct pack_object {
@@ -61,7 +63,8 @@ publisher_status px_packed_load(pack_repository *repo, size_t provider,
 publisher_status px_catalog_decode(pack_repository *repo, size_t provider,
 	publisher_error *error);
 publisher_status px_catalog_encode(pack_repository *repo,
-	publisher_buffer **out, publisher_error *error);
+	publisher_buffer **out, publisher_error *error,
+	bool inline_routes = false);
 void px_packed_clear(pack_repository *repo);
 /* Discard descriptor lookup data after resolving all selected versions. */
 void px_packed_drop_versions(pack_repository *repo);
@@ -73,6 +76,10 @@ publisher_status px_packed_objects(pack_repository *repo, const char *digest,
 bool px_packed_is_retired(const pack_repository *repo, const char *version);
 publisher_status px_packed_find_version(pack_repository *repo,
 	const char *version, publisher_version **out, size_t *size,
+	publisher_error *error);
+/* Resolve optional inline routes from the same accepted descriptor. */
+publisher_status px_packed_inline_routes(pack_repository *repo,
+	const publisher_version *version, pack_object routes[2],
 	publisher_error *error);
 publisher_status px_packed_fetch_range(const char *root, const pack_file *pack,
 	FILE *output, uint64_t offset, uint64_t size,
