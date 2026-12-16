@@ -171,7 +171,8 @@ static void binding_path(const pl_channel_cache *selection, char path[160])
 
 publisher_status pl_retained_release(pl_fs *fs, const char *key,
 	publisher_release **release, publisher_error *error,
-	const pl_channel_cache *selection, const char *source_digest)
+	const pl_channel_cache *selection, const char *source_digest,
+	const char *snapshot_digest)
 {
 	char path[96];
 	snprintf(path, sizeof(path), "channel-%s.json", key);
@@ -188,13 +189,18 @@ publisher_status pl_retained_release(pl_fs *fs, const char *key,
 		    strcmp(source_digest, value.source))
 			status = px_fail(error, PUBLISHER_CONFLICT,
 				"Cached channel has a different source");
+		if (status == PUBLISHER_OK && snapshot_digest &&
+		    strcmp(snapshot_digest, value.release))
+			status = px_fail(error, PUBLISHER_NOT_FOUND,
+				"Selected snapshot has changed");
 		if (status == PUBLISHER_OK)
 			status = px_hash(bytes, size, actual, error);
 		if (status == PUBLISHER_OK && strcmp(actual, value.release))
 			status = px_fail(error, PUBLISHER_INTEGRITY,
 				"Cached release differs from its binding");
 		/* Explicit CLI offline mode can also open a prototype cache. */
-		if (status == PUBLISHER_NOT_FOUND && !source_digest) {
+		if (status == PUBLISHER_NOT_FOUND && !source_digest &&
+		    !snapshot_digest) {
 			px_clear(error);
 			status = PUBLISHER_OK;
 		}

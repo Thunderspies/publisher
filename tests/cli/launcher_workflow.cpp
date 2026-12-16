@@ -475,6 +475,62 @@ TEST(LauncherIndex, ExplicitOfflineSkipsIndexAndOnlineHonorsItsResponse)
 		std::string::npos);
 }
 
+TEST(LauncherIndex, ReusesSnapshotOnlyForFreshMatchingChannelDigest)
+{
+	Fixture fixture;
+	fixture.add("game.exe", "cached executable");
+	auto snapshot = fixture.publish();
+	publisher_test::HttpServer server(fixture.releases);
+	publisher_test::HttpServer files(fixture.repository);
+	const auto index = server.url + "/index.json";
+	server.respond("/index.json", 200,
+		R"({"schema":"publisher.launcher-index/2",)"
+		R"("file_repositories":[")" + files.url + R"("],)"
+		R"("channels":{"play":"channels/live.json"}})");
+	const std::string bytes = publisher_test::read(snapshot);
+	publisher_release *release = nullptr;
+	publisher_error error{};
+	ASSERT_EQ(publisher_release_decode(bytes.data(), bytes.size(),
+		&release, &error), PUBLISHER_OK) << error.message;
+	publisher_buffer *canonical = nullptr;
+	auto status = publisher_release_encode(
+		publisher_release_info_get(release), &canonical, &error);
+	publisher_release_free(&release);
+	ASSERT_EQ(status, PUBLISHER_OK) << error.message;
+	const std::string encoded(
+		(const char *)publisher_buffer_data(canonical),
+		publisher_buffer_size(canonical));
+	publisher_buffer_free(&canonical);
+	std::string digest = fixture.add("canonical.json", encoded)->sha256;
+	auto select = [&](const std::string &hash) {
+		server.respond("/channels/live.json", 200,
+			std::string(R"({"schema":"publisher.channel/2",)") +
+			R"("release":"first","snapshot_sha256":")" + hash +
+			R"("})");
+	};
+	select(digest);
+	auto result = fixture.install_index(index, "--channel", "play");
+	ASSERT_EQ(result.exit_code, 0) << result.error;
+	EXPECT_EQ(server.requests("/snapshots/first.bin"), 1u);
+	result = fixture.install_index(index, "--channel", "play");
+	ASSERT_EQ(result.exit_code, 0) << result.error;
+	EXPECT_EQ(server.requests("/channels/live.json"), 2u);
+	EXPECT_EQ(server.requests("/snapshots/first.bin"), 1u);
+
+	digest[0] = digest[0] == '0' ? '1' : '0';
+	select(digest);
+	result = fixture.install_index(index, "--channel", "play");
+	EXPECT_EQ(result.exit_code, 1);
+	EXPECT_NE(result.error.find("Snapshot digest mismatch"),
+		std::string::npos);
+	server.respond("/snapshots/first.bin", 503, "");
+	result = fixture.install_index(index, "--channel", "play");
+	EXPECT_EQ(result.exit_code, 1);
+	EXPECT_NE(result.error.find("503"), std::string::npos);
+	EXPECT_EQ(publisher_test::read(fixture.install / "game.exe"),
+		"cached executable");
+}
+
 TEST(LauncherIndex, DisconnectedIndexPreservesFreshInstallDiagnostic)
 {
 	Fixture fixture;

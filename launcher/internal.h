@@ -91,10 +91,13 @@ publisher_status pl_play(const char *install, const pl_play_record *expected,
 	const char *wine_runner, publisher_progress_fn progress, void *state,
 	publisher_error *error);
 
+struct pl_fs;
+
 /* Direct document locations accept HTTP(S) or native paths. Output is owned. */
 publisher_status pl_read_source(const pl_options *options,
 	publisher_release **out, publisher_error *error,
-	char selected_release[65] = NULL);
+	char selected_release[65] = NULL, pl_fs *retention = NULL,
+	char selected_digest[65] = NULL);
 
 struct pl_index_entry {
 	char *name;

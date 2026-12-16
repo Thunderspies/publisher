@@ -157,7 +157,7 @@ publisher_status px_read_document(const char *location, size_t limit,
 	char **effective_location, publisher_error *error,
 	bool metadata = true);
 publisher_status px_decode_channel(const void *data, size_t size,
-	publisher_buffer **out, publisher_error *error);
+	publisher_buffer **out, publisher_error *error, char digest[65] = NULL);
 /* Validate a full channel document and copy its optional display fields. */
 publisher_status px_decode_channel_display(const void *data, size_t size,
 	publisher_channel_display **out, publisher_error *error);

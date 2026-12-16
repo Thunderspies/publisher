@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "retention.h"
 #include "../src/internal.h"
 #include <curl/curl.h>
 #include <stdlib.h>
@@ -95,13 +96,51 @@ bool pl_source_unavailable(publisher_status status,
 	}
 }
 
+static publisher_status read_channel_snapshot(const pl_options *options,
+	const char *repository, const char *release, const char *digest,
+	pl_fs *retention, publisher_release **out, publisher_error *error)
+{
+	if (*digest && retention && options->channel_cache) {
+		char source[65];
+		publisher_error ignored = {};
+		if (pl_play_source_digest(options->source, source, &ignored) ==
+		    PUBLISHER_OK)
+			pl_retained_release(retention, options->retained_key,
+				out, &ignored, options->channel_cache, source,
+				digest);
+		if (*out && !strcmp(release,
+				publisher_release_info_get(*out)->name))
+			return PUBLISHER_OK;
+		publisher_release_free(out);
+	}
+	auto status = publisher_read_release(repository, release,
+		options->progress, options->state, out, error);
+	if (status != PUBLISHER_OK || !*digest)
+		return status;
+
+	publisher_buffer *canonical = NULL;
+	status = publisher_release_encode(publisher_release_info_get(*out),
+		&canonical, error);
+	char actual[65];
+	if (status == PUBLISHER_OK)
+		status = px_hash(canonical->data, canonical->size, actual,
+			error);
+	publisher_buffer_free(&canonical);
+	if (status == PUBLISHER_OK && strcmp(digest, actual))
+		status = px_fail(error, PUBLISHER_INTEGRITY,
+			"Snapshot digest mismatch");
+	return status;
+}
+
 publisher_status pl_read_source(const pl_options *options,
 	publisher_release **out, publisher_error *error,
-	char selected_release[65])
+	char selected_release[65], pl_fs *retention, char selected_digest[65])
 {
 	px_clear(error);
 	if (selected_release)
 		selected_release[0] = 0;
+	if (selected_digest)
+		selected_digest[0] = 0;
 	if (out)
 		*out = NULL;
 	if (!out || !options || !options->source || !*options->source)
@@ -123,7 +162,8 @@ publisher_status pl_read_source(const pl_options *options,
 	yyjson_val *schema = yyjson_obj_get(root, "schema");
 	const char *text = yyjson_get_str(schema);
 	int channel = text && strlen(text) == yyjson_get_len(schema) &&
-		!strcmp(text, "publisher.channel/1");
+		(!strcmp(text, "publisher.channel/1") ||
+		 !strcmp(text, "publisher.channel/2"));
 	int snapshot = binary ||
 		(text && strlen(text) == yyjson_get_len(schema) &&
 		 !strcmp(text, "publisher.release/1"));
@@ -159,9 +199,11 @@ publisher_status pl_read_source(const pl_options *options,
 				"Release name does not match the requested "
 				"snapshot");
 	}
+	char digest[65] = {};
 	if (status == PUBLISHER_OK && channel)
 		status = px_decode_channel(publisher_buffer_data(bytes),
-			publisher_buffer_size(bytes), &release_name, error);
+			publisher_buffer_size(bytes), &release_name, error,
+			digest);
 	if (status == PUBLISHER_OK)
 		status = px_progress(options->progress, options->state,
 			"metadata", options->source,
@@ -172,6 +214,8 @@ publisher_status pl_read_source(const pl_options *options,
 			snprintf(selected_release, 65, "%s",
 				(const char *)publisher_buffer_data(
 					release_name));
+		if (selected_digest)
+			memcpy(selected_digest, digest, 65);
 		const char *repository = options->release_root ?
 			options->release_root : inferred;
 		if (!repository || !*repository)
@@ -179,10 +223,9 @@ publisher_status pl_read_source(const pl_options *options,
 				"A channel outside channels/NAME.json requires "
 				"--release-root");
 		else
-			status = publisher_read_release(repository,
-				(const char *)publisher_buffer_data(
-					release_name),
-				options->progress, options->state, out, error);
+			status = read_channel_snapshot(options, repository,
+				(const char *)release_name->data, digest,
+				retention, out, error);
 	}
 	if (status != PUBLISHER_OK)
 		publisher_release_free(out);

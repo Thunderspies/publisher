@@ -149,6 +149,7 @@ publisher_status publisher_write_release(const char *release_root,
 struct channel_document {
 	yyjson_doc *json;
 	const char *release;
+	const char *snapshot_sha256; /* Digest of canonical release JSON. */
 	publisher_channel_display display;
 	int has_display;
 };
@@ -204,10 +205,23 @@ static publisher_status write_channel(const char *release_root,
 			status = PUBLISHER_OK;
 		}
 	}
+	char snapshot_sha256[65] = {};
 	if (status == PUBLISHER_OK && mode != CHANNEL_EDIT) {
 		publisher_release *target = NULL;
 		status = publisher_read_release(root, release, progress, state,
 			&target, error);
+		publisher_buffer *canonical = NULL;
+		const char *experiment = getenv(
+			"PUBLISHER_EXPERIMENT_CHANNEL_DIGEST");
+		if (status == PUBLISHER_OK && experiment &&
+		    !strcmp(experiment, "1"))
+			status = publisher_release_encode(
+				publisher_release_info_get(target), &canonical,
+				error);
+		if (status == PUBLISHER_OK && canonical)
+			status = px_hash(canonical->data, canonical->size,
+				snapshot_sha256, error);
+		publisher_buffer_free(&canonical);
 		publisher_release_free(&target);
 	}
 	channel_document previous{};
@@ -220,8 +234,13 @@ static publisher_status write_channel(const char *release_root,
 			px_clear(error);
 			status = PUBLISHER_OK;
 		}
-		if (status == PUBLISHER_OK && mode == CHANNEL_EDIT)
+		if (status == PUBLISHER_OK && mode == CHANNEL_EDIT) {
 			release = previous.release;
+			if (previous.snapshot_sha256)
+				memcpy(snapshot_sha256,
+					previous.snapshot_sha256,
+					sizeof(snapshot_sha256));
+		}
 	}
 
 	yyjson_mut_doc *doc = status == PUBLISHER_OK
@@ -243,7 +262,10 @@ static publisher_status write_channel(const char *release_root,
 			ok = add_channel_display(doc, object, display);
 		if (!ok || !yyjson_mut_obj_add_str(doc, object, "release",
 			release) || !yyjson_mut_obj_add_str(doc, object,
-			"schema", "publisher.channel/1"))
+			"schema", *snapshot_sha256 ? "publisher.channel/2" :
+				"publisher.channel/1") || (*snapshot_sha256 &&
+			!yyjson_mut_obj_add_str(doc, object, "snapshot_sha256",
+				snapshot_sha256)))
 			status = px_fail(error, PUBLISHER_MEMORY,
 				"Channel JSON allocation failed");
 		size_t size = 0;
@@ -706,9 +728,12 @@ static publisher_status parse_channel_document(const void *data, size_t size,
 	yyjson_val *root = yyjson_doc_get_root(json);
 	const char *schema = channel_text(yyjson_obj_get(root, "schema"));
 	const char *release = channel_text(yyjson_obj_get(root, "release"));
+	bool pinned = schema && !strcmp(schema, "publisher.channel/2");
 	int valid = yyjson_is_obj(root) && schema &&
-		!strcmp(schema, "publisher.channel/1") && px_identifier(release);
+		(pinned || !strcmp(schema, "publisher.channel/1")) &&
+		px_identifier(release);
 	int seen_release = 0, seen_schema = 0, seen_display = 0;
+	const char *snapshot_sha256 = NULL;
 	size_t i, count;
 	yyjson_val *key, *value;
 	publisher_status status = PUBLISHER_OK;
@@ -725,12 +750,17 @@ static publisher_status parse_channel_document(const void *data, size_t size,
 			else if (!strcmp(name, "display") && !seen_display++) {
 				status = decode_channel_display(value,
 					&out->display);
+			} else if (pinned && !snapshot_sha256 &&
+				   !strcmp(name, "snapshot_sha256")) {
+				snapshot_sha256 = channel_text(value);
+				valid = px_digest_valid(snapshot_sha256, 64);
 			} else
 				valid = 0;
 			if (!valid || status != PUBLISHER_OK)
 				break;
 		}
 	}
+	valid &= !pinned || snapshot_sha256 != NULL;
 	if (parse_error.code == YYJSON_READ_ERROR_MEMORY_ALLOCATION)
 		status = PUBLISHER_MEMORY;
 	else if (!valid)
@@ -742,6 +772,7 @@ static publisher_status parse_channel_document(const void *data, size_t size,
 	}
 	out->json = json;
 	out->release = release;
+	out->snapshot_sha256 = snapshot_sha256;
 	out->has_display = seen_display;
 	return PUBLISHER_OK;
 }
@@ -756,9 +787,11 @@ static publisher_status copy_channel_release(const char *release,
 }
 
 publisher_status px_decode_channel(const void *data, size_t size,
-	publisher_buffer **out, publisher_error *error)
+	publisher_buffer **out, publisher_error *error, char digest[65])
 {
 	px_clear(error);
+	if (digest)
+		*digest = 0;
 	if (!out)
 		return px_fail(error, PUBLISHER_INTEGRITY,
 			"Invalid channel metadata");
@@ -768,6 +801,8 @@ publisher_status px_decode_channel(const void *data, size_t size,
 		error);
 	if (status == PUBLISHER_OK)
 		status = copy_channel_release(document.release, out, error);
+	if (status == PUBLISHER_OK && digest && document.snapshot_sha256)
+		memcpy(digest, document.snapshot_sha256, 65);
 	yyjson_doc_free(document.json);
 	return status;
 }

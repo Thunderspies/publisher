@@ -6,7 +6,7 @@
 publisher_status pl_retained_release(pl_fs *fs, const char *key,
 	publisher_release **release, publisher_error *error,
 	const pl_channel_cache *selection = NULL,
-	const char *source_digest = NULL);
+	const char *source_digest = NULL, const char *snapshot_digest = NULL);
 publisher_status pl_remember_release(pl_fs *fs, const char *key,
 	const publisher_release *release, publisher_error *error,
 	const pl_channel_cache *selection = NULL, const char *source = NULL,

@@ -5722,10 +5722,11 @@ static publisher_status read_selected_release(install_context *context,
 	publisher_release **out, publisher_error *error)
 {
 	publisher_error live = {};
-	char required[65] = {}, source[65];
+	char required[65] = {}, snapshot[65] = {}, source[65];
 	publisher_status original = PUBLISHER_OK;
 	if (!options->offline) {
-		original = pl_read_source(options, out, &live, required);
+		original = pl_read_source(options, out, &live, required,
+			context->retention, snapshot);
 		if (original == PUBLISHER_OK)
 			return original;
 		if (!options->channel_cache ||
@@ -5742,7 +5743,7 @@ static publisher_status read_selected_release(install_context *context,
 	}
 	auto status = pl_retained_release(context->retention,
 		options->retained_key, out, error, options->channel_cache,
-		expected_digest);
+		expected_digest, *snapshot ? snapshot : NULL);
 	if (original != PUBLISHER_OK && (status == PUBLISHER_NOT_FOUND ||
 	    (status == PUBLISHER_OK && *required &&
 	     strcmp(publisher_release_info_get(*out)->name, required)))) {
