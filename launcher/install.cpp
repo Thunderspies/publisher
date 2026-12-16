@@ -1550,6 +1550,11 @@ static size_t stage_workers(const install_context *context)
 	return jobs ? jobs : (size_t)PL_DEFAULT_JOBS;
 }
 
+static uint64_t staging_sync_interval(const install_context *context)
+{
+	return (stage_workers(context) == 1 ? 2u : 3u) * PL_STAGED_SPAN_LIMIT;
+}
+
 static void init_range(staging_plan *plan, range_batch *batch, size_t index)
 {
 	auto *job = &batch->jobs[index];
@@ -2177,6 +2182,7 @@ static publisher_status build_stage_plan(staging_plan *plan,
 	if (context->count && !plan->destinations)
 		return plan_memory(error);
 	size_t files = 0;
+	bool direct_archive = false;
 	for (size_t i = 0; i < context->count; ++i) {
 		auto *dest = &context->destinations[i];
 		auto *job = &plan->destinations[i];
@@ -2193,12 +2199,18 @@ static publisher_status build_stage_plan(staging_plan *plan,
 			if (job->count > SIZE_MAX - files)
 				return plan_memory(error);
 			files += job->count;
+			direct_archive |= dest->direct;
 			++plan->pending;
 		}
 	}
 	if (files > SIZE_MAX / sizeof(planned_entry) ||
 	    files > SIZE_MAX / (2 * sizeof(planned_object)))
 		return plan_memory(error);
+	/* Leave room for concurrent fetches while shared ranges wait for
+	 * later archive entries. Cap read-ahead even with more workers. */
+	const size_t workers = stage_workers(context);
+	if (direct_archive && workers > 2)
+		plan->budget = (workers == 3 ? 5u : 7u) * PL_STAGED_SPAN_LIMIT;
 	plan->entry_count = files;
 	plan->entries = (planned_entry *)calloc(files, sizeof(*plan->entries));
 	plan->objects = (planned_object *)calloc(files * 2,
@@ -2827,7 +2839,8 @@ static publisher_status complete_destination(staging_plan *plan,
 		if (status == PUBLISHER_OK && *op.staged) {
 			plan->staged_since_checkpoint += strtoumax(op.stamp,
 				NULL, 10);
-			if (plan->staged_since_checkpoint >= plan->budget) {
+			if (plan->staged_since_checkpoint >=
+			    staging_sync_interval(plan->context)) {
 				status = checkpoint_staging(plan->context,
 					error);
 				plan->staged_since_checkpoint = 0;
@@ -4713,8 +4726,7 @@ static publisher_status stage_destinations(install_context *context,
 	staging_plan plan = {};
 	plan.context = context;
 	/* Allow a payload, a cached-header span and the next download. */
-	plan.budget = stage_workers(context) == 1 ?
-		2u * PL_STAGED_SPAN_LIMIT : 3u * PL_STAGED_SPAN_LIMIT;
+	plan.budget = staging_sync_interval(context);
 	const char *stream_http = getenv("PUBLISHER_EXPERIMENT_STREAM_HTTP");
 	const char *stream_long = getenv("PUBLISHER_EXPERIMENT_STREAM_LONG_HTTP");
 	if (stream_long) {
