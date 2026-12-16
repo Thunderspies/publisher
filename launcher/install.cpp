@@ -1400,6 +1400,7 @@ struct staging_plan {
 	install_context *context;
 	planned_destination *destinations;
 	planned_entry *entries;
+	size_t entry_count;
 	planned_object *objects;
 	size_t object_count;
 	const pl_fetch_route **demand;
@@ -2183,29 +2184,12 @@ static publisher_status build_stage_plan(staging_plan *plan,
 	publisher_error *error)
 {
 	install_context *context = plan->context;
-	size_t files = context->target.count;
-	if (files > SIZE_MAX / (2 * sizeof(planned_object)))
-		return plan_memory(error);
 	plan->destinations = (planned_destination *)calloc(context->count,
 		sizeof(*plan->destinations));
-	plan->entries = (planned_entry *)calloc(files, sizeof(*plan->entries));
-	plan->objects = (planned_object *)calloc(files * 2,
-		sizeof(*plan->objects));
-	plan->demand = (const pl_fetch_route **)calloc(files * 2,
-		sizeof(*plan->demand));
-	object_ref *refs = (object_ref *)calloc(files * 2, sizeof(*refs));
-	publisher_status status = PUBLISHER_OK;
-	if ((context->count && !plan->destinations) ||
-		(files && (!plan->entries || !plan->objects || !plan->demand ||
-			!refs)))
-		status = plan_memory(error);
-	size_t refs_count = 0, next = 0;
-#ifdef PL_PIGGLE_SESSION
-	bool load_route = context->share_channels &&
-		!context->options->offline &&
-		context->reuse_staged_verification;
-#endif
-	for (size_t i = 0; status == PUBLISHER_OK && i < context->count; ++i) {
+	if (context->count && !plan->destinations)
+		return plan_memory(error);
+	size_t files = 0;
+	for (size_t i = 0; i < context->count; ++i) {
 		auto *dest = &context->destinations[i];
 		auto *job = &plan->destinations[i];
 		job->context = context;
@@ -2217,9 +2201,39 @@ static publisher_status build_stage_plan(staging_plan *plan,
 		job->finished = dest->retained ||
 			dest->checkpoint.phase >= PL_TXN_READY ||
 			(in_place && !job->count && !dest->direct);
+		if (!job->finished) {
+			if (job->count > SIZE_MAX - files)
+				return plan_memory(error);
+			files += job->count;
+			++plan->pending;
+		}
+	}
+	if (files > SIZE_MAX / sizeof(planned_entry) ||
+	    files > SIZE_MAX / (2 * sizeof(planned_object)))
+		return plan_memory(error);
+	plan->entry_count = files;
+	plan->entries = (planned_entry *)calloc(files, sizeof(*plan->entries));
+	plan->objects = (planned_object *)calloc(files * 2,
+		sizeof(*plan->objects));
+	plan->demand = (const pl_fetch_route **)calloc(files * 2,
+		sizeof(*plan->demand));
+	object_ref *refs = (object_ref *)calloc(files * 2, sizeof(*refs));
+	publisher_status status = PUBLISHER_OK;
+	if (files && (!plan->entries || !plan->objects || !plan->demand ||
+		      !refs))
+		status = plan_memory(error);
+	size_t refs_count = 0, next = 0;
+#ifdef PL_PIGGLE_SESSION
+	bool load_route = context->share_channels &&
+		!context->options->offline &&
+		context->reuse_staged_verification;
+#endif
+	for (size_t i = 0; status == PUBLISHER_OK && i < context->count; ++i) {
+		auto *dest = &context->destinations[i];
+		auto *job = &plan->destinations[i];
 		if (job->finished)
 			continue;
-		++plan->pending;
+		const bool in_place = dest->edit && !dest->edit->rebuild;
 		job->entries = files ? plan->entries + next : NULL;
 		for (size_t j = 0; j < job->count; ++j) {
 			auto *entry = &plan->entries[next++];
@@ -3421,7 +3435,7 @@ static void free_stage_plan(staging_plan *plan)
 		pl_archive_session_close(&plan->destinations[i].session);
 #endif
 	}
-	for (size_t i = 0; plan->entries && i < plan->context->target.count;
+	for (size_t i = 0; plan->entries && i < plan->entry_count;
 	     ++i)
 		free(plan->entries[i].local_header);
 	if (plan->early && plan->early != plan->ranges)
