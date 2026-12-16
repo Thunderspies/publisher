@@ -1343,6 +1343,7 @@ struct planned_destination {
 	planned_entry *entries;
 	size_t count;
 	size_t next;
+	size_t prefetch;
 	size_t ready;
 	size_t completed;
 	bool busy;
@@ -2835,6 +2836,8 @@ static publisher_status complete_destination(staging_plan *plan,
 		return status;
 	}
 	auto *entry = &job->entries[job->next];
+	if (job->result != STAGED_ENTRY)
+		job->prefetch = job->next;
 	if (job->result == NEED_PAYLOAD) {
 #ifdef PL_PIGGLE_SESSION
 		if (entry->local || entry->pigg_index) {
@@ -2999,6 +3002,33 @@ static bool range_available(const staging_plan *plan, const planned_range *job)
 
 static planned_range *next_prefetch(staging_plan *plan)
 {
+	bool blocked = false;
+	const size_t count = plan->context->count;
+	if (!plan->stream_http && stage_workers(plan->context) > 1) {
+		for (size_t i = 0; i < count; ++i) {
+			auto *dest = &plan->destinations[
+				(plan->next_destination + i) % count];
+			if (dest->finished || !dest->target->direct)
+				continue;
+			size_t first = dest->next + (dest->busy ? dest->ready : 0);
+			if (dest->prefetch < first)
+				dest->prefetch = first;
+			for (; dest->prefetch < dest->count; ++dest->prefetch) {
+				auto *input = waiting_input(
+					&dest->entries[dest->prefetch]);
+				if (!input || input->job->state != RANGE_PLANNED ||
+				    input->job->span->size > PL_STAGED_SPAN_LIMIT)
+					continue;
+				if (range_available(plan, input->job))
+					return input->job;
+				blocked = true;
+				break;
+			}
+		}
+	}
+	/* Leave room for the next archive inputs before speculative work. */
+	if (blocked)
+		return NULL;
 	for (auto *batch = plan->ranges; batch; batch = batch->next)
 		for (size_t i = 0; i < batch->count; ++i) {
 			auto *job = &batch->jobs[i];

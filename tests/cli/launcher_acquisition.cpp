@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <string>
 #include <string.h>
@@ -947,6 +948,75 @@ TEST_F(LauncherAcquisition, ReclaimsConsumedRangeBytesBeforeSpilling)
 }
 
 #ifdef PL_PIGGLE_SESSION
+TEST_F(LauncherAcquisition, PrefetchesInArchiveEntryOrder)
+{
+	publisher_test::HttpServer server(repository, 2);
+	std::string payloads[] = {"first payload", "second payload",
+		"third payload"};
+	std::sort(std::begin(payloads), std::end(payloads),
+		[](const std::string &a, const std::string &b) {
+			return sha256(a) > sha256(b);
+		});
+	const char *names[] = {"a.bin", "b.bin", "z.bin"};
+	std::string paths[3], keys[3];
+	std::vector<publisher_test::CatalogPack> packs;
+	std::vector<publisher_test::CatalogObject> objects;
+	std::vector<std::pair<std::string, std::string>> records;
+	publisher_release_entry entries[3]{};
+	for (size_t i = 0; i < 3; ++i) {
+		const auto &payload = payloads[i];
+		const auto digest = sha256(payload);
+		paths[i] = "/packs/" + digest + ".hogg";
+		server.respond(paths[i], 206, payload, "",
+			"Content-Range: bytes 0-" +
+			std::to_string(payload.size() - 1) + "/" +
+			std::to_string(payload.size()) + "\r\n");
+		server.gate(paths[i]);
+		ASSERT_NO_FATAL_FAILURE(capture(payload, false, 0, names[i]));
+		const auto *info = publisher_version_info(version);
+		keys[i] = info->version;
+		publisher_buffer *metadata = nullptr;
+		ASSERT_EQ(publisher_version_encode(info, &metadata, &error),
+			PUBLISHER_OK) << error.message;
+		records.emplace_back(keys[i], std::string(
+			(const char *)publisher_buffer_data(metadata),
+			publisher_buffer_size(metadata)));
+		publisher_buffer_free(&metadata);
+		packs.push_back({digest, payload.size(), true});
+		objects.push_back({digest, i, 0, payload.size()});
+		entries[i] = {names[i], keys[i].c_str(), PUBLISHER_ASSET,
+			"assets.hogg"};
+	}
+	write_bytes(root / "files/catalog.bin",
+		publisher_test::catalog_fixture(packs, objects, records));
+	publisher_release_info release{};
+	release.name = "packed";
+	release.entries = entries;
+	release.entry_count = 3;
+	const auto releases = (root / "releases").u8string();
+	ASSERT_EQ(publisher_write_release(releases.c_str(), &release, nullptr,
+		nullptr, &error), PUBLISHER_OK) << error.message;
+	const auto source = (root / "releases/snapshots/packed.bin").u8string();
+	const auto install = (root / "install").u8string();
+	const char *providers[] = {server.url.c_str()};
+	pl_options options{};
+	options.source = source.c_str();
+	options.install = install.c_str();
+	options.repositories = providers;
+	options.repository_count = 1;
+	options.jobs = 2;
+	pl_result installed{};
+	auto result = std::async(std::launch::async, [&] {
+		return pl_install(&options, &installed, &error);
+	});
+	EXPECT_TRUE(server.wait_for_request(paths[1], std::chrono::seconds(3)));
+	EXPECT_EQ(server.requests(paths[2]), 0u);
+	for (const auto &path : paths)
+		server.release(path);
+	EXPECT_EQ(result.get(), PUBLISHER_OK) << error.message;
+	EXPECT_EQ(installed.files, 3u);
+}
+
 TEST_F(LauncherAcquisition, RestoresConsecutiveObjectsInOneRange)
 {
 	check_shared_ranges(RangeCase::evict);
