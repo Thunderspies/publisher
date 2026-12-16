@@ -685,7 +685,7 @@ TEST_F(GuiControllerTest, ReviewIsUnnamedCoherentAndReadOnly)
 	EXPECT_EQ(publisher_test::read(workspace /
 		".publisher/state.sqlite3"), state);
 	EXPECT_EQ(publisher_strings_count(snapshot->releases), 0u);
-	EXPECT_FALSE(fs::exists(workspace / "releases/snapshots/draft.json"));
+	EXPECT_FALSE(fs::exists(workspace / "releases/snapshots/draft.bin"));
 }
 
 TEST_F(GuiControllerTest, PublishVerifiesAndCommitsWithoutCallerPreview)
@@ -778,7 +778,7 @@ TEST_F(GuiControllerTest, CorruptPublishCanRepairAndRetryTheSameName)
 	EXPECT_EQ(snapshot->status, PUBLISHER_INTEGRITY);
 	EXPECT_EQ(snapshot->publication_completed, 0);
 	EXPECT_FALSE(fs::exists(workspace /
-		"releases/snapshots/repaired.json"));
+		"releases/snapshots/repaired.bin"));
 	EXPECT_GT(publisher_changes_count(snapshot->changes), 0u);
 	publisher_test::write(object,
 		publisher_test::read(source / "Game.exe"));
@@ -788,7 +788,7 @@ TEST_F(GuiControllerTest, CorruptPublishCanRepairAndRetryTheSameName)
 	EXPECT_EQ(snapshot->publication_completed, 1);
 	EXPECT_EQ(snapshot->verified_local_count, 1u);
 	EXPECT_TRUE(fs::is_regular_file(workspace /
-		"releases/snapshots/repaired.json"));
+		"releases/snapshots/repaired.bin"));
 }
 
 TEST_F(GuiControllerTest, ChangedDraftRejectsPublishUntilTheReviewIsRefreshed)
@@ -815,7 +815,7 @@ TEST_F(GuiControllerTest, ChangedDraftRejectsPublishUntilTheReviewIsRefreshed)
 	EXPECT_EQ(snapshot->publication_completed, 0);
 	EXPECT_EQ(publisher_selections_count(snapshot->selections), 0u);
 	EXPECT_FALSE(fs::exists(workspace /
-		"releases/snapshots/current.json"));
+		"releases/snapshots/current.bin"));
 	snapshot = review();
 	ASSERT_NE(snapshot, nullptr);
 	ASSERT_EQ(snapshot->status, PUBLISHER_OK) << snapshot->error.message;
@@ -846,7 +846,7 @@ TEST_F(GuiControllerTest, InvalidAndReusedPublishNamesStopBeforeVerification)
 	snapshot = publish("existing", token.c_str());
 	ASSERT_NE(snapshot, nullptr);
 	ASSERT_EQ(snapshot->status, PUBLISHER_OK) << snapshot->error.message;
-	fs::path release = workspace / "releases/snapshots/existing.json";
+	fs::path release = workspace / "releases/snapshots/existing.bin";
 	std::string bytes = publisher_test::read(release);
 	std::string version = publisher_selections_data(
 		snapshot->selections)[0].version;
@@ -931,7 +931,7 @@ TEST_F(GuiControllerTest, MalformedReviewTokensNeverPublish)
 			EXPECT_EQ(status, PUBLISHER_INVALID) << error.message;
 		}
 		EXPECT_FALSE(fs::exists(workspace /
-			"releases/snapshots/invalid-token.json"));
+			"releases/snapshots/invalid-token.bin"));
 	}
 }
 
@@ -955,7 +955,7 @@ TEST_F(GuiControllerTest, LatePublishFailureReportsVisiblePublication)
 	EXPECT_NE(snapshot->status, PUBLISHER_OK);
 	EXPECT_EQ(snapshot->publication_completed, 1);
 	EXPECT_TRUE(fs::is_regular_file(workspace /
-		"releases/snapshots/visible.json"));
+		"releases/snapshots/visible.bin"));
 	EXPECT_GT(publisher_changes_count(snapshot->changes), 0u);
 }
 
@@ -2055,7 +2055,7 @@ TEST_F(GuiControllerTest, ExactSelectionSurvivesRecaptureAndSourceRemoval)
 	ASSERT_NE(snapshot, nullptr);
 	ASSERT_EQ(snapshot->status, PUBLISHER_OK) << snapshot->error.message;
 	EXPECT_FALSE(fs::exists(
-		workspace / "releases/snapshots/release1.json"));
+		workspace / "releases/snapshots/release1.bin"));
 	request.command = GUI_COMMIT;
 	snapshot = run(request);
 	ASSERT_NE(snapshot, nullptr);
@@ -2310,7 +2310,7 @@ TEST_F(GuiControllerTest, RefreshFailureCannotReclassifySuccessfulPublication)
 	snapshot = run(request);
 	ASSERT_NE(snapshot, nullptr);
 	EXPECT_TRUE(fs::is_regular_file(
-		workspace / "releases/snapshots/published.json"));
+		workspace / "releases/snapshots/published.bin"));
 	ASSERT_NE(snapshot->inspected, nullptr);
 	EXPECT_EQ(snapshot->status, PUBLISHER_OK) << snapshot->error.message;
 	EXPECT_EQ(snapshot->refresh_error.status, PUBLISHER_INTEGRITY);
@@ -3369,7 +3369,7 @@ TEST_F(GuiControllerTest, NewEmptyDraftKeepsContextPublishedFilesAndPreferences)
 	ASSERT_NE(snapshot, nullptr);
 	ASSERT_EQ(snapshot->status, PUBLISHER_OK) << snapshot->error.message;
 	uint64_t revision = snapshot->draft_revision;
-	fs::path manifest = workspace / "releases/snapshots/published.json";
+	fs::path manifest = workspace / "releases/snapshots/published.bin";
 	std::string published = publisher_test::read(manifest);
 	std::string remembered = publisher_test::read(preferences);
 	fs::path metadata = repository / "versions" / (asset + ".json");
@@ -3444,7 +3444,7 @@ TEST_F(GuiControllerTest, NewImportedDraftKeepsCatalogAndLoadsCompleteBase)
 	ASSERT_EQ(publisher_write_release(downloaded.c_str(), &base,
 		nullptr, nullptr, &error), PUBLISHER_OK) << error.message;
 	std::string manifest = (temporary.path /
-		"downloaded/snapshots/base.json").u8string();
+		"downloaded/snapshots/base.bin").u8string();
 	uint64_t revision = snapshot->draft_revision;
 	gui_request request{};
 	request.command = GUI_NEW_DRAFT;
@@ -3574,7 +3574,7 @@ TEST_F(GuiControllerTest, NewDraftLatestOverlaysCopiedBaseAtomically)
 	ASSERT_EQ(publisher_write_release(directory.c_str(), &base,
 		nullptr, nullptr, &error), PUBLISHER_OK) << error.message;
 	std::string manifest = (temporary.path /
-		"downloaded/snapshots/downloaded.json").u8string();
+		"downloaded/snapshots/downloaded.bin").u8string();
 	gui_request request{};
 	request.command = GUI_NEW_DRAFT;
 	request.base_file = manifest.c_str();
@@ -3637,8 +3637,8 @@ TEST_F(GuiControllerTest, NewDraftDefaultPrefersCompletedChoiceAcrossRestart)
 			nullptr, nullptr, &error), PUBLISHER_OK)
 			<< error.message;
 	}
-	fs::path first = workspace / "releases/snapshots/a-first.json";
-	fs::path last = workspace / "releases/snapshots/z-last.json";
+	fs::path first = workspace / "releases/snapshots/a-first.bin";
+	fs::path last = workspace / "releases/snapshots/z-last.bin";
 	auto now = fs::file_time_type::clock::now();
 	fs::last_write_time(first, now - std::chrono::seconds(2));
 	fs::last_write_time(last, now);

@@ -59,9 +59,9 @@ any entry without following a continuing parent relationship. A launcher can
 interpret one manifest without reconstructing authoring history or applying
 mod precedence rules.
 
-Snapshots store fingerprint strings in arrays under each archive path or `loose`.
-Logical names and kinds are not repeated: fingerprints already carry name
-checksums, and placement determines the required handling. Metadata is needed
+Published snapshots group raw 64-byte fingerprints by archive path or loose
+placement. Fingerprints carry name checksums, and placement determines the
+required handling. Metadata is needed
 when materializing files, not when displaying or importing a release. Empty
 archive arrays retain explicit empty destinations.
 

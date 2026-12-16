@@ -252,7 +252,7 @@ static void interrupt_init(const std::string &cli, bool display, bool json)
 {
 	publisher_test::TemporaryDirectory temporary;
 	publisher_test::HttpServer server(temporary.path);
-	const std::string path = "/releases/snapshots/stable.json";
+	const std::string path = "/releases/snapshots/stable.bin";
 	server.respond(path, 200, stable_release());
 	server.gate(path, false, 12s);
 	fs::path output = temporary.path / "stdout";
@@ -341,7 +341,7 @@ static void interrupt_init(const std::string &cli, bool display, bool json)
 			if (line.find("\"phase\":\"transfer\"") !=
 				std::string::npos) {
 				++transfer_count;
-				require(line.find("snapshots/stable.json") !=
+				require(line.find("snapshots/stable.bin") !=
 					std::string::npos,
 					"Transfer progress omitted path");
 			}
@@ -475,7 +475,7 @@ static void interrupt_after_publication(const std::string &cli)
 	Child child({cli, "--workspace", root.u8string(), "--json",
 		"--progress", "never", "commit", "late001"},
 		output, diagnostic);
-	fs::path manifest = root / "releases" / "snapshots" / "late001.json";
+	fs::path manifest = root / "releases" / "snapshots" / "late001.bin";
 	auto deadline = std::chrono::steady_clock::now() + 5s;
 	while (!fs::exists(manifest) &&
 	       std::chrono::steady_clock::now() < deadline)
@@ -490,7 +490,18 @@ static void interrupt_after_publication(const std::string &cli)
 	require(child.exit_code == 0,
 		"Late SIGINT changed a committed commit's result: " +
 		publisher_test::read(diagnostic));
-	require(publisher_test::read(output) == publisher_test::read(manifest),
+	publisher_release *release = nullptr;
+	publisher_buffer *json = nullptr;
+	require(publisher_read_release((root / "releases").u8string().c_str(),
+		"late001", nullptr, nullptr, &release, &error) == PUBLISHER_OK,
+		error.message);
+	require(publisher_release_encode(publisher_release_info_get(release),
+		&json, &error) == PUBLISHER_OK, error.message);
+	const std::string expected((const char *)publisher_buffer_data(json),
+		publisher_buffer_size(json));
+	publisher_buffer_free(&json);
+	publisher_release_free(&release);
+	require(publisher_test::read(output) == expected,
 		"Late SIGINT suppressed the successful release result");
 	require(publisher_test::read(diagnostic).empty(),
 		"Successful commit emitted a cancellation diagnostic");

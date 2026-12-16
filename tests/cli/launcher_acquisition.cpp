@@ -1,3 +1,4 @@
+#include "../catalog_fixture.hpp"
 #include "../../launcher/packed.h"
 #include "../../src/internal.h"
 #include "../../src/low_level.hpp"
@@ -839,20 +840,8 @@ void LauncherAcquisition::check_shared_ranges(RangeCase scenario)
 		respond(prefix + 1, left.substr(prefix + 1));
 	}
 
-	std::unique_ptr<yyjson_mut_doc, decltype(&yyjson_mut_doc_free)> doc(
-		yyjson_mut_doc_new(nullptr), yyjson_mut_doc_free);
-	ASSERT_NE(doc, nullptr);
-	auto *catalog = yyjson_mut_obj(doc.get());
-	yyjson_mut_doc_set_root(doc.get(), catalog);
-	yyjson_mut_obj_add_str(doc.get(), catalog, "schema",
-		"publisher.pack-catalog/1");
-	auto *packs = yyjson_mut_obj_add_obj(doc.get(), catalog, "packs");
-	auto *objects = yyjson_mut_obj_add_obj(doc.get(), catalog, "objects");
-	auto *records = yyjson_mut_obj_add_obj(doc.get(), catalog, "versions");
-	yyjson_mut_obj_add_arr(doc.get(), catalog, "retired");
-	auto *desc = yyjson_mut_obj_add_obj(doc.get(), packs, pack.c_str());
-	yyjson_mut_obj_add_bool(doc.get(), desc, "base", true);
-	yyjson_mut_obj_add_uint(doc.get(), desc, "size", pack_size);
+	std::vector<publisher_test::CatalogObject> objects;
+	std::vector<std::pair<std::string, std::string>> records;
 
 	const char *names[] = {"a.bin", "b.bin", "c.bin", "x.bin", "y.bin",
 		evict ? "x2.bin" : "d.bin"};
@@ -878,24 +867,17 @@ void LauncherAcquisition::check_shared_ranges(RangeCase scenario)
 		publisher_buffer *metadata = nullptr;
 		ASSERT_EQ(px_version_serialize(version, &metadata, &error),
 			PUBLISHER_OK) << error.message;
-		yyjson_mut_obj_add_strncpy(doc.get(), records, keys[i].c_str(),
+		records.emplace_back(keys[i], std::string(
 			(const char *)publisher_buffer_data(metadata),
-			publisher_buffer_size(metadata));
+			publisher_buffer_size(metadata)));
 		publisher_buffer_free(&metadata);
-		auto *object = yyjson_mut_obj_add_obj(doc.get(), objects,
-			digests[i].c_str());
-		yyjson_mut_obj_add_str(doc.get(), object, "pack", pack.c_str());
-		yyjson_mut_obj_add_uint(doc.get(), object, "offset",
-			offsets[i]);
-		yyjson_mut_obj_add_uint(doc.get(), object, "size",
-			bytes.size());
+		objects.push_back({digests[i], 0, offsets[i], bytes.size()});
 		entries[i] = {names[i], keys[i].c_str(), PUBLISHER_ASSET,
 			"assets.hogg"};
 	}
-	char *json = yyjson_mut_write(doc.get(), 0, nullptr);
-	ASSERT_NE(json, nullptr);
-	write_bytes(root / "files" / "catalog.json", json);
-	free(json);
+	write_bytes(root / "files/catalog.bin",
+		publisher_test::catalog_fixture({{pack, pack_size, true}},
+			objects, records));
 	publisher_release_info release{};
 	release.name = "packed";
 	release.entries = entries;
@@ -904,7 +886,7 @@ void LauncherAcquisition::check_shared_ranges(RangeCase scenario)
 	ASSERT_EQ(publisher_write_release(releases.c_str(), &release, nullptr,
 		nullptr, &error), PUBLISHER_OK) << error.message;
 	const auto source = (root / "releases" / "snapshots" /
-		"packed.json").u8string();
+		"packed.bin").u8string();
 	const auto install = (root / "install").u8string();
 	const char *providers[] = {server.url.c_str()};
 	pl_options options{};
@@ -1030,11 +1012,9 @@ TEST_F(LauncherAcquisition, HandlesEmptyLooseAndIndexedObjects)
 	const std::string base = root.u8string();
 	const std::string empty = sha256("");
 	const std::string pack(64, 'a');
-	write_bytes(root / "packed/catalog.json",
-		"{\"schema\":\"publisher.pack-catalog/1\",\"packs\":{\"" +
-		pack + "\":{\"base\":true,\"size\":30}},\"versions\":{},"
-		"\"objects\":{\"" + empty + "\":{\"offset\":30,\"pack\":\"" +
-		pack + "\",\"size\":0}},\"retired\":[]}");
+	write_bytes(root / "packed/catalog.bin",
+		publisher_test::catalog_fixture({{pack, 30, true}},
+			{{empty, 0, 30, 0}}));
 
 	const char *roots[] = {loose.c_str(), packed.c_str()};
 	pl_options options{};
@@ -1120,4 +1100,100 @@ int main(int argc, char **argv)
 {
 	testing::InitGoogleTest(&argc, argv);
 	return RUN_ALL_TESTS();
+}
+
+TEST_F(LauncherAcquisition, IndexedCatalogPinsAndCachesSelectedRanges)
+{
+	ASSERT_NO_FATAL_FAILURE(capture("payload", false, 0));
+	const auto *info = publisher_version_info(version);
+	publisher_buffer *descriptor = nullptr;
+	ASSERT_EQ(publisher_version_encode(info, &descriptor, &error),
+		PUBLISHER_OK);
+	pack_version entry{info->version, (const char *)descriptor->data,
+		descriptor->size};
+	std::string pack_id(64, 'b');
+	pack_file pack{pack_id.c_str(), 20000, true};
+	std::vector<std::string> keys;
+	for (int i = 0; i < 16000; ++i)
+		keys.push_back(sha256(std::to_string(i)));
+	std::vector<pack_object> objects;
+	for (const auto &key : keys)
+		objects.push_back({key.c_str(), &pack, 0,
+			objects.size(), 1, 0});
+	objects.push_back({info->sha256, &pack, 0, 16000, 7, 0});
+	pack_repository records{};
+	records.files = &pack;
+	records.file_count = 1;
+	records.objects = objects.data();
+	records.object_count = objects.size();
+	records.versions = &entry;
+	records.version_count = 1;
+	publisher_buffer *encoded = nullptr;
+	ASSERT_EQ(px_catalog_encode(&records, &encoded, &error), PUBLISHER_OK);
+	publisher_buffer_free(&descriptor);
+	std::string data((const char *)encoded->data, encoded->size);
+	ASSERT_EQ(data.at(24), 2);
+	pack_repository decoded{};
+	decoded.catalog = encoded;
+	ASSERT_EQ(px_catalog_decode(&decoded, 0, &error), PUBLISHER_OK);
+	EXPECT_EQ(decoded.object_count, objects.size());
+	EXPECT_EQ(decoded.version_count, 1u);
+	px_packed_clear(&decoded);
+
+	auto block = [&](size_t i) {
+		size_t offset = 25 + 514 * 44;
+		for (size_t j = 0; j < i; ++j) {
+			size_t field = 25 + 44 * j + 8;
+			for (unsigned k = 0; k < 4; ++k)
+				offset += size_t((unsigned char)data[field + k])
+					<< (8 * k);
+		}
+		return offset;
+	};
+	size_t object = 1 + std::stoul(std::string(info->sha256, 2), 0, 16);
+	for (bool corrupt : {false, true}) {
+		publisher_test::HttpServer server(root);
+		auto serve = [&](size_t start, size_t end) {
+			std::string range = std::to_string(start) + "-" +
+				std::to_string(end - 1);
+			auto bytes = data.substr(start, end - start);
+			if (corrupt && start == block(object))
+				bytes.back() ^= 1;
+			server.respond_variant("/catalog.bin", 206, bytes,
+				"Content-Range: bytes " + range + "/" +
+				std::to_string(data.size()) + "\r\n",
+				"Range: bytes=" + range);
+		};
+		serve(0, 32768);
+		serve(block(257), block(513));
+		ASSERT_GT(block(object), 32768u);
+		serve(block(object), block(object + 1));
+		pl_options options{};
+		const char *url = server.url.c_str();
+		options.repositories = &url;
+		options.repository_count = 1;
+		pl_packed *packed = nullptr;
+		ASSERT_EQ(pl_packed_open(&options, &packed, &error),
+			PUBLISHER_OK);
+		pl_packed_select(packed, &entry.id, 1);
+		publisher_version *found = nullptr;
+		ASSERT_EQ(pl_packed_version(packed, entry.id, &found, &error),
+			PUBLISHER_OK) << error.message;
+		publisher_version_free(&found);
+		pl_packed_finish_versions(packed);
+		pl_fetch_route route{};
+		auto resolve = [&] {
+			return pl_packed_resolve(packed, info->sha256, 7, 0,
+				&route, &error);
+		};
+		if (corrupt) {
+			EXPECT_EQ(resolve(), PUBLISHER_INTEGRITY);
+		} else {
+			EXPECT_EQ(resolve(), PUBLISHER_OK) << error.message;
+			EXPECT_EQ(resolve(), PUBLISHER_OK);
+			EXPECT_EQ(route.offset, 16000u);
+		}
+		EXPECT_EQ(server.requests("/catalog.bin"), 3u);
+		pl_packed_free(&packed);
+	}
 }

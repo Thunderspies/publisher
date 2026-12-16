@@ -453,7 +453,7 @@ protected:
 			nullptr, nullptr, &error), PUBLISHER_OK)
 			<< error.message;
 		base_path = (temporary.path /
-			"downloaded/snapshots/downloaded.json").u8string();
+			"downloaded/snapshots/downloaded.bin").u8string();
 	}
 
 	void dirty_empty_draft_requires_ack(int launch, int placement)
@@ -807,7 +807,7 @@ TEST_F(GuiWorkflow, FrozenReviewSurvivesRefreshAndRequiresClickAfterConflict)
 	EXPECT_EQ(app->review_page, 1);
 	EXPECT_STREQ(app->release_name, "reviewed");
 	EXPECT_FALSE(std::filesystem::exists(
-		temporary.path / "workspace/releases/snapshots/reviewed.json"));
+		temporary.path / "workspace/releases/snapshots/reviewed.bin"));
 	frozen = publisher_release_info_get(app->reviewed_release);
 	ASSERT_NE(frozen, nullptr);
 	EXPECT_STREQ(frozen->entries[0].version, replacement.c_str());
@@ -861,7 +861,7 @@ TEST_F(GuiWorkflow, VerificationFailurePreservesReviewForAnExplicitRetry)
 	EXPECT_EQ(token, app->publish_review_token);
 	EXPECT_FALSE(app->publication_completed);
 	EXPECT_FALSE(std::filesystem::exists(
-		temporary.path / "workspace/releases/snapshots/repair.json"));
+		temporary.path / "workspace/releases/snapshots/repair.bin"));
 	publisher_test::write(object, original);
 	frame();
 	ASSERT_NO_FATAL_FAILURE(click_text("Verify and publish"));
@@ -1763,7 +1763,7 @@ TEST_F(GuiWorkflow, PublishedLoadFailureWaitsForRetryAndRemovalClearsSelection)
 	ASSERT_NO_FATAL_FAILURE(open_renderer());
 	app->tab = GUI_TAB_PUBLISHED;
 	auto manifest = temporary.path /
-		"workspace/releases/snapshots/alpha.json";
+		"workspace/releases/snapshots/alpha.bin";
 	std::string bytes = publisher_test::read(manifest);
 	publisher_test::write(manifest, "broken manifest");
 	ASSERT_TRUE(gui_release_select(app, "alpha"));
@@ -2283,7 +2283,7 @@ TEST_F(GuiWorkflow, CleanArchiveOnlyBaseRequiresReplacementAcknowledgement)
 	ASSERT_EQ(publisher_write_release(directory.c_str(), &base,
 		nullptr, nullptr, &error), PUBLISHER_OK) << error.message;
 	std::string manifest = (temporary.path /
-		"archive-base/snapshots/base.json").u8string();
+		"archive-base/snapshots/base.bin").u8string();
 	gui_request request = {};
 	request.command = GUI_NEW_DRAFT;
 	request.base_file = manifest.c_str();

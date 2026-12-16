@@ -95,23 +95,22 @@ publisher_status px_native_repository(const char *repository, char **out,
 	return status;
 }
 
-publisher_status px_write_release_bytes(const char *release_root,
-	const char *name, const publisher_buffer *bytes, int replace,
+publisher_status px_write_snapshot(const char *release_root,
+	const publisher_release *release, int replace,
 	publisher_progress_fn progress, void *state, publisher_error *error)
 {
-	publisher_status status = px_check_identifier(name, "release", error);
+	const char *name = release->info.name;
 	char *root = NULL;
-	if (status == PUBLISHER_OK)
-		status = px_native_repository(release_root, &root, error);
-	if (status == PUBLISHER_OK && !bytes)
-		status = px_fail(error, PUBLISHER_INVALID,
-			"Encoded release is required");
+	publisher_status status =
+		px_native_repository(release_root, &root, error);
 	if (status == PUBLISHER_OK)
 		status = px_progress(progress, state, "publish", name, 0, 1,
 			error);
+	publisher_buffer *bytes = NULL;
+	if (status == PUBLISHER_OK)
+		status = px_snapshot_encode(release, &bytes, error);
 	char relative[128];
-	snprintf(relative, sizeof(relative), "snapshots/%s.json",
-		name ? name : "");
+	snprintf(relative, sizeof(relative), "snapshots/%s.bin", name);
 	char *path = root ? px_join(root, relative) : NULL;
 	if (status == PUBLISHER_OK)
 		status = path ? px_write(path, publisher_buffer_data(bytes),
@@ -121,6 +120,7 @@ publisher_status px_write_release_bytes(const char *release_root,
 				"Release path allocation failed");
 	free(path);
 	free(root);
+	publisher_buffer_free(&bytes);
 	return status;
 }
 
@@ -133,11 +133,16 @@ publisher_status publisher_write_release(const char *release_root,
 		return px_fail(error, PUBLISHER_INVALID,
 			"A native release repository is required");
 	publisher_buffer *bytes = NULL;
+	publisher_release *release = NULL;
 	publisher_status status = publisher_release_encode(info, &bytes, error);
 	if (status == PUBLISHER_OK)
-		status = px_write_release_bytes(release_root, info->name, bytes,
-			0, progress, state, error);
+		status = publisher_release_decode(publisher_buffer_data(bytes),
+			publisher_buffer_size(bytes), &release, error);
 	publisher_buffer_free(&bytes);
+	if (status == PUBLISHER_OK)
+		status = px_write_snapshot(release_root, release, 0, progress,
+			state, error);
+	publisher_release_free(&release);
 	return status;
 }
 
@@ -287,6 +292,7 @@ static int document_name_compare(const void *left, const void *right)
 }
 
 publisher_status px_named_documents(const char *root, const char *child,
+	const char *extension,
 	publisher_strings **out, publisher_error *error)
 {
 	*out = NULL;
@@ -299,11 +305,13 @@ publisher_status px_named_documents(const char *root, const char *child,
 		return status;
 	publisher_strings *files = *out;
 	size_t count = 0;
+	size_t suffix = strlen(extension);
 	for (size_t i = 0; i < files->count; ++i) {
 		char *name = files->items[i];
 		size_t length = strlen(name);
-		if (length > 5 && !strcmp(name + length - 5, ".json")) {
-			name[length - 5] = 0;
+		if (length > suffix &&
+		    !strcmp(name + length - suffix, extension)) {
+			name[length - suffix] = 0;
 			if (px_identifier(name)) {
 				files->items[count++] = name;
 				continue;
@@ -362,7 +370,8 @@ publisher_status publisher_list_channels(const char *release_root,
 	publisher_status status = px_native_repository(release_root, &root, error);
 	publisher_strings *names = NULL;
 	if (status == PUBLISHER_OK)
-		status = px_named_documents(root, "channels", &names, error);
+		status = px_named_documents(root, "channels", ".json", &names,
+			error);
 	if (status == PUBLISHER_OK) {
 		*out = (publisher_channels *)calloc(1, sizeof(**out));
 		if (!*out)
@@ -420,7 +429,7 @@ publisher_status publisher_read_release(const char *repository,
 	if (status != PUBLISHER_OK)
 		return status;
 	char relative[90];
-	snprintf(relative, sizeof(relative), "snapshots/%s.json", name);
+	snprintf(relative, sizeof(relative), "snapshots/%s.bin", name);
 	publisher_buffer *bytes = NULL;
 	status = px_progress(
 		progress, state, "metadata", relative, 0, 0, error);

@@ -795,6 +795,300 @@ static inline publisher_status allocate_release_collections(
 	return PUBLISHER_OK;
 }
 
+static const unsigned char snapshot_magic[] =
+	{0x89, 'P', 'S', 'N', 'A', 'P', '\n', 1};
+static constexpr size_t snapshot_header = sizeof(snapshot_magic) + 12 + 1;
+static constexpr size_t snapshot_fingerprint = 64;
+
+bool px_snapshot_binary(const void *data, size_t size)
+{
+	return data && size >= sizeof(snapshot_magic) - 1 &&
+		!memcmp(data, snapshot_magic, sizeof(snapshot_magic) - 1);
+}
+
+static void snapshot_write_count(unsigned char **next, uint32_t count)
+{
+	for (unsigned int i = 0; i < 4; ++i)
+		*(*next)++ = (unsigned char)(count >> (i * 8));
+}
+
+static void snapshot_write_text(unsigned char **next, const char *value)
+{
+	size_t size = strlen(value) + 1;
+	memcpy(*next, value, size);
+	*next += size;
+}
+
+static void snapshot_write_entries(unsigned char **next,
+	const publisher_release_entry *entries, size_t count)
+{
+	for (size_t i = 0; i < count; ++i) {
+		publisher_fingerprint_info decoded;
+		publisher_fingerprint_decode(entries[i].version, &decoded, NULL);
+		memcpy(*next, decoded.name_sha256, 32);
+		memcpy(*next + 32, decoded.metadata_sha256, 32);
+		*next += snapshot_fingerprint;
+	}
+}
+
+publisher_status px_snapshot_encode(const publisher_release *release,
+	publisher_buffer **out, publisher_error *error)
+{
+	*out = NULL;
+	const publisher_release_info *info = &release->info;
+	const char *entrypoint = info->entrypoint ? info->entrypoint : "";
+	/* These counts and strings came from a bounded canonical JSON codec. */
+	uint64_t size = snapshot_header + strlen(info->name) + 1 +
+		strlen(entrypoint) + 1 +
+		(uint64_t)info->entry_count * snapshot_fingerprint;
+	for (size_t i = 0; i < info->run_argument_count; ++i)
+		size += strlen(info->run_arguments[i]) + 1;
+	for (size_t i = 0; i < info->archive_count; ++i)
+		size += strlen(info->archives[i]) + 5;
+	if (size > PX_RELEASE_LIMIT)
+		return px_fail(error, PUBLISHER_INVALID,
+			"Snapshot exceeds the size limit");
+	unsigned char *data = (unsigned char *)malloc((size_t)size);
+	if (!data)
+		return px_fail(error, PUBLISHER_MEMORY,
+			"Snapshot allocation failed");
+
+	memcpy(data, snapshot_magic, sizeof(snapshot_magic));
+	unsigned char *next = data + sizeof(snapshot_magic);
+	snapshot_write_count(&next, (uint32_t)info->entry_count);
+	snapshot_write_count(&next, (uint32_t)info->archive_count);
+	snapshot_write_count(&next, (uint32_t)info->run_argument_count);
+	++next;
+	snapshot_write_text(&next, info->name);
+	snapshot_write_text(&next, entrypoint);
+	for (size_t i = 0; i < info->run_argument_count; ++i)
+		snapshot_write_text(&next, info->run_arguments[i]);
+	size_t entry = 0;
+	for (size_t i = 0; i < info->archive_count; ++i) {
+		const char *archive = info->archives[i];
+		size_t first = entry;
+		while (entry < info->entry_count &&
+		       info->entries[entry].archive == archive)
+			++entry;
+		snapshot_write_text(&next, archive);
+		snapshot_write_count(&next, (uint32_t)(entry - first));
+		if (entry != first)
+			snapshot_write_entries(&next, info->entries + first,
+				entry - first);
+	}
+	if (entry < info->entry_count)
+		snapshot_write_entries(&next, info->entries + entry,
+			info->entry_count - entry);
+	return px_binary_pack(data, (size_t)size, snapshot_header, out, error);
+}
+
+struct snapshot_reader {
+	const unsigned char *next;
+	size_t left;
+	char *strings;
+	size_t entry;
+};
+
+static uint32_t snapshot_read_count(snapshot_reader *reader)
+{
+	uint32_t count = 0;
+	for (unsigned int i = 0; i < 4; ++i)
+		count |= (uint32_t)*reader->next++ << (i * 8);
+	reader->left -= 4;
+	return count;
+}
+
+static const char *snapshot_read_text(snapshot_reader *reader, size_t max)
+{
+	size_t available = reader->left <= max ? reader->left : max + 1;
+	const auto *end = (const unsigned char *)memchr(reader->next, 0,
+		available);
+	if (!end)
+		return NULL;
+	size_t size = (size_t)(end - reader->next) + 1;
+	char *value = reader->strings;
+	memcpy(value, reader->next, size);
+	reader->strings += size;
+	reader->next += size;
+	reader->left -= size;
+	return value;
+}
+
+static bool snapshot_read_entries(snapshot_reader *reader,
+	publisher_release *release, const char *archive, size_t count)
+{
+	if (count > release->info.entry_count - reader->entry ||
+	    count > reader->left / snapshot_fingerprint)
+		return false;
+	auto *entries = (publisher_release_entry *)release->info.entries;
+	for (size_t i = 0; i < count; ++i) {
+		char *digest = release->name_digests + reader->entry * 65;
+		px_hex_encode(reader->next, snapshot_fingerprint,
+			reader->strings);
+		memcpy(digest, reader->strings, 64);
+		entries[reader->entry++] = {digest, reader->strings,
+			archive ? PUBLISHER_ASSET : PUBLISHER_LOOSE, archive};
+		reader->strings += PUBLISHER_FINGERPRINT_TEXT_CAPACITY;
+		reader->next += snapshot_fingerprint;
+	}
+	reader->left -= count * snapshot_fingerprint;
+	return true;
+}
+
+static bool snapshot_read_body(snapshot_reader *reader,
+	publisher_release *release)
+{
+	publisher_release_info *info = &release->info;
+	info->name = snapshot_read_text(reader, 64);
+	const char *entrypoint = snapshot_read_text(reader, 1024);
+	if (!info->name || !entrypoint)
+		return false;
+	info->entrypoint = *entrypoint ? entrypoint : NULL;
+	auto **args = (const char **)info->run_arguments;
+	for (size_t i = 0; i < info->run_argument_count; ++i) {
+		args[i] = snapshot_read_text(reader, 65535);
+		if (!args[i])
+			return false;
+	}
+	auto **archives = (const char **)info->archives;
+	for (size_t i = 0; i < info->archive_count; ++i) {
+		const char *archive = snapshot_read_text(reader, 1024);
+		if (!archive || reader->left < 4 ||
+		    (i && strcmp(archives[i - 1], archive) >= 0))
+			return false;
+		archives[i] = archive;
+		size_t count = snapshot_read_count(reader);
+		if (!snapshot_read_entries(reader, release, archive, count))
+			return false;
+	}
+	return snapshot_read_entries(reader, release, NULL,
+		info->entry_count - reader->entry) && !reader->left;
+}
+
+static size_t snapshot_json_string_size(const char *text)
+{
+	size_t size = 2;
+	for (const auto *next = (const unsigned char *)text; *next; ++next) {
+		switch (*next) {
+		case '"':
+		case '\\':
+		case '\b':
+		case '\f':
+		case '\n':
+		case '\r':
+		case '\t':
+			size += 2;
+			break;
+		default:
+			size += *next < 32 ? 6 : 1;
+			break;
+		}
+	}
+	return size;
+}
+
+static bool snapshot_fits_json(const publisher_release_info *info)
+{
+	uint64_t size = sizeof("{\"archives\":{},\"entrypoint\":null,"
+		"\"loose\":[],\"name\":\"\",\"run_arguments\":[],"
+		"\"schema\":\"publisher.release/1\"}\n") - 1;
+	size += strlen(info->name);
+	if (info->entrypoint)
+		size = size - 4 + snapshot_json_string_size(info->entrypoint);
+	for (size_t i = 0; i < info->run_argument_count; ++i)
+		size += snapshot_json_string_size(info->run_arguments[i]) + !!i;
+	for (size_t i = 0; i < info->archive_count; ++i)
+		size += snapshot_json_string_size(info->archives[i]) + 3 + !!i;
+	for (size_t i = 0; i < info->entry_count; ++i) {
+		size += PUBLISHER_FINGERPRINT_TEXT_MAX + 2;
+		if (i && info->entries[i].archive == info->entries[i - 1].archive)
+			++size;
+	}
+	return size <= PX_RELEASE_LIMIT;
+}
+
+static publisher_status snapshot_decode_body(const unsigned char *body,
+	size_t size, size_t entries, size_t archives, size_t args,
+	publisher_release **out, publisher_error *error)
+{
+	snapshot_reader reader = {body, size, NULL, 0};
+	if (!release_collection_sizes(entries, archives, args) ||
+	    entries > reader.left / snapshot_fingerprint ||
+	    args > PX_ARGUMENT_LIMIT ||
+	    entries > (SIZE_MAX - size) / 65)
+		return px_fail(error, PUBLISHER_INTEGRITY,
+			"Invalid snapshot counts");
+	size_t remaining = reader.left - entries * snapshot_fingerprint;
+	if (remaining < 3 || args > remaining - 3 ||
+	    archives > (remaining - 3 - args) / 5)
+		return px_fail(error, PUBLISHER_INTEGRITY,
+			"Invalid snapshot collections");
+	auto *release = (publisher_release *)calloc(1, sizeof(publisher_release));
+	if (!release)
+		return px_fail(error, PUBLISHER_MEMORY,
+			"Snapshot allocation failed");
+	release->info.entry_count = entries;
+	release->info.archive_count = archives;
+	release->info.run_argument_count = args;
+	publisher_status status =
+		allocate_release_collections(&release->info, error);
+	if (status == PUBLISHER_OK) {
+		release->binary_strings = (char *)malloc(size + entries * 65);
+		release->name_digests = entries ? (char *)calloc(entries, 65)
+					      : NULL;
+		if (!release->binary_strings ||
+		    (entries && !release->name_digests))
+			status = px_fail(error, PUBLISHER_MEMORY,
+				"Snapshot string allocation failed");
+	}
+	reader.strings = release->binary_strings;
+	if (status == PUBLISHER_OK && !snapshot_read_body(&reader, release))
+		status = px_fail(error, PUBLISHER_INTEGRITY,
+			"Invalid binary snapshot body");
+	if (status == PUBLISHER_OK) {
+		status = px_check_release(&release->info, error);
+		if (status != PUBLISHER_OK && status != PUBLISHER_MEMORY)
+			status = px_fail(error, PUBLISHER_INTEGRITY,
+				"Invalid snapshot selection or launch settings");
+	}
+	if (status == PUBLISHER_OK && !snapshot_fits_json(&release->info))
+		status = px_fail(error, PUBLISHER_INTEGRITY,
+			"Snapshot exceeds the canonical manifest size limit");
+	if (status == PUBLISHER_OK)
+		*out = release;
+	else
+		publisher_release_free(&release);
+	return status;
+}
+
+static publisher_status snapshot_decode(const unsigned char *data,
+	size_t size, publisher_release **out, publisher_error *error)
+{
+	if (size < snapshot_header || size > PX_RELEASE_LIMIT)
+		return px_fail(error, PUBLISHER_INTEGRITY,
+			"Invalid snapshot size");
+	if (data[sizeof(snapshot_magic) - 1] !=
+	    snapshot_magic[sizeof(snapshot_magic) - 1])
+		return px_fail(error, PUBLISHER_UNSUPPORTED,
+			"Unsupported binary snapshot version");
+	snapshot_reader header = {data + sizeof(snapshot_magic), 12, NULL, 0};
+	size_t entries = snapshot_read_count(&header);
+	size_t archives = snapshot_read_count(&header);
+	size_t args = snapshot_read_count(&header);
+	publisher_buffer *expanded = NULL;
+	publisher_status status = px_binary_unpack(data, size, snapshot_header,
+		PX_RELEASE_LIMIT, &expanded, error);
+	if (status == PUBLISHER_OK) {
+		const unsigned char *body = expanded ? expanded->data
+						    : data + snapshot_header;
+		size_t length = expanded ? expanded->size : size - snapshot_header;
+		status = snapshot_decode_body(body, length, entries, archives,
+			args, out, error);
+	}
+	publisher_buffer_free(&expanded);
+	return status;
+}
+
 /* Consume fingerprint arrays once, retaining no logical names. */
 static int read_release_group(yyjson_val *files, const char *archive,
 	publisher_release *release, size_t *offset)
@@ -836,6 +1130,9 @@ publisher_status publisher_release_decode(const void *data, size_t size,
 	if (!out)
 		return px_fail(
 			error, PUBLISHER_INVALID, "Missing release output");
+	if (px_snapshot_binary(data, size))
+		return snapshot_decode((const unsigned char *)data, size, out,
+			error);
 	yyjson_doc *doc = NULL;
 	publisher_status status =
 		read_json(data, size, PX_RELEASE_LIMIT, &doc, error);
@@ -930,6 +1227,7 @@ void publisher_release_free(publisher_release **release)
 	if (!release || !*release)
 		return;
 	yyjson_doc_free((*release)->document);
+	free((*release)->binary_strings);
 	free((*release)->name_digests);
 	free((void *)(*release)->info.entries);
 	free((void *)(*release)->info.archives);

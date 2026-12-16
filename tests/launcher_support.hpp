@@ -93,7 +93,7 @@ struct Fixture {
 		require(publisher_write_release(releases.u8string().c_str(),
 			&release, nullptr, nullptr, &error) == PUBLISHER_OK,
 			error.message);
-		return releases / "snapshots" / (name + ".json");
+		return releases / "snapshots" / (name + ".bin");
 	}
 
 	fs::path channel(const std::string &name = "live",

@@ -36,7 +36,7 @@ loose names are relative to `game`, and asset names are entries inside their
 declared archives beneath `game`. Declared empty archives are created too.
 
 Unpacked file repositories contain `versions/` and `objects/`; packed ones
-contain `catalog.json` and `packs/`. Both use the same version identities.
+contain `catalog.bin` and `packs/`. Both use the same version identities.
 HTTP packed repositories must support exact identity-encoded byte-range requests
 and 206 responses with matching Content-Range. The release collection contains
 `channels/` and `snapshots/`. Releases contain exact identities without
@@ -49,10 +49,10 @@ content, authorization errors, and transport failures stop the operation. See th
 
 ## Choose a URL or local document
 
-`SOURCE` is one JSON document at an HTTP(S) URL or native file path. Use native
-paths for local files, rather than `file://` URLs. Relative paths resolve from
-the command's working directory. The document's schema determines whether it is
-a channel or snapshot.
+`SOURCE` is a binary snapshot, a JSON channel, or an explicit JSON release
+manifest at an HTTP(S) URL or native file path. Relative paths resolve from
+the command's working directory. The launcher identifies binary snapshots by
+their signature and JSON documents by their schema.
 
 To install the publication from the [README](../README.md), run from the parent
 of `mymod` and `published-files`:
@@ -65,16 +65,16 @@ publisher-launcher install mymod/releases/channels/test.json \
 For a fixed snapshot instead of the channel's current selection:
 
 ```sh
-publisher-launcher install mymod/releases/snapshots/mymod001.json \
+publisher-launcher install mymod/releases/snapshots/mymod001.bin \
   --install ./game --file-repository published-files
 ```
 
-A conventional `snapshots/NAME.json` source must contain release name `NAME`.
+A conventional `snapshots/NAME.bin` source must contain release name `NAME`.
 A downloaded snapshot elsewhere can have any filename, such as
 `downloaded-release.json`.
 
 For `channels/NAME.json`, the launcher infers the release collection root and
-reads `snapshots/RELEASE.json` there. A copied channel outside that layout needs
+reads `snapshots/RELEASE.bin` there. A copied channel outside that layout needs
 an explicit root containing `snapshots/`:
 
 ```sh
@@ -103,7 +103,7 @@ repository root.
     "test": "docs/examples/repository/releases/channels/test.json"
   },
   "snapshots": {
-    "bundled": "docs/examples/repository/releases/snapshots/example.json"
+    "bundled": "docs/examples/repository/releases/snapshots/example.bin"
   }
 }
 ```

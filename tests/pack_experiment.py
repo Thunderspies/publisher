@@ -13,15 +13,17 @@ import os
 from pathlib import Path, PurePosixPath
 import random
 import re
+import struct
 import subprocess
 import threading
 import time
 from urllib.parse import unquote, urlsplit
+import zlib
 
 
 MIB = 1024 * 1024
 RANGE = re.compile(r"bytes=(\d+)-(\d+)\Z")
-RESOURCE_NAMES = {"catalog.json", "snapshots", "channels", "versions",
+RESOURCE_NAMES = {"catalog.bin", "snapshots", "channels", "versions",
                   "objects", "packs"}
 
 
@@ -42,6 +44,78 @@ def json_document(path, value):
 
 def read_json(path):
     return json.loads(path.read_bytes())
+
+
+def read_catalog(path):
+    data = memoryview(path.read_bytes())
+    if data[:8] != b"\x89PCAT\r\n\x01":
+        raise ValueError(f"Invalid catalog signature in {path}")
+    pack_count, object_count, version_count, retired_count = struct.unpack_from(
+        "<4I", data, 8)
+    if data[24] == 2:
+        offset = 25 + 514 * 44
+        decoded = bytearray()
+        for slot in range(514):
+            count, size, stored, digest = struct.unpack_from(
+                "<III32s", data, 25 + slot * 44)
+            if not count:
+                continue
+            block = data[offset:offset + stored]
+            if hashlib.sha256(block).digest() != digest or block[0] > 1:
+                raise ValueError(f"Invalid catalog block in {path}")
+            raw = zlib.decompress(block[1:]) if block[0] else block[1:]
+            if len(raw) != size:
+                raise ValueError(f"Invalid catalog block size in {path}")
+            decoded.extend(raw)
+            offset += stored
+        if offset != len(data):
+            raise ValueError(f"Invalid catalog length in {path}")
+        data = memoryview(decoded)
+        offset = 0
+    elif data[24] == 1:
+        data = memoryview(zlib.decompress(data[25:]))
+        offset = 0
+    elif data[24] == 0:
+        offset = 25
+    else:
+        raise ValueError(f"Invalid catalog compression flags in {path}")
+
+    def take(size):
+        nonlocal offset
+        value = data[offset:offset + size]
+        if len(value) != size:
+            raise ValueError(f"Truncated catalog in {path}")
+        offset += size
+        return value
+
+    def number():
+        value = 0
+        for shift in range(0, 64, 7):
+            byte = take(1)[0]
+            value |= (byte & 127) << shift
+            if byte < 128:
+                return value
+        raise ValueError(f"Invalid integer in {path}")
+
+    packs = {}
+    for _ in range(pack_count):
+        pack = take(32).hex()
+        packs[pack] = {"size": number(), "base": bool(number())}
+    pack_ids = list(packs)
+    objects = {}
+    for _ in range(object_count):
+        digest = take(32).hex()
+        objects[digest] = {"pack": pack_ids[number()], "offset": number(),
+                           "size": number()}
+    versions = {}
+    for _ in range(version_count):
+        fingerprint = take(64).hex()
+        versions[fingerprint] = bytes(take(number())).decode("utf-8")
+    retired = [take(64).hex() for _ in range(retired_count)]
+    if offset != len(data):
+        raise ValueError(f"Trailing catalog bytes in {path}")
+    return {"packs": packs, "objects": objects, "versions": versions,
+            "retired": retired}
 
 
 def allocated_bytes(paths):
@@ -109,7 +183,7 @@ class Server(ThreadingHTTPServer):
         self.condition = threading.Condition()
         for prefix, root in routes.items():
             catalog = (frozen_catalog if prefix == "files" and frozen_catalog
-                       else root / "catalog.json")
+                       else root / "catalog.bin")
             if catalog.is_file():
                 self.catalogs[prefix] = gzip.compress(catalog.read_bytes(),
                                                        compresslevel=3,
@@ -174,7 +248,7 @@ class Handler(BaseHTTPRequestHandler):
         target = root.joinpath(*parts[2:])
         fault = self.server.fault if prefix == "files" and kind == "packs" else None
         try:
-            if kind == "catalog.json" and prefix in self.server.catalogs:
+            if kind == "catalog.bin" and prefix in self.server.catalogs:
                 body = self.server.catalogs[prefix]
                 event.status = 200
                 self.header(200, len(body), encoding="gzip")
@@ -196,6 +270,7 @@ class Handler(BaseHTTPRequestHandler):
                 match = RANGE.fullmatch(requested)
                 if match:
                     start, end = map(int, match.groups())
+                    end = min(end, total - 1)
                 if not match or not 0 <= start <= end < total:
                     event.status = 416
                     self.header(416, 0, f"bytes */{total}")
@@ -391,7 +466,7 @@ class Experiment:
         print(f"{label} ({command})", flush=True)
         _, _, elapsed, peak = self.run(argv, watch=(packed, self.tmp))
         after = hoggs(packed)
-        current = read_json(packed / "catalog.json")
+        current = read_catalog(packed / "catalog.bin")
         disk = sum(record[2] for record in after.values())
         active = sum(pack["size"] for pack in current["packs"].values())
         self.results["pack_operations"].append({
@@ -400,7 +475,7 @@ class Experiment:
             "hoggs_written_bytes": sum(v[2] for k, v in after.items()
                                        if before.get(k) != v),
             "total_hogg_bytes": disk, "indexed_hogg_bytes": active,
-            "catalog_bytes": (packed / "catalog.json").stat().st_size,
+            "catalog_bytes": (packed / "catalog.bin").stat().st_size,
             "indexed_packs": len(current["packs"]),
             "versions": len(current["versions"]),
         })
@@ -408,7 +483,7 @@ class Experiment:
         return current
 
     def expire(self, packed):
-        catalog = read_json(packed / "catalog.json")
+        catalog = read_catalog(packed / "catalog.bin")
         live = {f"packs/{pack}.hogg" for pack in catalog["packs"]}
         before = hoggs(packed)
         obsolete = set(before).difference(live)
@@ -466,8 +541,9 @@ class Experiment:
         print(f"{label} ({snapshot['name']})", flush=True)
         with serve(routes, 0 if no_delay else self.args.delay,
                    fault, frozen_catalog, before_pack) as (server, url):
+            extension = "bin" if launcher == self.args.launcher else "json"
             location = (f"channels/{channel}.json" if channel else
-                        f"snapshots/{snapshot['name']}.json")
+                        f"snapshots/{snapshot['name']}.{extension}")
             cmd = [launcher, "install", f"{url}/releases/{location}", "--install",
                    target, "--file-repository", f"{url}/files", "--json"]
             if extra_repo is not None:
@@ -485,8 +561,8 @@ class Experiment:
             self.verify_membership(target, snapshot, descriptors)
         elif not stderr:
             raise AssertionError(f"No diagnostic for {label}")
-        catalog_path = frozen_catalog or file_repo / "catalog.json"
-        catalog = read_json(catalog_path) if catalog_path.is_file() else None
+        catalog_path = frozen_catalog or file_repo / "catalog.bin"
+        catalog = read_catalog(catalog_path) if catalog_path.is_file() else None
         wanted = required_objects(descriptors, selection(snapshot))
         if prior is not None:
             for digest in required_objects(descriptors, selection(prior)):
@@ -513,13 +589,14 @@ class Experiment:
         output = self.args.i24_packed or scratch / "packed"
         releases = source / "releases"
         if self.args.i24_packed:
-            catalog = read_json(output / "catalog.json")
+            catalog = read_catalog(output / "catalog.bin")
         else:
             catalog = self.pack("i24-seal", "seal", source / "public", output)
         descriptors = {key: json.loads(value)
                        for key, value in catalog["versions"].items()}
-        snapshots = {group: read_json(releases / "snapshots" / f"i24-1-{group}.json")
-                     for group in ("local", "client", "server")}
+        snapshots = {group: json.loads(self.run([
+            self.args.publisher, "show", f"i24-1-{group}", "--repository",
+            releases, "--json"])[0]) for group in ("local", "client", "server")}
         client, server, local = (selection(snapshots[name])
                                  for name in ("client", "server", "local"))
         if client | server != local or not client & server:
@@ -589,7 +666,13 @@ class Fixture:
                     "archives": {k: sorted(v) for k, v in archives.items()},
                     "loose": sorted(loose), "entrypoint": None,
                     "run_arguments": []}
-        json_document(self.release_root / "snapshots" / f"{name}.json", snapshot)
+        manifest = self.root / "manifests" / f"{name}.json"
+        json_document(manifest, snapshot)
+        self.experiment.run([self.args.publisher, "commit", name, "--manifest",
+                             manifest, "--repository", self.release_root])
+        if self.args.baseline != self.args.launcher:
+            json_document(self.release_root / "snapshots" / f"{name}.json",
+                          snapshot)
         return snapshot
 
     def seed(self):
@@ -691,17 +774,18 @@ class Fixture:
         retained = self.snapshot("fixture-retained", {"resource/shared-keep.asset": keep})
         drop_list = self.root / "drop-list.txt"
         drop_list.write_text(f"{drop}\n{patch_drop}\n", encoding="utf-8")
-        before = (self.packed / "catalog.json").read_bytes()
-        old_catalog = json.loads(before)
+        catalog_path = self.packed / "catalog.bin"
+        before = catalog_path.read_bytes()
+        old_catalog = read_catalog(catalog_path)
         old_digest = self.descriptors[patch_drop]["sha256"]
         retired_pack = old_catalog["objects"][old_digest]["pack"]
         stale = self.snapshot("fixture-stale-patch", {"bin/hot.bin": patch_drop})
-        frozen = self.root / "frozen-catalog.json"
+        frozen = self.root / "frozen-catalog.bin"
         frozen.write_bytes(before)
         options = ("--drop-list", drop_list)
         self.experiment.pack("fixture-compact-preview", "compact", None,
                              self.packed, options)
-        if (self.packed / "catalog.json").read_bytes() != before:
+        if catalog_path.read_bytes() != before:
             raise AssertionError("Compact preview wrote the catalog")
         def compact_in_flight():
             self.experiment.pack("fixture-compact", "compact", None,
@@ -709,7 +793,7 @@ class Fixture:
 
         self.install("stale-catalog", stale, "stale-catalog", self.packed,
                      frozen_catalog=frozen, before_pack=compact_in_flight)
-        catalog = read_json(self.packed / "catalog.json")
+        catalog = read_catalog(self.packed / "catalog.bin")
         if ({drop, patch_drop} & catalog["versions"].keys()
                 or keep not in catalog["versions"]):
             raise AssertionError("Compaction retained the wrong exact versions")
@@ -724,7 +808,7 @@ class Fixture:
                      expect=False)
         self.experiment.pack("fixture-seal-after-retirement", "seal", self.author,
                              self.packed)
-        if {drop, patch_drop} & read_json(self.packed / "catalog.json")["versions"].keys():
+        if {drop, patch_drop} & read_catalog(self.packed / "catalog.bin")["versions"].keys():
             raise AssertionError("A seal resurrected a retired version")
         self.install("retained-shared-object", retained, "retained", self.packed)
         self.federation(retired, retained, drop, keep)
@@ -745,7 +829,7 @@ class Fixture:
                              other_author, other)
         events = self.install("federated-exact-fallback", retired, "federated",
                               self.packed, extra_repo=other)
-        if not any(event.path == "/extra/catalog.json" for event in events):
+        if not any(event.path == "/extra/catalog.bin" for event in events):
             raise AssertionError("Expected an exact lookup at the second provider")
         if (not any(e.path.startswith("/files/packs/") for e in events)
                 or any(e.path.startswith("/extra/packs/") for e in events)):

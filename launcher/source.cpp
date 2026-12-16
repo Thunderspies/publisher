@@ -16,7 +16,7 @@ static int separator(char value, int remote)
 
 /* Only conventional collection paths imply a release repository root. */
 static publisher_status collection_path(const char *source,
-	const char *collection, char **root, char name[65],
+	const char *collection, const char *extension, char **root, char name[65],
 	publisher_error *error)
 {
 	*root = NULL;
@@ -27,10 +27,11 @@ static publisher_status collection_path(const char *source,
 	size_t file = end;
 	while (file && !separator(source[file - 1], remote))
 		--file;
-	if (!file || end - file < 6 ||
-	    memcmp(source + end - 5, ".json", 5))
+	size_t suffix = strlen(extension);
+	if (!file || end - file <= suffix ||
+	    memcmp(source + end - suffix, extension, suffix))
 		return PUBLISHER_OK;
-	size_t length = end - file - 5;
+	size_t length = end - file - suffix;
 	if (length > 64)
 		return PUBLISHER_OK;
 	memcpy(name, source + file, length);
@@ -112,7 +113,10 @@ publisher_status pl_read_source(const pl_options *options,
 	if (status == PUBLISHER_OK)
 		status = px_read_document(options->source, PX_RELEASE_LIMIT,
 			options->progress, options->state, &bytes, error);
-	yyjson_doc *document = status == PUBLISHER_OK ?
+	bool binary = status == PUBLISHER_OK &&
+		px_snapshot_binary(publisher_buffer_data(bytes),
+			publisher_buffer_size(bytes));
+	yyjson_doc *document = status == PUBLISHER_OK && !binary ?
 		yyjson_read((const char *)publisher_buffer_data(bytes),
 			publisher_buffer_size(bytes), 0) : NULL;
 	yyjson_val *root = document ? yyjson_doc_get_root(document) : NULL;
@@ -120,8 +124,9 @@ publisher_status pl_read_source(const pl_options *options,
 	const char *text = yyjson_get_str(schema);
 	int channel = text && strlen(text) == yyjson_get_len(schema) &&
 		!strcmp(text, "publisher.channel/1");
-	int snapshot = text && strlen(text) == yyjson_get_len(schema) &&
-		!strcmp(text, "publisher.release/1");
+	int snapshot = binary ||
+		(text && strlen(text) == yyjson_get_len(schema) &&
+		 !strcmp(text, "publisher.release/1"));
 	if (status == PUBLISHER_OK && !channel && !snapshot)
 		status = px_fail(error, PUBLISHER_INTEGRITY,
 			"Source is not a supported snapshot or channel");
@@ -142,8 +147,8 @@ publisher_status pl_read_source(const pl_options *options,
 	char name[65];
 	if (status == PUBLISHER_OK)
 		status = collection_path(options->source,
-			channel ? "channels" : "snapshots", &inferred,
-			name, error);
+			channel ? "channels" : "snapshots",
+			channel ? ".json" : ".bin", &inferred, name, error);
 	publisher_buffer *release_name = NULL;
 	if (status == PUBLISHER_OK && snapshot) {
 		status = publisher_release_decode(publisher_buffer_data(bytes),

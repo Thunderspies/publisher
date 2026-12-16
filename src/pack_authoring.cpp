@@ -1,5 +1,5 @@
 #include "pack_authoring.hpp"
-#include "low_level.hpp"
+#include "packed_read.hpp"
 #include "util.h"
 
 #include <mbedtls/sha256.h>
@@ -18,9 +18,6 @@
 #include <unistd.h>
 #define pack_seek fseeko
 #endif
-
-static const char schema[] = "publisher.pack-catalog/1";
-static const size_t catalog_limit = 128u * 1024u * 1024u;
 
 struct pack_options {
 	const char *repository;
@@ -77,7 +74,7 @@ struct pack_catalog {
 	retired_record *retired;
 	size_t retired_count;
 	size_t retired_capacity;
-	yyjson_doc *document;
+	publisher_buffer *source;
 	int existing;
 	char digest[65];
 };
@@ -125,7 +122,7 @@ static void clear_catalog(pack_catalog *catalog)
 {
 	for (size_t i = 0; i < catalog->version_count; ++i)
 		publisher_buffer_free(&catalog->versions[i].owned);
-	yyjson_doc_free(catalog->document);
+	publisher_buffer_free(&catalog->source);
 	free(catalog->retired);
 	free(catalog->versions);
 	free(catalog->objects);
@@ -150,11 +147,6 @@ static int compare_object_key(const void *key, const void *value)
 static int compare_version_key(const void *key, const void *value)
 {
 	return strcmp((const char *)key, ((const version_record *)value)->id);
-}
-
-static int compare_versions(const void *left, const void *right)
-{
-	return compare_version_key(((const version_record *)left)->id, right);
 }
 
 static int compare_retired_key(const void *key, const void *value)
@@ -301,18 +293,13 @@ static publisher_status add_retired(pack_catalog *catalog, const char *id,
 	return PUBLISHER_OK;
 }
 
-static int json_hex(yyjson_val *key, size_t length)
-{
-	return yyjson_is_str(key) && yyjson_get_len(key) == length &&
-		px_digest_valid(yyjson_get_str(key), length);
-}
-
 static publisher_status read_catalog(pack_catalog *catalog, const char *root,
 	int required, publisher_error *error)
 {
-	publisher_buffer *data = NULL;
-	publisher_status status = px_read_location(root, "catalog.json",
-		catalog_limit, NULL, NULL, &data, error);
+	pack_repository input = {};
+	pack_repository *decoded = &input;
+	publisher_status status = px_read_location(root, px_catalog_path,
+		px_catalog_limit, NULL, NULL, &decoded->catalog, error);
 	if (status == PUBLISHER_NOT_FOUND && !required) {
 		px_clear(error);
 		return PUBLISHER_OK;
@@ -320,91 +307,39 @@ static publisher_status read_catalog(pack_catalog *catalog, const char *root,
 	if (status != PUBLISHER_OK)
 		return status;
 	catalog->existing = 1;
-	status = px_hash(publisher_buffer_data(data),
-		publisher_buffer_size(data), catalog->digest, error);
-	if (status != PUBLISHER_OK) {
-		publisher_buffer_free(&data);
-		return status;
-	}
-	catalog->document = yyjson_read((const char *)publisher_buffer_data(
-		data), publisher_buffer_size(data), 0);
-	publisher_buffer_free(&data);
-	yyjson_val *top = yyjson_doc_get_root(catalog->document);
-	yyjson_val *packs = yyjson_obj_get(top, "packs");
-	yyjson_val *objects = yyjson_obj_get(top, "objects");
-	yyjson_val *versions = yyjson_obj_get(top, "versions");
-	yyjson_val *retired = yyjson_obj_get(top, "retired");
-	if (!yyjson_equals_str(yyjson_obj_get(top, "schema"), schema) ||
-		!yyjson_is_obj(packs) || !yyjson_is_obj(objects) ||
-		!yyjson_is_obj(versions) || !yyjson_is_arr(retired))
-		return catalog_error(error);
-	size_t idx, max;
-	yyjson_val *key, *item;
-	yyjson_obj_foreach(packs, idx, max, key, item) {
-		yyjson_val *size = yyjson_obj_get(item, "size");
-		yyjson_val *base = yyjson_obj_get(item, "base");
-		if (!json_hex(key, 64) || !yyjson_is_uint(size) ||
-			!yyjson_is_bool(base) ||
-			find_pack(catalog, yyjson_get_str(key)))
-			return catalog_error(error);
-		status = add_pack(catalog, yyjson_get_str(key),
-			yyjson_get_uint(size), yyjson_get_bool(base), error);
-		if (status != PUBLISHER_OK)
-			return status;
-	}
-	yyjson_obj_foreach(objects, idx, max, key, item) {
-		yyjson_val *size = yyjson_obj_get(item, "size");
-		yyjson_val *offset = yyjson_obj_get(item, "offset");
-		yyjson_val *pack_id = yyjson_obj_get(item, "pack");
-		if (!json_hex(key, 64) || !yyjson_is_uint(size) ||
-			!yyjson_is_uint(offset) || !json_hex(pack_id, 64))
-			return catalog_error(error);
-		pack_record *pack = find_pack(catalog, yyjson_get_str(pack_id));
-		uint64_t first = yyjson_get_uint(offset);
-		uint64_t length = yyjson_get_uint(size);
-		if (!pack || first > pack->size || length > pack->size - first)
-			return catalog_error(error);
-		status = add_object(catalog, yyjson_get_str(key), pack->id,
-			first, length, error);
-		if (status != PUBLISHER_OK)
-			return status;
-	}
-	yyjson_obj_foreach(versions, idx, max, key, item) {
-		if (!json_hex(key, 128) || !yyjson_is_str(item))
-			return catalog_error(error);
-		status = add_version(catalog, yyjson_get_str(key),
-			yyjson_get_str(item), yyjson_get_len(item), NULL,
+	status = px_hash(publisher_buffer_data(decoded->catalog),
+		publisher_buffer_size(decoded->catalog), catalog->digest, error);
+	if (status == PUBLISHER_OK)
+		status = px_catalog_decode(decoded, 0, error);
+	for (size_t i = 0; status == PUBLISHER_OK && i < decoded->file_count;
+	     ++i) {
+		const pack_file *file = &decoded->files[i];
+		status = add_pack(catalog, file->id, file->size, file->base,
 			error);
-		if (status != PUBLISHER_OK)
-			return status;
 	}
-	yyjson_arr_foreach(retired, idx, max, item) {
-		if (!json_hex(item, 128))
-			return catalog_error(error);
-		status = add_retired(catalog, yyjson_get_str(item), error);
-		if (status != PUBLISHER_OK)
-			return status;
+	for (size_t i = 0; status == PUBLISHER_OK && i < decoded->object_count;
+	     ++i) {
+		const pack_object *object = &decoded->objects[i];
+		status = add_object(catalog, object->digest, object->pack->id,
+			object->offset, object->size, error);
+		if (status == PUBLISHER_OK)
+			catalog->objects[i].order = object->order;
 	}
-	if (catalog->object_count)
-		qsort(catalog->objects, catalog->object_count,
-			sizeof(*catalog->objects), compare_objects);
-	if (catalog->version_count)
-		qsort(catalog->versions, catalog->version_count,
-			sizeof(*catalog->versions), compare_versions);
-	if (catalog->retired_count)
-		qsort(catalog->retired, catalog->retired_count,
-			sizeof(*catalog->retired), compare_retired);
-	for (size_t i = 1; i < catalog->object_count; ++i) {
-		if (!strcmp(catalog->objects[i - 1].id, catalog->objects[i].id))
-			return catalog_error(error);
+	for (size_t i = 0; status == PUBLISHER_OK && i < decoded->version_count;
+	     ++i) {
+		const pack_version *version = &decoded->versions[i];
+		status = add_version(catalog, version->id, version->metadata,
+			version->size, NULL, error);
 	}
-	for (size_t i = 0; i < catalog->version_count; ++i) {
-		const char *id = catalog->versions[i].id;
-		if ((i && !strcmp(catalog->versions[i - 1].id, id)) ||
-			is_retired(catalog, id))
-			return catalog_error(error);
+	for (size_t i = 0; status == PUBLISHER_OK && i < decoded->retired_count;
+	     ++i)
+		status = add_retired(catalog, decoded->retired[i], error);
+	if (status == PUBLISHER_OK) {
+		catalog->source = decoded->catalog;
+		decoded->catalog = NULL;
 	}
-	return PUBLISHER_OK;
+	px_packed_clear(decoded);
+	return status;
 }
 
 static publisher_status add_reference(pack_catalog *catalog,
@@ -495,7 +430,7 @@ static publisher_status retire_versions(pack_catalog *catalog,
 	if (!file)
 		return PUBLISHER_OK;
 	publisher_buffer *input = NULL;
-	publisher_status status = px_read_file(file, catalog_limit, NULL, NULL,
+	publisher_status status = px_read_file(file, px_catalog_limit, NULL, NULL,
 		&input, error);
 	if (status != PUBLISHER_OK)
 		return status;
@@ -593,6 +528,64 @@ static publisher_status mark_retained(pack_catalog *catalog,
 	return PUBLISHER_OK;
 }
 
+static publisher_status encode_catalog(pack_catalog *catalog,
+	publisher_buffer **out, publisher_error *error)
+{
+	pack_repository records = {};
+	auto *file_indexes = (size_t *)calloc(catalog->pack_count,
+		sizeof(size_t));
+	records.files = (pack_file *)calloc(catalog->pack_count,
+		sizeof(pack_file));
+	records.objects = (pack_object *)calloc(catalog->object_count,
+		sizeof(pack_object));
+	records.versions = (pack_version *)calloc(catalog->version_count,
+		sizeof(pack_version));
+	records.retired = (const char **)calloc(catalog->retired_count,
+		sizeof(const char *));
+	publisher_status status = PUBLISHER_OK;
+	if ((catalog->pack_count && (!file_indexes || !records.files)) ||
+	    (catalog->object_count && !records.objects) ||
+	    (catalog->version_count && !records.versions) ||
+	    (catalog->retired_count && !records.retired))
+		status = memory_error(error);
+	for (size_t i = 0; status == PUBLISHER_OK && i < catalog->pack_count;
+	     ++i) {
+		const pack_record *pack = &catalog->packs[i];
+		if (pack->live) {
+			file_indexes[i] = records.file_count;
+			records.files[records.file_count++] =
+				{pack->id, pack->size, pack->base != 0};
+		}
+	}
+	for (size_t i = 0; status == PUBLISHER_OK && i < catalog->object_count;
+	     ++i) {
+		const object_record *object = &catalog->objects[i];
+		if (object->live) {
+			const pack_record *pack = find_pack(catalog, object->pack);
+			size_t index = file_indexes[pack - catalog->packs];
+			records.objects[records.object_count++] = {object->id,
+				&records.files[index], 0, object->offset,
+				object->size, 0};
+		}
+	}
+	if (status == PUBLISHER_OK) {
+		for (size_t i = 0; i < catalog->version_count; ++i) {
+			const version_record *version = &catalog->versions[i];
+			if (!version->retired)
+				records.versions[records.version_count++] =
+					{version->id, version->json,
+					 version->size};
+		}
+		for (size_t i = 0; i < catalog->retired_count; ++i)
+			records.retired[records.retired_count++] =
+				catalog->retired[i].id;
+		status = px_catalog_encode(&records, out, error);
+	}
+	free(file_indexes);
+	px_packed_clear(&records);
+	return status;
+}
+
 static publisher_status write_catalog(pack_catalog *catalog, const char *root,
 	publisher_error *error, bool keep_layers = false)
 {
@@ -607,67 +600,16 @@ static publisher_status write_catalog(pack_catalog *catalog, const char *root,
 			return catalog_error(error);
 		pack->live = 1;
 	}
-	yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
-	if (!doc)
-		return memory_error(error);
-	yyjson_mut_val *top = yyjson_mut_obj(doc);
-	yyjson_mut_val *packs = yyjson_mut_obj(doc);
-	yyjson_mut_val *objects = yyjson_mut_obj(doc);
-	yyjson_mut_val *versions = yyjson_mut_obj(doc);
-	yyjson_mut_val *retired = yyjson_mut_arr(doc);
-	yyjson_mut_doc_set_root(doc, top);
-	int ok = top && packs && objects && versions && retired &&
-		yyjson_mut_obj_add_str(doc, top, "schema", schema) &&
-		yyjson_mut_obj_add_val(doc, top, "packs", packs) &&
-		yyjson_mut_obj_add_val(doc, top, "objects", objects) &&
-		yyjson_mut_obj_add_val(doc, top, "versions", versions) &&
-		yyjson_mut_obj_add_val(doc, top, "retired", retired);
-	for (size_t i = 0; ok && i < catalog->pack_count; ++i) {
-		const pack_record *record = &catalog->packs[i];
-		if (!record->live)
-			continue;
-		yyjson_mut_val *item = yyjson_mut_obj(doc);
-		ok = item && yyjson_mut_obj_add_uint(doc, item,
-			"size", record->size) && yyjson_mut_obj_add_bool(doc,
-			item, "base", record->base) &&
-			yyjson_mut_obj_add_val(doc, packs, record->id, item);
-	}
-	for (size_t i = 0; ok && i < catalog->object_count; ++i) {
-		const object_record *record = &catalog->objects[i];
-		if (!record->live)
-			continue;
-		yyjson_mut_val *item = yyjson_mut_obj(doc);
-		ok = item && yyjson_mut_obj_add_str(doc, item,
-			"pack", record->pack) && yyjson_mut_obj_add_uint(doc,
-			item, "offset", record->offset) &&
-			yyjson_mut_obj_add_uint(doc, item, "size",
-				record->size) &&
-			yyjson_mut_obj_add_val(doc, objects, record->id, item);
-	}
-	for (size_t i = 0; ok && i < catalog->version_count; ++i) {
-		const version_record *record = &catalog->versions[i];
-		if (!record->retired)
-			ok = yyjson_mut_obj_add_strn(doc, versions, record->id,
-				record->json, record->size);
-	}
-	for (size_t i = 0; ok && i < catalog->retired_count; ++i)
-		ok = yyjson_mut_arr_add_str(doc, retired,
-			catalog->retired[i].id);
-	size_t length = 0;
-	char *json = ok ? yyjson_mut_write(doc, 0, &length) : NULL;
-	char *path = px_join(root, "catalog.json");
-	publisher_status status = PUBLISHER_OK;
-	if (!path || !json)
-		status = memory_error(error);
-	else if (length > catalog_limit)
-		status = px_fail(error, PUBLISHER_CAPACITY,
-			"Pack catalog exceeds its byte budget");
-	else
-		status = px_write(path, json, length, catalog->existing,
-			NULL, NULL, error);
+	char *path = px_join(root, px_catalog_path);
+	publisher_buffer *bytes = NULL;
+	publisher_status status = path ? encode_catalog(catalog, &bytes, error)
+		: memory_error(error);
+	if (status == PUBLISHER_OK)
+		status = px_write(path, publisher_buffer_data(bytes),
+			publisher_buffer_size(bytes), catalog->existing, NULL,
+			NULL, error);
 	free(path);
-	free(json);
-	yyjson_mut_doc_free(doc);
+	publisher_buffer_free(&bytes);
 	return status;
 }
 
@@ -1329,7 +1271,7 @@ publisher_status px_pack_capture_open(const char *root, char **staging,
 	if (status != PUBLISHER_OK)
 		return status;
 	if (!managed) {
-		char *catalog = px_join(root, "catalog.json");
+		char *catalog = px_join(root, px_catalog_path);
 		status = catalog ? px_inspect(catalog, 0, error) :
 			memory_error(error);
 		free(catalog);
@@ -2268,7 +2210,9 @@ static publisher_status reuse_dormant_object(pack_catalog *catalog,
 	yyjson_val *id = yyjson_obj_get(item, "pack");
 	yyjson_val *offset = yyjson_obj_get(item, "offset");
 	yyjson_val *size = yyjson_obj_get(item, "size");
-	if (!json_hex(id, 64) || !yyjson_is_uint(offset) ||
+	if (yyjson_get_len(id) != 64 ||
+		!px_digest_valid(yyjson_get_str(id), 64) ||
+		!yyjson_is_uint(offset) ||
 		!yyjson_is_uint(size) || yyjson_get_uint(size) != object->size)
 		status = catalog_error(error);
 	const pack_record *packed = status == PUBLISHER_OK ?

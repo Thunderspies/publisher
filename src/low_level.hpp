@@ -18,7 +18,13 @@ struct publisher_release {
 	publisher_release_info info;
 	char *name_digests;
 	yyjson_doc *document;
+	char *binary_strings;
 };
+
+/* Encode the ordered selections of a decoded canonical JSON release. */
+publisher_status px_snapshot_encode(const publisher_release *release,
+	publisher_buffer **out, publisher_error *error);
+bool px_snapshot_binary(const void *data, size_t size);
 
 /* Canonical bytes of an exact decoded v1 descriptor. */
 publisher_status px_version_serialize(const publisher_version *version,
@@ -30,6 +36,18 @@ publisher_status px_version_decode_node(yyjson_val *metadata,
 	publisher_error *error);
 
 publisher_status px_buffer_take(char *data, size_t size, publisher_buffer **out,
+	publisher_error *error);
+/* Consume bytes and optionally compress their body. The header's final byte
+ * is the compression flag. Unpack returns a body only when compressed.
+ */
+publisher_status px_binary_pack(unsigned char *bytes, size_t size,
+	size_t header, publisher_buffer **out, publisher_error *error,
+	bool dense = false);
+publisher_status px_fetch_prefix(const char *root, const char *relative,
+	size_t size, size_t limit, publisher_buffer **out, uint64_t *total,
+	publisher_progress_fn progress, void *state, publisher_error *error);
+publisher_status px_binary_unpack(const unsigned char *data, size_t size,
+	size_t header, size_t limit, publisher_buffer **out,
 	publisher_error *error);
 publisher_status px_open_source(const char *path, FILE **out,
 	char observation[256], uint64_t *size, publisher_error *error);

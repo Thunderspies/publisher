@@ -379,8 +379,9 @@ PUBLISHER_API publisher_status publisher_version_decode(const void *data,
 PUBLISHER_API const publisher_file_info *publisher_version_info(
 	const publisher_version *version);
 PUBLISHER_API void publisher_version_free(publisher_version **version);
-/* Release codecs impose no fixed entry/archive count cap. Received documents
-	* and canonical encoded output are bounded to 256 MiB. Collection sizes
+/* Releases encode to canonical JSON and decode from JSON or binary snapshots.
+	* There is no fixed entry/archive count cap. Inputs and canonical JSON
+	* output are bounded to 256 MiB. Collection sizes
 	* whose allocation arithmetic overflows return INVALID before accessing
 	* the caller's arrays. Other codec validation/ownership rules apply. */
 PUBLISHER_API publisher_status publisher_release_encode(

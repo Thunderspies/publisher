@@ -1720,6 +1720,7 @@ struct transfer_range {
 	uint64_t full_size;
 	char request[48];
 	char response[80];
+	uint64_t *prefix_total;
 };
 
 struct transfer {
@@ -1732,7 +1733,7 @@ struct transfer {
 	void *state;
 	const char *path;
 	publisher_status status;
-	zng_stream gzip;
+	zng_stream zstream;
 	int encoded;
 	int started;
 	int finished;
@@ -1758,6 +1759,50 @@ static int transfer_write(
 	return state->status == PUBLISHER_OK;
 }
 
+static int transfer_inflate(transfer *state, const unsigned char *bytes,
+	size_t length, int window_bits)
+{
+	if (!state->started) {
+		if (zng_inflateInit2(&state->zstream, window_bits) != Z_OK) {
+			state->status = PUBLISHER_MEMORY;
+			return 0;
+		}
+		state->started = 1;
+	}
+	if (length > UINT32_MAX) {
+		state->status = PUBLISHER_INTEGRITY;
+		return 0;
+	}
+	state->zstream.next_in = (unsigned char *)bytes;
+	state->zstream.avail_in = (uint32_t)length;
+	unsigned char output[PX_CHUNK_SIZE];
+	do {
+		state->zstream.next_out = output;
+		state->zstream.avail_out = sizeof(output);
+		int code = zng_inflate(&state->zstream, Z_NO_FLUSH);
+		/* An empty-input probe may need another chunk. */
+		if (code == Z_BUF_ERROR && !state->zstream.avail_in &&
+		    state->zstream.avail_out == sizeof(output))
+			break;
+		if (code != Z_OK && code != Z_STREAM_END) {
+			state->status = PUBLISHER_INTEGRITY;
+			return 0;
+		}
+		size_t produced = sizeof(output) - state->zstream.avail_out;
+		if (!transfer_write(state, output, produced))
+			return 0;
+		if (code == Z_STREAM_END) {
+			state->finished = 1;
+			if (state->zstream.avail_in) {
+				state->status = PUBLISHER_INTEGRITY;
+				return 0;
+			}
+			break;
+		}
+	} while (state->zstream.avail_in || !state->zstream.avail_out);
+	return 1;
+}
+
 static size_t transfer_data(
 	char *bytes, size_t size, size_t count, void *context)
 {
@@ -1781,45 +1826,8 @@ static size_t transfer_data(
 		state->status = PUBLISHER_INTEGRITY;
 		return 0;
 	}
-	if (!state->started) {
-		if (zng_inflateInit2(&state->gzip, 31) != Z_OK) {
-			state->status = PUBLISHER_MEMORY;
-			return 0;
-		}
-		state->started = 1;
-	}
-	if (length > UINT32_MAX) {
-		state->status = PUBLISHER_INTEGRITY;
-		return 0;
-	}
-	state->gzip.next_in = (unsigned char *)bytes;
-	state->gzip.avail_in = (uint32_t)length;
-	unsigned char output[PX_CHUNK_SIZE];
-	do {
-		state->gzip.next_out = output;
-		state->gzip.avail_out = sizeof(output);
-		int code = zng_inflate(&state->gzip, Z_NO_FLUSH);
-		/* An empty-input probe may need another chunk. */
-		if (code == Z_BUF_ERROR && !state->gzip.avail_in &&
-		    state->gzip.avail_out == sizeof(output))
-			break;
-		if (code != Z_OK && code != Z_STREAM_END) {
-			state->status = PUBLISHER_INTEGRITY;
-			return 0;
-		}
-		size_t produced = sizeof(output) - state->gzip.avail_out;
-		if (!transfer_write(state, output, produced))
-			return 0;
-		if (code == Z_STREAM_END) {
-			state->finished = 1;
-			if (state->gzip.avail_in) {
-				state->status = PUBLISHER_INTEGRITY;
-				return 0;
-			}
-			break;
-		}
-	} while (state->gzip.avail_in || !state->gzip.avail_out);
-	return length;
+	return transfer_inflate(state, (const unsigned char *)bytes,
+		length, 31) ? length : 0;
 }
 
 static int ascii_equal(const char *left, const char *right, size_t count)
@@ -1858,6 +1866,8 @@ static size_t transfer_header(
 	if (length >= 5 && !memcmp(bytes, "HTTP/", 5)) {
 		state->encoded = 0;
 		state->range_match = 0;
+		if (state->range && state->range->prefix_total)
+			*state->range->prefix_total = 0;
 		state->response = 0;
 		const char *space = (const char *)memchr(bytes, ' ', length);
 		if (space && space + 3 < bytes + length && space[1] >= '0' &&
@@ -1867,6 +1877,10 @@ static size_t transfer_header(
 					  (space[2] - '0') * 10 + space[3] -
 					  '0';
 	}
+	/* A full response to a prefix probe is also usable. */
+	if (state->range && state->range->prefix_total &&
+	    state->response == 200)
+		state->range = NULL;
 	if (length > 17 && ascii_equal(bytes, "Content-Encoding:", 17)) {
 		size_t begin = 17;
 		size_t value_size = header_value(bytes, &begin, length);
@@ -1885,6 +1899,34 @@ static size_t transfer_header(
 		size_t begin = 14;
 		size_t value_size = header_value(bytes, &begin, length);
 		const char *expected = state->range->response;
+		if (state->range->prefix_total) {
+			uint64_t total = 0;
+			size_t slash = value_size;
+			while (slash && bytes[begin + slash - 1] != '/')
+				--slash;
+			bool ok = slash && !state->range_match;
+			for (size_t i = slash; ok && i < value_size; ++i) {
+				unsigned digit = bytes[begin + i] - '0';
+				ok = digit < 10 && total <=
+					(UINT64_MAX - digit) / 10;
+				total = total * 10 + digit;
+			}
+			*state->range->prefix_total = total;
+			uint64_t size = state->range->full_size;
+			if (total < size)
+				size = total;
+			char value[80];
+			snprintf(value, sizeof(value),
+				"bytes 0-%" PRIu64 "/%" PRIu64, size - 1,
+				total);
+			state->range_match = ok && size &&
+				strlen(value) == value_size &&
+				ascii_equal(bytes + begin, value, value_size)
+				? 1 : -1;
+			if (state->range_match == 1)
+				state->limit = size;
+			return length;
+		}
 		state->range_match = state->range_match == 0 &&
 			value_size == strlen(expected) &&
 			ascii_equal(bytes + begin, expected, value_size) ? 1 : -1;
@@ -2104,7 +2146,7 @@ static inline publisher_status fetch_http(const char *path,
 				"Cannot determine effective document URL");
 	}
 	if (transfer_state->started)
-		zng_inflateEnd(&transfer_state->gzip);
+		zng_inflateEnd(&transfer_state->zstream);
 	if (cached) {
 		/* Clear request options and callbacks. Keep cached connections. */
 		curl_easy_reset(curl);
@@ -2504,6 +2546,65 @@ static publisher_status memory_sink(void *context,
 	return PUBLISHER_OK;
 }
 
+publisher_status px_binary_pack(unsigned char *bytes, size_t size,
+	size_t header, publisher_buffer **out, publisher_error *error,
+	bool dense)
+{
+	size_t savings = size / 100 + (size % 100 != 0);
+	if (savings < 256)
+		savings = 256;
+	bytes[header - 1] = 0;
+	if (size - header > savings) {
+		size_t capacity = size - savings;
+		auto *compressed = (unsigned char *)malloc(capacity);
+		if (compressed) {
+			size_t body = capacity - header;
+			int code = zng_compress2(compressed + header, &body,
+				bytes + header, size - header,
+				dense ? Z_DEFAULT_COMPRESSION : Z_BEST_SPEED);
+			if (code == Z_OK) {
+				memcpy(compressed, bytes, header);
+				compressed[header - 1] = 1;
+				free(bytes);
+				bytes = compressed;
+				size = header + body;
+			} else {
+				free(compressed);
+			}
+		}
+	}
+	return px_buffer_take((char *)bytes, size, out, error);
+}
+
+publisher_status px_binary_unpack(const unsigned char *data, size_t size,
+	size_t header, size_t limit, publisher_buffer **out,
+	publisher_error *error)
+{
+	*out = NULL;
+	if (size < header || size > limit || data[header - 1] > 1)
+		return px_fail(error, PUBLISHER_INTEGRITY,
+			"Invalid binary document header");
+	if (!data[header - 1])
+		return PUBLISHER_OK;
+	memory_sink_state sink = {NULL, 0, 0, limit - header};
+	transfer inflater = {};
+	inflater.sink = memory_sink;
+	inflater.sink_state = &sink;
+	inflater.limit = sink.limit;
+	int decoded = transfer_inflate(&inflater, data + header, size - header,
+		15);
+	if (inflater.started)
+		zng_inflateEnd(&inflater.zstream);
+	if (!decoded || !inflater.finished) {
+		free(sink.bytes);
+		publisher_status status = inflater.status == PUBLISHER_MEMORY
+			? PUBLISHER_MEMORY : PUBLISHER_INTEGRITY;
+		return px_fail(error, status,
+			"Cannot expand binary document body");
+	}
+	return px_buffer_take(sink.bytes, sink.size, out, error);
+}
+
 static publisher_status read_file(const char *path, size_t limit,
 	publisher_progress_fn progress, void *state, publisher_buffer **out,
 	char **effective_location, publisher_error *error)
@@ -2553,6 +2654,26 @@ publisher_status px_read_file(const char *path, size_t limit,
 	publisher_error *error)
 {
 	return read_file(path, limit, progress, state, out, NULL, error);
+}
+
+publisher_status px_fetch_prefix(const char *root, const char *relative,
+	size_t size, size_t limit, publisher_buffer **out, uint64_t *total,
+	publisher_progress_fn progress, void *state, publisher_error *error)
+{
+	transfer_range range{};
+	init_transfer_range(&range, 0, size, size);
+	range.prefix_total = total;
+	*total = 0;
+	memory_sink_state sink = {NULL, 0, 0, limit};
+	auto status = fetch(root, relative, memory_sink, &sink, limit, 0,
+		progress, state, error, &range);
+	if (status != PUBLISHER_OK) {
+		free(sink.bytes);
+		return status;
+	}
+	if (!*total)
+		*total = sink.size;
+	return px_buffer_take(sink.bytes, sink.size, out, error);
 }
 
 publisher_status px_read_location(const char *root, const char *relative,

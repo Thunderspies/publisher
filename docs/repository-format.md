@@ -34,9 +34,9 @@ Append these relative paths to the corresponding root:
 | --- | --- | --- |
 | Unpacked file | `versions/KEY.json` | Deferred file-version metadata |
 | Unpacked file | `objects/SHA256` | Exact stored payload or cached-header bytes |
-| Packed file | `catalog.json` | Exact version and object locations |
+| Packed file | `catalog.bin` | Exact version and object locations |
 | Packed file | `packs/SHA256.hogg` | Immutable HOGG bytes |
-| Release | `snapshots/NAME.json` | Complete named release |
+| Release | `snapshots/NAME.bin` | Complete named release |
 | Release | `channels/NAME.json` | Channel's current release name |
 
 `KEY` is the complete 128-character file identifier from section 4. `SHA256`
@@ -59,7 +59,7 @@ version metadata and identities.
 
 ## 2. JSON and numeric conventions
 
-Documents use UTF-8 JSON as defined by [RFC 8259](
+JSON documents use UTF-8 JSON as defined by [RFC 8259](
 https://www.rfc-editor.org/rfc/rfc8259.html). The following restrictions remove
 parser-dependent interpretations:
 
@@ -144,7 +144,7 @@ Release names and channel names use this ASCII grammar:
 Also reject the reserved device names listed above. No period, slash, leading
 hyphen/underscore, uppercase letter, or Unicode character is allowed. Readers
 must not normalize identifiers. A release document's `name` must equal the
-identifier requested through `snapshots/NAME.json`.
+identifier requested through `snapshots/NAME.bin`.
 
 ### Sorting
 
@@ -319,7 +319,8 @@ explicit repository verification use that object directly.
 
 ## 6. Complete release manifest
 
-A release has exactly these root members:
+The JSON authoring and inspection form of a release has exactly these root
+members:
 
 | Member | Type | Meaning |
 | --- | --- | --- |
@@ -334,7 +335,7 @@ Each key in `archives` is a canonical relative `.hogg` destination. Its value
 is a list of complete printable file fingerprints. An empty list explicitly
 requests an empty archive. `loose` contains fingerprints installed directly
 relative to the installation root. No selection repeats a logical name, kind,
-archive field, or version object: each file is represented by one string.
+archive field, or version object: each file is represented by one fingerprint.
 Authenticated file metadata supplies logical names when files are materialized.
 Placement determines how the launcher installs a version. A loose file contains
 the decoded logical payload. A HOGG entry uses the stored payload and its
@@ -368,24 +369,55 @@ destinations, or overlap between loose-file and archive destinations. A launcher
 may discover that a destination cannot be materialized while acquiring or writing
 it.
 
-### Writer form and reader tolerance
+### Published snapshot bytes
 
-Writers must emit compact JSON plus one final LF, in the root field order above,
-using section 4's string and integer encoding rules. Sort archive keys and sort
-each fingerprint list lexicographically. Preserve empty archives and argument
-order. The canonical release remains subject to the decoded-document byte limit.
+Publish the following fields consecutively at `snapshots/NAME.bin`. There is
+no padding. Counts are unsigned 32-bit little-endian integers. Text fields
+contain UTF-8 bytes followed by one zero byte. Fingerprints contain the raw
+32-byte name SHA256 followed by the raw 32-byte metadata SHA256.
 
-Readers must accept valid releases regardless of insignificant JSON whitespace,
-member order, fingerprint order, archive-key order, or equivalent string escapes.
-These variations do not alter file-version IDs because release bytes are not used
-to calculate those IDs. Reject missing/duplicate/unknown root members, duplicate
-archive keys, non-array groups, non-string fingerprints, and violations of the
-selection rules even when a permissive JSON parser would otherwise accept them.
+1. The eight bytes `89 50 53 4e 41 50 0a 01`.
+2. Total fingerprint count, archive count, and run argument count.
+3. One flags byte. Bit 0 controls compression of the body that follows.
 
-There is no separate element-count cap for received fingerprints or archives.
-The JSON byte budget still applies, including insignificant whitespace.
-Implementers must check count addition and allocation multiplication before using
-them and report allocation failures without truncating the selection.
+The decoded body contains these fields:
+
+1. Release name and entrypoint. An empty entrypoint represents null.
+2. Run argument strings in their original order.
+3. For each archive, its path, fingerprint count, and fingerprints.
+4. The remaining fingerprints, which have loose placement.
+
+Write archive groups in strictly increasing bytewise path order and sort each
+fingerprint group by bytewise fingerprint order. Preserve empty archives and
+arguments. Require strictly increasing archive paths, consistent counts, and
+the exact end of the snapshot. Check count and size arithmetic before allocating
+collections. The snapshot is bounded to 256 MiB after HTTP content decoding.
+Its canonical JSON form also fits within 256 MiB.
+
+### Binary document compression
+
+Snapshots and flat catalogs keep their signature, counts, and flags stored
+directly. A clear bit 0 means the body follows directly. A set bit 0 means the
+entire body is one [RFC 1950](https://www.rfc-editor.org/rfc/rfc1950.html) zlib
+stream. The other flag bits must be zero. Reject a stream with an invalid
+checksum, trailing bytes, additional streams, or premature end. Bound the
+header plus the expanded body by the document's byte limit. These rules apply
+after any HTTP content decoding.
+
+Publisher tries compression when the body can meet the savings threshold.
+It uses the compressed representation when it saves at least 256 bytes and
+at least 1% of the complete uncompressed document.
+
+### JSON authoring and inspection
+
+The JSON writer emits compact JSON plus one final LF, using the root field
+order above and section 4's string and integer encoding rules. Archive keys
+and fingerprint lists are sorted lexicographically. The JSON reader accepts
+insignificant whitespace, member order, fingerprint order, archive-key order,
+and equivalent string escapes. It rejects duplicate or unknown members,
+invalid types, and violations of the selection rules. The JSON form has its own
+256 MiB byte budget. Snapshot representation does not enter file-version
+identity.
 
 ## 7. Channel document
 
@@ -442,22 +474,22 @@ to the channel JSON byte limit and is independent of snapshot identity.
 | Item | Inclusive limit |
 | --- | --- |
 | File metadata or channel JSON | 16,777,216 decoded bytes |
-| Release JSON | 268,435,456 decoded bytes |
-| Pack catalog JSON | 134,217,728 decoded bytes |
+| Binary snapshot or release JSON | 268,435,456 decoded bytes |
+| Binary pack catalog | 134,217,728 decoded bytes |
 | Launcher index JSON | 16,777,216 decoded bytes |
 | Header object | 16,777,216 bytes and no more than logical size |
 | Logical name or archive path | 1,024 UTF-8 bytes |
 | Path component | 255 UTF-8 bytes |
 | Release/channel identifier | 64 ASCII bytes |
-| Release entry/archive counts | No separate count cap; bounded by JSON bytes |
+| Release entry/archive counts | No separate count cap; bounded by document bytes |
 | Run arguments | 4,096 elements |
 | Individual run argument | 65,535 UTF-8 bytes |
 | Logical/stored byte counts | uint64 |
 | Recipe adjustment | int64 |
 | File identifier raw digests / hexadecimal text | 64 bytes / 128 ASCII characters |
 
-The JSON byte limits count the actual JSON text, including whitespace and final
-LF, after HTTP content decoding. They do not permit an oversized gzip expansion.
+Document byte limits apply after HTTP content decoding. For JSON, they count
+whitespace and the final LF. They do not permit an oversized gzip expansion.
 An empty JSON response is invalid. Payload limits come from the metadata's
 exact stored/logical sizes rather than a metadata limit. A native implementation
 may report that it cannot handle a valid size exceeding its platform's file
@@ -493,14 +525,19 @@ The metadata SHA256 is `dc1d0fe7ad25780e7d053cb4de954958ae909789624c806154a0b236
 Their direct concatenation is the 128-character version identifier.
 Serve the exact metadata at `versions/1b459e0f06ddb62ca7c8c093ce83aa06d771baadccb8e8e4370dabc2ee190b74dc1d0fe7ad25780e7d053cb4de954958ae909789624c806154a0b23693273efb.json`
 and an empty payload at `objects/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`.
-No header object is required. Select it with this release:
+No header object is required. This JSON manifest selects the file for publication:
 
 ```json
 {"archives":{"piggs/assets.hogg":["1b459e0f06ddb62ca7c8c093ce83aa06d771baadccb8e8e4370dabc2ee190b74dc1d0fe7ad25780e7d053cb4de954958ae909789624c806154a0b23693273efb"]},"entrypoint":null,"loose":[],"name":"example001","run_arguments":[],"schema":"publisher.release/1"}
 ```
 
-Serve the manifest at `snapshots/example001.json`. The body below, followed by
-one LF, selects it at `channels/test.json`:
+The published snapshot starts with the snapshot signature, followed by counts
+of 1 fingerprint, 1 archive, and 0 arguments and a zero flags byte. The name
+is `example001` and the entrypoint string is empty. The archive group contains
+`piggs/assets.hogg`, count 1, and the two raw SHA256 digests above. Serve the
+resulting 119 bytes
+at `snapshots/example001.bin`. The body below, followed by one LF, selects it
+at `channels/test.json`:
 
 ```json
 {"release":"example001","schema":"publisher.channel/1"}
@@ -508,49 +545,107 @@ one LF, selects it at `channels/test.json`:
 
 Reject identifiers of the wrong length or case, altered name bindings,
 noncanonical metadata, mismatched metadata digests, and corrupt objects.
-A release's formatting alone is not a rejection case. The [example repository](
+The [example repository](
 examples/README.md) supplies raw, compressed, cached-header, and Unicode vectors.
 
 ## 10. Packed file repository catalog
 
 A packed repository stores the same exact descriptor bytes and raw object
 identities as an unpacked repository, but routes objects to byte ranges in
-immutable HOGG version-10 archives. Its root serves `catalog.json` and a
+immutable HOGG version-10 archives. Its root serves `catalog.bin` and a
 `packs/` directory. Consumers do not need to parse HOGG tables for acquisition.
 
-The catalog is one JSON object with exactly these root members:
+The catalog begins with `89 50 43 41 54 0d 0a 01`, followed by four unsigned
+32-bit little-endian counts for packs, objects, versions, and retired versions.
+The next byte selects the flat form (section 6 flags `00` and `01`) or the
+indexed form (`02`). Reject any other value. The flat body stores the four
+sections consecutively in the same order. Digests and fingerprints
+use the raw byte representation from section 6. Numbers within records use
+unsigned base-128 variable-length encoding. Every byte carries seven bits,
+least significant group first. Bit 7 marks a following byte. Use the shortest
+representation and reject values outside the unsigned 64-bit range.
 
-| Member | Type | Meaning |
-| --- | --- | --- |
-| `schema` | string | Exactly `publisher.pack-catalog/1` |
-| `packs` | object | Pack SHA256 keys and pack records |
-| `objects` | object | Object SHA256 keys and byte-range records |
-| `versions` | object | Full file fingerprints mapped to canonical metadata strings |
-| `retired` | array of strings | Unavailable exact file fingerprints |
+| Section | Record fields in byte order |
+| --- | --- |
+| Packs | Pack SHA256, pack size, base flag (0 or 1) |
+| Objects | Object SHA256, zero-based pack index, offset, size |
+| Versions | Fingerprint, descriptor byte length, exact descriptor bytes |
+| Retired | Fingerprint |
 
-A pack record has exactly `size` (a positive integer no greater than
-9223372036854775807) and `base` (a boolean marking the pinned base layer).
-The key is the SHA256 of the complete pack file, addressed as
-`packs/SHA256.hogg`. Each HOGG stores immutable raw object bytes as uncompressed
-entries named by their object digest. The pack's index and object layout are
-not part of a file version's identity.
+A pack size is positive and no greater than 9223372036854775807. The pack ID
+is the SHA256 of the whole file at `packs/SHA256.hogg`. A HOGG stores immutable
+raw object bytes as uncompressed entries named by object digest.
 
-An object record has exactly `pack` (a key in `packs`), `offset` and `size`
-(unsigned byte counts). Offset counts from the start of the pack. Validate
-`offset <= packs[pack].size` and
-`size <= packs[pack].size - offset` before acquiring bytes. The range contains
-exactly the object's raw stored bytes, whether they represent a compressed
-file payload, a raw file payload, or a cached header. An empty object has a
-zero-size range and needs no byte-range transfer.
+An object's pack index refers to a pack record by its position in the catalog.
+Validate the index and require `offset <= pack size` and
+`size <= pack size - offset`. The range contains the exact stored bytes. An
+empty object needs no byte-range transfer.
 
-Every version value is a JSON **string** containing its complete exact
-canonical file-version JSON, including its final LF. After decoding the
-outer string, apply all metadata and fingerprint checks in sections 4 and 5
-to those bytes. The catalog itself does not enter version identity. Validate
-all keys, records, field sets, and duplicate restrictions; retired fingerprints
-must be unique and must not also appear in `versions`. A catalog entry for a
-version or object is authoritative at that root; absence of the entry permits
-the next provider, not lookup in that root's unpacked paths.
+A descriptor contains its complete canonical file-version JSON including its
+final LF. Apply the metadata and fingerprint checks in sections 4 and 5 to the
+exact bytes. Require a nonempty descriptor of at most 16 MiB. Pack and object
+digests and version fingerprints are unique within their sections. Retired
+fingerprints are unique and disjoint from the version section. Reject trailing
+bytes, truncated records, invalid counts, and out-of-range fields. The
+catalog is bounded to 128 MiB after HTTP content decoding. A catalog entry is
+authoritative at that root. Absence permits checking the next configured
+provider.
+
+### Indexed catalogs
+
+Flag byte `02` selects an indexed catalog. Its 25-byte header uses the same
+signature and total counts as the flat form. A directory of 514 consecutive
+44-byte entries follows, so the first block starts at byte offset 22,641.
+The directory has no outer compression.
+
+| Slot | Records |
+| --- | --- |
+| 0 | Packs in pack-index order |
+| 1–256 | Objects grouped by the first byte of their SHA256, plus 1 |
+| 257–512 | Versions grouped by the first byte of their fingerprint, plus 257 |
+| 513 | Retired fingerprints |
+
+Each entry stores three unsigned 32-bit little-endian integers followed by
+32 raw bytes of SHA256. The integers give the record count, decoded record
+byte length and stored block byte length, in that order. Empty entries are
+44 zero bytes and occupy no block space. The SHA256 covers the complete
+stored block, including its one-byte flag. Blocks follow the directory
+without gaps in slot order. Add the stored lengths of preceding entries to
+22,641 to locate any block.
+
+Each nonempty block starts with a flag byte of `00` or `01` and uses the
+compression and record rules above. Apply the savings threshold to the
+individual block including its flag. The publisher sorts objects and
+versions by their full raw keys within each bucket. Readers validate bucket
+membership and key uniqueness. Pack indices refer to the single pack table
+in slot 0 throughout the catalog.
+
+Validate the section count sums against the header, check the minimum space
+for each record, and require the stored lengths to account for the exact
+file length. Both stored and expanded catalogs, including header and
+directory, must fit the 128 MiB budget. The expanded length counts decoded
+record bytes without the per-block flag. Verify the SHA256 before expansion
+and require the exact decoded length, record count and end of each block.
+
+Publisher uses the indexed layout starting at 512 KiB of uncompressed flat
+catalog bytes when the directory and block flags fit the budget. Smaller
+catalogs use the flat form. Both forms store identical descriptor bytes.
+
+### Retrieving selected blocks
+
+For an incremental update, the launcher knows which fingerprints are
+missing after reusing installed and retained versions. It can read the
+directory once and request only those version buckets, merging adjacent
+buckets. A repair can go directly from a known object digest to an object
+bucket. Cache the selected blocks for the operation. Use a full read for
+fresh installations and bulk updates.
+
+Pin the initial directory and total length throughout the operation.
+For example, an object digest beginning with byte `7f` uses slot 128.
+Check the requested range against the pinned length and the returned
+block against the pinned hash. A changed or missing block fails the
+operation. A subsequent operation can start from a new directory.
+A complete response to the initial probe can be decoded directly.
 
 A writer publishes complete new immutable packs before replacing the mutable
 catalog that refers to them. Retaining superseded packs enables readers of a

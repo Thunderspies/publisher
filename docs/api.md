@@ -416,8 +416,9 @@ Header and compression policies are independent of future placement.
 `PUBLISHER_ASSET`, `PUBLISHER_LOOSE`, and `PUBLISHER_AUTO` belong to release
 selection rather than metadata or capture.
 
-Release snapshots group fingerprint strings under `archives` destination keys
-and `loose`; they contain no per-file name, kind, archive, or version objects.
+The publisher stores release snapshots under `snapshots/NAME.bin`. Binary
+snapshots group raw fingerprints by archive and loose placement. The JSON
+inspection form uses printable fingerprints in `archives` and `loose`.
 The native release-entry view retains optional authoring hints: encode accepts
 NULL names and AUTO kinds, while decode exposes the fingerprint name digest as
 `name` and infers `kind` from placement. Imported drafts retain those digest
@@ -448,16 +449,17 @@ fallback; corruption, permissions, transport errors, and cancellation stop.
 These consumer APIs retain independent provider semantics.
 
 Unpacked file roots contain `versions/IDENTIFIER.json` and `objects/SHA256`.
-Packed file roots contain `catalog.json` and `packs/SHA256.hogg`. Consumers
+Packed file roots contain `catalog.bin` and `packs/SHA256.hogg`. Consumers
 select the packed layout when a valid catalog is present and unpacked layout
 when a catalog is absent, with no fallback to unpacked paths inside a packed
 root. Catalog and range response failures are authoritative failures. A missing
 native managed catalog also fails. Both layouts use identical canonical metadata
 and object identities.
 
-The sole file-version schema is `publisher.file-version/1`. Snapshots and
-channels use `publisher.release/1` and `publisher.channel/1`; pack catalogs
-and launcher indexes likewise use their version-1 schemas. Obsolete development
+The sole file-version schema is `publisher.file-version/1`. Binary snapshots
+and packed catalogs carry version-1 signatures. JSON release manifests and
+channels use `publisher.release/1` and `publisher.channel/1`. Launcher indexes
+use their version-1 JSON schema. Obsolete development
 schemas are unsupported. Private tree, repository inventory, release-workspace,
 and launcher state have distinct identities; incompatible development state is
 rejected without migration. Preserve old authoritative state and create a new

@@ -8,6 +8,7 @@
 struct pack_file {
 	const char *id;
 	uint64_t size;
+	bool base;
 };
 
 struct pack_version {
@@ -22,11 +23,13 @@ struct pack_object {
 	size_t provider;
 	uint64_t offset;
 	uint64_t size;
+	size_t order;
 };
 
 struct pack_repository {
 	/* Compact catalog strings to routing keys before acquisition. */
 	publisher_buffer *catalog;
+	char *keys;
 	pack_file *files;
 	size_t file_count;
 	pack_version *versions;
@@ -36,6 +39,8 @@ struct pack_repository {
 	const char **retired;
 	size_t retired_count;
 	bool loaded;
+	const bool *wanted_versions;
+	struct catalog_index *index;
 };
 
 /* An initially zeroed repository pins a provider's catalog for one operation.
@@ -43,10 +48,17 @@ struct pack_repository {
 publisher_status px_packed_load(pack_repository *repo, size_t provider,
 	const char *root, publisher_progress_fn progress, void *state,
 	publisher_error *error);
+/* Decode ordered pack records and build object and version indexes. */
+publisher_status px_catalog_decode(pack_repository *repo, size_t provider,
+	publisher_error *error);
+publisher_status px_catalog_encode(pack_repository *repo,
+	publisher_buffer **out, publisher_error *error);
 void px_packed_clear(pack_repository *repo);
 /* Discard descriptor lookup data after resolving all selected versions. */
 void px_packed_drop_versions(pack_repository *repo);
 pack_object *px_packed_find_object(pack_repository *repo, const char *digest);
+publisher_status px_packed_objects(pack_repository *repo, const char *digest,
+	publisher_error *error);
 bool px_packed_is_retired(const pack_repository *repo, const char *version);
 publisher_status px_packed_find_version(pack_repository *repo,
 	const char *version, publisher_version **out, size_t *size,

@@ -1,3 +1,4 @@
+#include "../catalog_fixture.hpp"
 #include "../support.hpp"
 #include "../fingerprint_support.hpp"
 #include <publisher/publisher.h>
@@ -118,7 +119,7 @@ protected:
 		EXPECT_EQ(transfers.back().completed, size);
 		uint64_t previous = 0;
 		for (const auto &event : transfers) {
-			EXPECT_EQ(event.path, "snapshots/empty.json");
+			EXPECT_EQ(event.path, "snapshots/empty.bin");
 			EXPECT_EQ(event.total, 0u);
 			EXPECT_GE(event.completed, previous);
 			previous = event.completed;
@@ -130,7 +131,7 @@ TEST_F(Transport, HttpMetadataReportsProgressWithUnknownTotal)
 {
 	publisher_test::HttpServer server(temporary.path);
 	std::string body = empty_release();
-	server.respond("/snapshots/empty.json", 200, body);
+	server.respond("/snapshots/empty.bin", 200, body);
 	std::vector<ProgressEvent> events;
 	publisher_release *release = nullptr;
 	ASSERT_EQ(publisher_read_release(server.url.c_str(), "empty",
@@ -143,7 +144,7 @@ TEST_F(Transport, HttpMetadataReportsProgressWithUnknownTotal)
 TEST_F(Transport, NativeMetadataReportsProgressWithUnknownTotal)
 {
 	std::string body = empty_release();
-	publisher_test::write(temporary.path / "snapshots/empty.json", body);
+	publisher_test::write(temporary.path / "snapshots/empty.bin", body);
 	std::vector<ProgressEvent> events;
 	publisher_release *release = nullptr;
 	ASSERT_EQ(publisher_read_release(temporary.path.string().c_str(),
@@ -156,7 +157,7 @@ TEST_F(Transport, NativeMetadataReportsProgressWithUnknownTotal)
 TEST_F(Transport, PreCancelledMetadataReadDoesNotContactProvider)
 {
 	publisher_test::HttpServer server(temporary.path);
-	server.respond("/snapshots/empty.json", 200, empty_release());
+	server.respond("/snapshots/empty.bin", 200, empty_release());
 	publisher_release *release = nullptr;
 	EXPECT_EQ(publisher_read_release(server.url.c_str(), "empty",
 		cancel_progress, nullptr, &release, &error),
@@ -169,7 +170,7 @@ TEST_F(Transport, PreCancelledMetadataReadDoesNotContactProvider)
 TEST_F(Transport, CancelsReleaseWhileWaitingForHeaders)
 {
 	publisher_test::HttpServer server(temporary.path);
-	std::string path = "/snapshots/empty.json";
+	std::string path = "/snapshots/empty.bin";
 	server.respond(path, 200, empty_release());
 	server.gate(path);
 	IdleCancellation state{&server, path};
@@ -241,26 +242,14 @@ TEST_F(Transport, PackedNativeProviderReadsAndVerifiesExactVersion)
 	publisher_buffer *descriptor = nullptr;
 	ASSERT_EQ(publisher_version_encode(info, &descriptor, &error),
 		PUBLISHER_OK);
-	std::string escaped;
-	const char *data = (const char *)publisher_buffer_data(descriptor);
-	for (size_t i = 0; i < publisher_buffer_size(descriptor); ++i) {
-		if (data[i] == '"')
-			escaped += "\\\"";
-		else if (data[i] == '\n')
-			escaped += "\\n";
-		else
-			escaped += data[i];
-	}
+	std::string metadata_bytes((const char *)publisher_buffer_data(
+		descriptor), publisher_buffer_size(descriptor));
 	publisher_buffer_free(&descriptor);
-	std::string catalog = "{\"schema\":\"publisher.pack-catalog/1\","
-		"\"packs\":{\"" + id + "\":{\"size\":" +
-		std::to_string(prefix.size() + payload.size()) +
-		",\"base\":true}},\"versions\":{\"" + info->version +
-		"\":\"" + escaped + "\"},\"retired\":[],\"objects\":{\"" +
-		info->sha256 + "\":{\"pack\":\"" + id +
-		"\",\"offset\":" + std::to_string(prefix.size()) +
-		",\"size\":" + std::to_string(payload.size()) + "}}}";
-	publisher_test::write(root / "catalog.json", catalog);
+	const auto catalog = publisher_test::catalog_fixture(
+		{{id, prefix.size() + payload.size(), true}},
+		{{info->sha256, 0, prefix.size(), payload.size()}},
+		{{info->version, metadata_bytes}});
+	publisher_test::write(root / "catalog.bin", catalog);
 	publisher_test::write(root / "packs" / (id + ".hogg"),
 		prefix + payload);
 	std::string location = root.u8string();
@@ -276,13 +265,23 @@ TEST_F(Transport, PackedNativeProviderReadsAndVerifiesExactVersion)
 	EXPECT_EQ(publisher_verify_version(providers, 1, captured, nullptr,
 		nullptr, &error), PUBLISHER_INTEGRITY);
 	publisher_version_free(&metadata);
+	const std::string invalid[] = {catalog.substr(0, catalog.size() - 1),
+		catalog + 'x', catalog.substr(0, 8) + std::string(4, '\xff') +
+		catalog.substr(12)};
+	for (const auto &bytes : invalid) {
+		publisher_test::write(root / "catalog.bin", bytes);
+		EXPECT_EQ(publisher_read_version(providers, 1, "game.exe",
+			info->version, nullptr, nullptr, &metadata, &error),
+			PUBLISHER_INTEGRITY);
+		EXPECT_EQ(metadata, nullptr);
+	}
 	publisher_version_free(&captured);
 }
 
 TEST_F(Transport, HttpFailureIdentifiesEndpointAndResponseStatus)
 {
 	publisher_test::HttpServer server(temporary.path);
-	server.respond("/snapshots/empty.json", 503, "unavailable");
+	server.respond("/snapshots/empty.bin", 503, "unavailable");
 	publisher_release *release = nullptr;
 	EXPECT_EQ(publisher_read_release(server.url.c_str(), "empty",
 		nullptr, nullptr, &release, &error), PUBLISHER_NETWORK);
@@ -290,7 +289,7 @@ TEST_F(Transport, HttpFailureIdentifiesEndpointAndResponseStatus)
 	EXPECT_EQ(error.status, PUBLISHER_NETWORK);
 	EXPECT_EQ(error.http_status, 503);
 	EXPECT_NE(std::strstr(error.message, server.url.c_str()), nullptr);
-	EXPECT_NE(std::strstr(error.message, "snapshots/empty.json"), nullptr);
+	EXPECT_NE(std::strstr(error.message, "snapshots/empty.bin"), nullptr);
 	EXPECT_NE(std::strstr(error.message, "503"), nullptr);
 	publisher_release_free(&release);
 }
@@ -328,7 +327,7 @@ TEST_F(Transport, ConnectionFailureRetainsCurlCodeAndEndpoint)
 	EXPECT_GT(error.native_code, 0);
 	EXPECT_EQ(error.http_status, 0);
 	EXPECT_NE(std::strstr(error.message, root.c_str()), nullptr);
-	EXPECT_NE(std::strstr(error.message, "snapshots/empty.json"), nullptr);
+	EXPECT_NE(std::strstr(error.message, "snapshots/empty.bin"), nullptr);
 	publisher_release_free(&release);
 }
 
@@ -353,7 +352,7 @@ TEST_F(Transport, ConcurrentMetadataCallsKeepCallbackStateIndependent)
 {
 	publisher_test::HttpServer first(temporary.path);
 	publisher_test::HttpServer second(temporary.path);
-	std::string path = "/snapshots/empty.json";
+	std::string path = "/snapshots/empty.bin";
 	std::string body = empty_release();
 	first.respond(path, 200, body);
 	first.gate(path);

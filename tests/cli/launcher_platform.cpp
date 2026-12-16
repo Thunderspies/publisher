@@ -86,7 +86,7 @@ TEST(LauncherHttp, NegotiatesGzipOnlyForMetadata)
 	const std::string gzip_header = "\r\nAccept-Encoding: gzip\r\n";
 	const std::string compressed = publisher_test::gzip(channel);
 	server.respond("/channel", 200, compressed, "gzip", "", gzip_header);
-	server.respond("/catalog.json", 200, compressed, "gzip", "",
+	server.respond("/catalog.bin", 200, compressed, "gzip", "",
 		gzip_header);
 	publisher_buffer *bytes = nullptr;
 	publisher_error error{};
@@ -97,10 +97,10 @@ TEST(LauncherHttp, NegotiatesGzipOnlyForMetadata)
 		publisher_buffer_data(bytes));
 	EXPECT_EQ(std::string(data, publisher_buffer_size(bytes)), channel);
 	publisher_buffer_free(&bytes);
-	EXPECT_EQ(px_read_location(server.url.c_str(), "catalog.json",
+	EXPECT_EQ(px_read_location(server.url.c_str(), "catalog.bin",
 		channel.size() - 1, nullptr, nullptr, &bytes, &error),
 		PUBLISHER_INTEGRITY);
-	ASSERT_EQ(px_read_location(server.url.c_str(), "catalog.json",
+	ASSERT_EQ(px_read_location(server.url.c_str(), "catalog.bin",
 		channel.size(), nullptr, nullptr, &bytes, &error),
 		PUBLISHER_OK) << error.message;
 	publisher_buffer_free(&bytes);

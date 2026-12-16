@@ -1456,7 +1456,7 @@ static publisher_status release_mtime(publisher_workspace *w,
 	publisher_error *error)
 {
 	char relative[128];
-	snprintf(relative, sizeof(relative), "snapshots/%s.json", name);
+	snprintf(relative, sizeof(relative), "snapshots/%s.bin", name);
 	char *path = px_join(w->releases, relative);
 	publisher_status status = path ? px_file_mtime(path, seconds,
 		nanoseconds, error) : memory(error);
@@ -1493,8 +1493,8 @@ publisher_status px_workspace_default_base(publisher_workspace *w,
 	free(recorded);
 	publisher_strings *names = NULL;
 	if (status == PUBLISHER_OK)
-		status = px_named_documents(w->releases, "snapshots", &names,
-			error);
+		status = px_named_documents(w->releases, "snapshots", ".bin",
+			&names, error);
 	const char *chosen = NULL;
 	int64_t newest = 0;
 	uint32_t newest_ns = 0;
@@ -1547,7 +1547,7 @@ static publisher_status initialize_file_repository(const char *files,
 	publisher_status status = px_pack_managed(files, &managed, error);
 	if (status != PUBLISHER_OK)
 		return status;
-	char *catalog = px_join(files, "catalog.json");
+	char *catalog = px_join(files, px_catalog_path);
 	if (!catalog)
 		return memory(error);
 	status = px_inspect(catalog, 0, error);
@@ -2838,7 +2838,7 @@ static publisher_status release_available(
 	if (status != PUBLISHER_OK)
 		return status;
 	char relative[128];
-	snprintf(relative, sizeof(relative), "snapshots/%s.json", name);
+	snprintf(relative, sizeof(relative), "snapshots/%s.bin", name);
 	char *path = px_join(w->releases, relative);
 	if (!path)
 		return memory(error);
@@ -3178,7 +3178,7 @@ static publisher_status commit_impl(publisher_workspace *w,
 	if (status == PUBLISHER_OK && replace)
 		status = check_release_revision(w, &edit, encoded, hash, error);
 	if (status == PUBLISHER_OK) {
-		status = px_write_release_bytes(w->releases, name, encoded,
+		status = px_write_snapshot(w->releases, *out,
 			replace, expected_token || replace ? NULL : progress,
 			state, error);
 		*published = status == PUBLISHER_OK;
@@ -3413,7 +3413,8 @@ publisher_status publisher_workspace_releases(
 	publisher_status status = enter(w, error);
 	if (status != PUBLISHER_OK)
 		return status;
-	status = px_named_documents(w->releases, "snapshots", out, error);
+	status = px_named_documents(w->releases, "snapshots", ".bin", out,
+		error);
 	return leave(w, status);
 }
 

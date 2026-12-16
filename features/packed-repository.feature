@@ -6,7 +6,8 @@ Feature: Maintain a layered file repository
     Given I have captured a version in a new packed workspace repository
     Then consumers cannot read that exact version from the repository
     When I pack the pending versions
-    Then consumers can verify the exact captured version
+    Then the repository publishes a binary pack catalog
+    And consumers can verify the exact captured version
     When I retire the exact packed version
     Then the repository lists the retired version with its fingerprint
     And consumers cannot read that exact version from the repository

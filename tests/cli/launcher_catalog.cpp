@@ -64,7 +64,7 @@ TEST_F(LauncherCatalog, ReadsWinningChannelCardsWithoutFetchingSnapshots)
 	EXPECT_EQ(catalog.channels[2].error.status, PUBLISHER_OK);
 	EXPECT_EQ(server.requests("/shadow"), 0u);
 	EXPECT_EQ(server.requests("/nested/snapshot"), 0u);
-	EXPECT_EQ(server.requests("/snapshots/stable.json"), 0u);
+	EXPECT_EQ(server.requests("/snapshots/stable.bin"), 0u);
 }
 
 TEST_F(LauncherCatalog, RejectsFailedIndexMergeAndCancelsCardReads)

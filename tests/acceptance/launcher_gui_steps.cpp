@@ -325,8 +325,8 @@ THEN("^the other channel has its own row and a fallback icon$")
 THEN("^discovery has not downloaded a release snapshot$")
 {
 	ScenarioScope<LauncherGuiScenario> scenario;
-	EXPECT_EQ(scenario->documents->requests("/snapshots/first.json"), 0u);
-	EXPECT_EQ(scenario->documents->requests("/snapshots/second.json"), 0u);
+	EXPECT_EQ(scenario->documents->requests("/snapshots/first.bin"), 0u);
+	EXPECT_EQ(scenario->documents->requests("/snapshots/second.bin"), 0u);
 	EXPECT_EQ(scenario->files->requests(), 0u);
 }
 
@@ -545,7 +545,7 @@ WHEN("^the first channel's snapshot changes its executable and launch setup$")
 	std::string manifest((const char *)publisher_buffer_data(bytes),
 		publisher_buffer_size(bytes));
 	publisher_buffer_free(&bytes);
-	scenario->documents->respond("/snapshots/first.json", 200, manifest);
+	scenario->documents->respond("/snapshots/first.bin", 200, manifest);
 }
 
 WHEN("^I update the same desktop launcher channel$")

@@ -138,13 +138,14 @@ publisher_status px_capture(const char *files_root, const char *source,
 	publisher_error *error);
 
 publisher_status px_named_documents(const char *root, const char *child,
+	const char *extension,
 	publisher_strings **out, publisher_error *error);
 publisher_status px_repository_record(const char *root,
 	const publisher_file_info *info, publisher_error *error);
 
-/* Publish already validated canonical release bytes without re-encoding. */
-publisher_status px_write_release_bytes(const char *release_root,
-	const char *name, const publisher_buffer *bytes, int replace,
+/* Publish the ordered selections of a decoded canonical JSON release. */
+publisher_status px_write_snapshot(const char *release_root,
+	const publisher_release *release, int replace,
 	publisher_progress_fn progress, void *state, publisher_error *error);
 
 #endif

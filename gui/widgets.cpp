@@ -659,7 +659,7 @@ void release_copy_field(gui_app *app)
 		if (chosen) {
 			char *path = NULL;
 			int length = SDL_asprintf(&path,
-				"%s/releases/snapshots/%s.json",
+				"%s/releases/snapshots/%s.bin",
 				snapshot->workspace, chosen);
 			if (length >= 0 &&
 				(size_t)length < sizeof(app->base_file))

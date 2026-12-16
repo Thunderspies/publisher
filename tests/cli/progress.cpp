@@ -176,8 +176,8 @@ TEST_F(CliProgress, PendingStalledTransferIsFlushedBeforeCancellation)
 {
 	configure("init", "base001");
 	event("initialize", "/work/private/workspace", 0, 1, 0);
-	event("metadata", "snapshots/base001.json", 0, 0, 1);
-	event("transfer", "snapshots/base001.json", 0, 0, 2);
+	event("metadata", "snapshots/base001.bin", 0, 0, 1);
+	event("transfer", "snapshots/base001.bin", 0, 0, 2);
 	EXPECT_EQ(lines(), 1);
 	cli_progress_finish(&state);
 	fputs("publisher: cancelled: Operation cancelled\n", stream);

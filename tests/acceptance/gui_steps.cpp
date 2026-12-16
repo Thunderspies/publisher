@@ -1404,7 +1404,7 @@ WHEN("^I publish the GUI release \"([^\"]+)\"$")
 	ScenarioScope<GuiScenario> s;
 	ASSERT_NO_FATAL_FAILURE(s->open_publish());
 	EXPECT_FALSE(fs::exists(s->workspace / "releases/snapshots" /
-		(name + ".json")));
+		(name + ".bin")));
 	ASSERT_NO_FATAL_FAILURE(s->confirm_publish(name));
 }
 
@@ -1415,7 +1415,7 @@ WHEN("^I open the publish review for release \"([^\"]+)\"$")
 	ASSERT_NO_FATAL_FAILURE(s->open_publish());
 	s->release_name = name;
 	EXPECT_FALSE(fs::exists(s->workspace / "releases/snapshots" /
-		(name + ".json")));
+		(name + ".bin")));
 }
 
 WHEN("^I choose to edit the published GUI release \"([^\"]+)\"$")
@@ -1424,7 +1424,7 @@ WHEN("^I choose to edit the published GUI release \"([^\"]+)\"$")
 	ScenarioScope<GuiScenario> s;
 	s->release_name = name;
 	s->original_release_bytes = publisher_test::read(s->workspace /
-		"releases/snapshots" / (name + ".json"));
+		"releases/snapshots" / (name + ".bin"));
 	s->original_channel_bytes = publisher_test::read(s->workspace /
 		"releases/channels" / (s->channel_name + ".json"));
 	ASSERT_TRUE(SDL_SetWindowSize(s->app->render.window, 760, 540));
@@ -1464,7 +1464,7 @@ THEN("^the published release is the current draft and baseline$")
 	EXPECT_EQ(publisher_changes_count(s->last->changes), 0u);
 	EXPECT_EQ(publisher_selections_count(s->last->selections), 2u);
 	EXPECT_EQ(publisher_test::read(s->workspace / "releases/snapshots" /
-		(s->release_name + ".json")), s->original_release_bytes);
+		(s->release_name + ".bin")), s->original_release_bytes);
 	ASSERT_NO_FATAL_FAILURE(s->frame());
 	EXPECT_TRUE(s->has_text(("Editing " + s->release_name).c_str()));
 }
@@ -1568,7 +1568,7 @@ THEN("^stored corruption prevents publication without consuming the name$")
 	EXPECT_EQ(s->app->modal, MODAL_REVIEW);
 	EXPECT_STREQ(s->app->publish_review_token, s->reviewed_token.c_str());
 	EXPECT_FALSE(fs::exists(s->workspace / "releases/snapshots" /
-		(s->release_name + ".json")));
+		(s->release_name + ".bin")));
 	EXPECT_GT(publisher_changes_count(s->last->changes), 0u);
 }
 
@@ -1603,7 +1603,7 @@ THEN("^the changed draft is reviewed again without publishing$")
 	ASSERT_EQ(info->entry_count, 1u);
 	EXPECT_STREQ(info->entries[0].version, s->game_version.c_str());
 	EXPECT_FALSE(fs::exists(s->workspace / "releases/snapshots" /
-		(s->release_name + ".json")));
+		(s->release_name + ".bin")));
 }
 
 THEN("^the refreshed exact draft is published$")
@@ -1694,7 +1694,7 @@ WHEN("^I remember the current draft and published releases$")
 		s->remembered_releases.emplace_back(names[i]);
 		s->remembered_release_bytes.push_back(publisher_test::read(
 			s->workspace / "releases/snapshots" /
-			(std::string(names[i]) + ".json")));
+			(std::string(names[i]) + ".bin")));
 	}
 	ASSERT_EQ(s->remembered_releases.size(), 2u);
 }
@@ -1953,7 +1953,7 @@ THEN("^channel changes preserve the current draft and published releases$")
 		EXPECT_STREQ(names[i], s->remembered_releases[i].c_str());
 		EXPECT_EQ(publisher_test::read(s->workspace /
 			"releases/snapshots" /
-			(s->remembered_releases[i] + ".json")),
+			(s->remembered_releases[i] + ".bin")),
 			s->remembered_release_bytes[i]);
 	}
 	EXPECT_EQ(s->public_files(), s->original_public_files);
@@ -2528,7 +2528,7 @@ WHEN("^I remember the current workspace publication$")
 	s->publication = s->last;
 	s->original_public_files = s->public_files();
 	s->original_release_bytes = publisher_test::read(s->workspace /
-		"releases/snapshots" / (s->release_name + ".json"));
+		"releases/snapshots" / (s->release_name + ".bin"));
 	s->original_channel_bytes = publisher_test::read(s->workspace /
 		"releases/channels" / (s->channel_name + ".json"));
 	s->original_preferences_bytes = publisher_test::read(s->preferences);
@@ -2612,7 +2612,7 @@ WHEN("^I select \"([^\"]+)\" from the workspace release dropdown$")
 	ASSERT_NO_FATAL_FAILURE(s->click("Workspace releases"));
 	ASSERT_NO_FATAL_FAILURE(s->click(release.c_str(), true));
 	EXPECT_EQ(fs::u8path(s->app->base_file).lexically_normal(),
-		s->workspace / "releases/snapshots" / (release + ".json"));
+		s->workspace / "releases/snapshots" / (release + ".bin"));
 	EXPECT_EQ(s->app->dialog, nullptr);
 }
 
@@ -2784,7 +2784,7 @@ THEN("^its published release and live channel are unchanged$")
 	EXPECT_STREQ(channel[0].name, s->channel_name.c_str());
 	EXPECT_STREQ(channel[0].release, s->release_name.c_str());
 	EXPECT_EQ(publisher_test::read(s->workspace / "releases/snapshots" /
-		(s->release_name + ".json")), s->original_release_bytes);
+		(s->release_name + ".bin")), s->original_release_bytes);
 	EXPECT_EQ(publisher_test::read(s->workspace / "releases/channels" /
 		(s->channel_name + ".json")), s->original_channel_bytes);
 }

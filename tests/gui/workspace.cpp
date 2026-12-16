@@ -584,7 +584,7 @@ TEST_F(GuiWorkspaceReset, DefaultsPreferRecordedCompletionAndPreserveItOnReset)
 {
 	ASSERT_NO_FATAL_FAILURE(local_release("newer-file"));
 	auto now = fs::file_time_type::clock::now();
-	fs::last_write_time(root / "releases/snapshots/newer-file.json",
+	fs::last_write_time(root / "releases/snapshots/newer-file.bin",
 		now + std::chrono::hours(1));
 	EXPECT_EQ(default_base("compiled"), "published");
 	ASSERT_EQ(px_workspace_reset(workspace, nullptr, nullptr, nullptr,
@@ -606,12 +606,12 @@ TEST_F(GuiWorkspaceReset, UntrackedDefaultsUseNativeMtimeThenAscendingName)
 	ASSERT_NO_FATAL_FAILURE(local_release("alpha"));
 	ASSERT_NO_FATAL_FAILURE(local_release("zeta"));
 	auto now = fs::file_time_type::clock::now();
-	fs::last_write_time(root / "releases/snapshots/published.json",
+	fs::last_write_time(root / "releases/snapshots/published.bin",
 		now - std::chrono::hours(2));
-	for (const char *name : {"alpha.json", "zeta.json"})
+	for (const char *name : {"alpha.bin", "zeta.bin"})
 		fs::last_write_time(root / "releases/snapshots" / name, now);
 	EXPECT_EQ(default_base("compiled"), "alpha");
-	fs::last_write_time(root / "releases/snapshots/zeta.json",
+	fs::last_write_time(root / "releases/snapshots/zeta.bin",
 		now + std::chrono::hours(1));
 	EXPECT_EQ(default_base("compiled"), "zeta");
 	ASSERT_NO_FATAL_FAILURE(reopen());
@@ -646,7 +646,7 @@ TEST_F(GuiWorkspaceReset, FailedCommitDoesNotAdvanceRecordedCompletion)
 	EXPECT_EQ(publisher_workspace_commit(workspace, "incomplete", nullptr,
 		nullptr, &release, &error), PUBLISHER_IO);
 	EXPECT_EQ(release, nullptr);
-	EXPECT_TRUE(fs::exists(root / "releases/snapshots/incomplete.json"));
+	EXPECT_TRUE(fs::exists(root / "releases/snapshots/incomplete.bin"));
 	EXPECT_EQ(draft_state(), before);
 	EXPECT_EQ(default_base(), "published");
 }
@@ -854,7 +854,7 @@ TEST_F(GuiWorkspaceDeferred, MarkerFailureDoesNotPublishAnEmptyRelease)
 	EXPECT_NE(publisher_workspace_commit(workspace, "blocked", nullptr,
 		nullptr, &release, &error), PUBLISHER_OK);
 	EXPECT_EQ(release, nullptr);
-	EXPECT_FALSE(fs::exists(root / "releases/snapshots/blocked.json"));
+	EXPECT_FALSE(fs::exists(root / "releases/snapshots/blocked.bin"));
 	EXPECT_EQ(present(), 0);
 }
 
@@ -1109,7 +1109,7 @@ TEST_F(GuiWorkspacePublish, CorruptionBlocksPublicationAndRepairAllowsRetry)
 	EXPECT_EQ(published, 0);
 	EXPECT_EQ(verified, 0u);
 	EXPECT_EQ(external, 0u);
-	EXPECT_FALSE(fs::exists(root / "releases/snapshots/repaired.json"));
+	EXPECT_FALSE(fs::exists(root / "releases/snapshots/repaired.bin"));
 	publisher_test::write(payload, "local bytes");
 	EXPECT_EQ(publish("repaired"), PUBLISHER_OK) << error.message;
 	EXPECT_EQ(verified, 1u);
@@ -1124,7 +1124,7 @@ TEST_F(GuiWorkspacePublish, MissingObjectBlocksPublicationAndRepairAllowsRetry)
 	EXPECT_EQ(publish("missing"), PUBLISHER_NOT_FOUND);
 	EXPECT_EQ(result, nullptr);
 	EXPECT_EQ(published, 0);
-	EXPECT_FALSE(fs::exists(root / "releases/snapshots/missing.json"));
+	EXPECT_FALSE(fs::exists(root / "releases/snapshots/missing.bin"));
 	publisher_test::write(payload, "local bytes");
 	EXPECT_EQ(publish("missing"), PUBLISHER_OK) << error.message;
 	EXPECT_EQ(published, 1);
@@ -1154,7 +1154,7 @@ TEST_F(GuiWorkspacePublish,
 	EXPECT_EQ(published, 0);
 	EXPECT_EQ(verified, 0u);
 	EXPECT_EQ(external, 0u);
-	EXPECT_FALSE(fs::exists(root / "releases/snapshots/stale.json"));
+	EXPECT_FALSE(fs::exists(root / "releases/snapshots/stale.bin"));
 	ASSERT_NO_FATAL_FAILURE(review());
 	EXPECT_NE(old_token, token);
 	EXPECT_EQ(publish("stale"), PUBLISHER_OK) << error.message;
@@ -1277,7 +1277,7 @@ TEST_F(GuiWorkspacePublish, FreshConnectionsCannotHideAnotherBrokenCopy)
 	publisher_workspace_close(&other);
 	EXPECT_EQ(publish("copies"), PUBLISHER_NOT_FOUND);
 	EXPECT_EQ(published, 0);
-	EXPECT_FALSE(fs::exists(root / "releases/snapshots/copies.json"));
+	EXPECT_FALSE(fs::exists(root / "releases/snapshots/copies.bin"));
 	publisher_test::write(broken / "objects" / payload.filename(),
 		publisher_test::read(payload));
 	ASSERT_EQ(publish("copies"), PUBLISHER_OK) << error.message;
@@ -1312,7 +1312,7 @@ TEST_F(GuiWorkspacePublish, CancellationStopsBeforeThePublicationBoundary)
 	EXPECT_EQ(publish("cancelled", cancel_verification),
 		PUBLISHER_CANCELLED);
 	EXPECT_EQ(published, 0);
-	EXPECT_FALSE(fs::exists(root / "releases/snapshots/cancelled.json"));
+	EXPECT_FALSE(fs::exists(root / "releases/snapshots/cancelled.bin"));
 	auto cancel_publication = [](const publisher_progress *event, void *) {
 		return strcmp(event->phase, "publish") ? 1 : 0;
 	};
@@ -1320,7 +1320,7 @@ TEST_F(GuiWorkspacePublish, CancellationStopsBeforeThePublicationBoundary)
 		PUBLISHER_CANCELLED);
 	EXPECT_EQ(verified, 1u);
 	EXPECT_EQ(published, 0);
-	EXPECT_FALSE(fs::exists(root / "releases/snapshots/cancelled.json"));
+	EXPECT_FALSE(fs::exists(root / "releases/snapshots/cancelled.bin"));
 	struct State { int publish = 0, after = 0; } state;
 	auto accept_publication = [](const publisher_progress *event,
 		void *opaque) {
@@ -1351,7 +1351,7 @@ TEST_F(GuiWorkspacePublish, LateDatabaseFailureReportsVisibleManifest)
 	EXPECT_EQ(result, nullptr);
 	EXPECT_EQ(published, 1);
 	EXPECT_EQ(verified, 1u);
-	EXPECT_TRUE(fs::exists(root / "releases/snapshots/late.json"));
+	EXPECT_TRUE(fs::exists(root / "releases/snapshots/late.bin"));
 	EXPECT_NE(std::string(error.message).find("name is consumed"),
 		std::string::npos);
 	publisher_changes *changes = nullptr;

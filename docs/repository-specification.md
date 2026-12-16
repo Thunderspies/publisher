@@ -66,7 +66,7 @@ requires no global catalog or cross-repository deduplication service.
 
 The conventional workspace directories `files/` and `releases/` are independent
 roots. An unpacked file root contains `versions/` and `objects/`; a packed
-file root contains `catalog.json` and `packs/`. A release root contains
+file root contains `catalog.bin` and `packs/`. A release root contains
 `snapshots/` and `channels/`. A launcher index MAY supply consumer
 configuration. No public database or HTTP directory listing is required.
 
@@ -133,7 +133,7 @@ not interpolated into repository resource paths.
 
 For one resource, try each configured file root in order:
 
-1. Read and validate its `catalog.json` (128 MiB decoded byte limit), or
+1. Read and validate its `catalog.bin` (128 MiB decoded byte limit), or
    identify an unpacked root if the catalog is absent. A native managed
    packed root with no catalog is an integrity failure.
 2. With a catalog, resolve the requested exact identifier through its version
@@ -179,13 +179,16 @@ Content-Type is not used to decide the repository document schema.
 
 All repository hashes and lengths apply **after HTTP content decoding**. An
 HTTP-gzipped object can itself contain an RFC1950 zlib payload. HTTP gzip and
-file-version `encoding` are separate layers. Native files already contain the
-repository bytes and have no HTTP layer.
+file-version `encoding` are separate layers. Native files contain the
+repository bytes directly. Snapshots and packed catalogs are binary documents
+whose header flags select raw, zlib or (for catalogs only) indexed storage.
+Decode each document or indexed block after HTTP content decoding.
 
 Enforce expanded-size bounds while receiving/decoding, without allocating from
 untrusted length fields. File metadata and channel bodies are limited to 16 MiB;
-release bodies to 256 MiB. Object bodies are bounded by their exact authenticated metadata
-size, and success requires that exact length. A compressed HTTP Content-Length
+release bodies to 256 MiB and packed catalogs to 128 MiB. Object bodies are
+bounded by their exact authenticated metadata size, and success requires that
+exact length. A compressed HTTP Content-Length
 is not a repository object length. This profile sets no separate compressed-wire
 byte maximum; implementations may add transport resource limits and report
 when they are exceeded.
@@ -194,6 +197,17 @@ HTTP framing, status, and content-coding terminology follows
 [RFC9110](https://www.rfc-editor.org/rfc/rfc9110.html). Server authentication and
 subscription trust are configuration concerns; this format defines no signatures.
 Hashes check the identities supplied by the selected release.
+
+Consumers MAY read selected blocks of an indexed catalog over HTTP. Request
+identity encoding and validate the initial 206 range from byte zero through
+the requested end or the final byte of a shorter file. A complete 200
+response permits full decoding. Validate the directory against the total
+length and pin both for the operation. For subsequent ranges require 206,
+identity encoding and the exact requested Content-Range, length and total.
+Verify each selected block against its pinned digest and decoded size before
+using its records. Treat a missing or mismatched block as an integrity
+failure. Unrequested blocks need no transfer or validation of their bodies.
+See [indexed catalogs](repository-format.md#indexed-catalogs).
 
 For a packed object's nonempty range with offset O, size S and declared
 pack size P, use GET `packs/PACK_ID.hogg` with
@@ -211,14 +225,14 @@ requested object independently before acceptance.
 
 ### 2.3 Resolving a release or channel
 
-For a configured release `R`, fetch `snapshots/R.json` from the release root.
+For a configured release `R`, fetch `snapshots/R.bin` from the release root.
 Validate the release document and require its `name` to equal `R` exactly.
 
 For a configured channel `C`:
 
 1. Fetch `channels/C.json` from that release root.
 2. Validate it and retain its `release` identifier `R`.
-3. Fetch and validate `snapshots/R.json` from the same release root.
+3. Fetch and validate `snapshots/R.bin` from the same release root.
 4. Use that one resolved snapshot for the entire operation.
 
 A channel moving during the operation does not change its chosen target. Another
@@ -546,7 +560,7 @@ channels does not establish that a version has never been used, and one file
 repository does not know every independent release collection.
 
 Stateless release publication accepts a complete explicit manifest, validates its
-structure and identities, and writes its canonical bytes to a new immutable
+structure and identities, and writes a binary snapshot to a new immutable
 release name. It requires no file availability, provider metadata, workspace,
 local history, or channel update. Stateless channel publication validates the
 named target manifest in that same local release collection before replacing

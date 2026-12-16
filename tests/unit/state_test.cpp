@@ -297,7 +297,7 @@ TEST_F(WorkspaceState, WorkingReferencesRejectCoercionAndTruncation)
 		EXPECT_EQ(preview, nullptr);
 		publisher_changes_free(&preview);
 		EXPECT_FALSE(fs::exists(root /
-			"releases/snapshots/invalid.json"));
+			"releases/snapshots/invalid.bin"));
 		EXPECT_EQ(publisher_test::read(
 			root / ".publisher/state.sqlite3"), before);
 		sql("DELETE FROM working");
@@ -361,7 +361,7 @@ TEST_F(WorkspaceState, EditedKeysAreValidatedBeforeStatusAndPublication)
 		EXPECT_EQ(release, nullptr);
 		publisher_release_free(&release);
 		EXPECT_FALSE(fs::exists(root /
-			"releases/snapshots/invalid.json"));
+			"releases/snapshots/invalid.bin"));
 		EXPECT_EQ(publisher_test::read(
 			root / ".publisher/state.sqlite3"), before);
 		sql("DELETE FROM edited");

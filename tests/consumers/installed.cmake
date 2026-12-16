@@ -68,6 +68,7 @@ if(EXISTS "${build}/${PUBLISHER_CONFIG}/maintainer-import${suffix}")
 endif()
 execute_process(COMMAND "${CMAKE_COMMAND}"
 	"-DPUBLISHER_IMPORT=${import}" "-DPUBLISHER_VERIFY=${verify}"
+	"-DPUBLISHER_CLI=${PUBLISHER_CLI}"
 	"-DPUBLISHER_EXAMPLE_ROOT=${build}/maintainer"
 	-P "${PUBLISHER_SOURCE}/maintainer.cmake" RESULT_VARIABLE result)
 if(NOT result EQUAL 0)

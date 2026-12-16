@@ -177,7 +177,7 @@ Exercise these workflows and safeguards:
   advisory versus full previews, and cached-header path/length diagnostics.
 - Release manifest inspection without file metadata, retired release-details
   argument errors, and source-error context with moved-source recovery guidance.
-- Indented human manifests with unchanged canonical JSON output and saved bytes.
+- Indented human manifests, canonical JSON output, and binary snapshot bytes.
 - Deterministic command-wide human progress throttling, terminal line clearing,
   readable forced logs, unchanged JSON events, and cancellation while progress
   is throttled or disabled.

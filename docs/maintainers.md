@@ -206,8 +206,11 @@ publisher channel set live maintained001 \
   --repository ../i24-published/releases
 ```
 
-The manifest's name must match the requested release. Publication validates the
-existing format and never replaces an occupied release name. Channel publication
+The manifest's name must match the requested release. Publication writes
+`snapshots/NAME.bin` and never replaces an occupied release name. Use
+`publisher show NAME --json` to inspect the manifest as JSON. For an existing
+JSON publication, pass that manifest to `commit --manifest` to publish the
+binary snapshot before deploying it with the matching tools. Channel publication
 validates the target manifest but does not check file availability.
 
 ## Connect multiple authoring repositories
@@ -254,7 +257,7 @@ stores inside the workspace. Version-1 unpacked stores remain supported.
 
 Captures in a managed store are staged under private `.publisher/staging/`.
 The inventory is updated when capture succeeds, while consumers can acquire
-only versions in the published `catalog.json`. Review and pack staged versions:
+only versions in the published `catalog.bin`. Review and pack staged versions:
 
 ```sh
 publisher --workspace releases-work repository pack --dry-run

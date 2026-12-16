@@ -588,7 +588,7 @@ TEST_F(WorkspaceTest, CommitAcquiresWriterLockBeforeReadingTheSnapshot)
 	EXPECT_EQ(publisher_workspace_commit(workspace, "locked", nullptr,
 		nullptr, &release, &error), PUBLISHER_BUSY);
 	EXPECT_EQ(release, nullptr);
-	EXPECT_FALSE(fs::exists(root / "releases/snapshots/locked.json"));
+	EXPECT_FALSE(fs::exists(root / "releases/snapshots/locked.bin"));
 	std::ofstream released(signal_root / "release");
 	released << "release";
 	released.close();
@@ -607,7 +607,7 @@ TEST_F(WorkspaceTest, PreviewDoesNotPublishOrAdvanceBaseline)
 		nullptr, &preview, &error), PUBLISHER_OK);
 	EXPECT_EQ(publisher_changes_count(preview), 1u);
 	publisher_changes_free(&preview);
-	EXPECT_FALSE(fs::exists(root / "releases/snapshots/preview.json"));
+	EXPECT_FALSE(fs::exists(root / "releases/snapshots/preview.bin"));
 	EXPECT_EQ(changes(), std::vector<std::string>{"file"});
 }
 
@@ -688,7 +688,7 @@ TEST_F(WorkspaceTest, EditRefusesToOverwriteAChangedPublication)
 		nullptr, &error), PUBLISHER_OK) << error.message;
 	select("file", publisher_test::empty_fingerprint("file"));
 
-	auto manifest = root / "releases/snapshots/first.json";
+	auto manifest = root / "releases/snapshots/first.bin";
 	auto original = publisher_test::read(manifest);
 	publisher_release_info other{};
 	other.name = "first";
@@ -734,7 +734,7 @@ TEST_F(WorkspaceTest, CancelledReplacementLeavesPublishedManifestIntact)
 	ASSERT_EQ(publisher_workspace_edit(workspace, "first", 0, nullptr,
 		nullptr, &error), PUBLISHER_OK) << error.message;
 	select("file", publisher_test::empty_fingerprint("file"));
-	auto manifest = root / "releases/snapshots/first.json";
+	auto manifest = root / "releases/snapshots/first.bin";
 	auto before = publisher_test::read(manifest);
 	auto cancel = [](const publisher_progress *event, void *) -> int {
 		return strcmp(event->phase, "publish") != 0;
@@ -864,7 +864,7 @@ TEST_F(WorkspaceTest, CancellationPreservesDraftAndDoesNotPublish)
 	EXPECT_EQ(publisher_workspace_commit(workspace, "cancelled", cancel,
 		nullptr, &release, &error), PUBLISHER_CANCELLED);
 	EXPECT_EQ(release, nullptr);
-	EXPECT_FALSE(fs::exists(root / "releases/snapshots/cancelled.json"));
+	EXPECT_FALSE(fs::exists(root / "releases/snapshots/cancelled.bin"));
 	EXPECT_EQ(changes(), std::vector<std::string>{"file"});
 }
 
@@ -928,7 +928,7 @@ TEST_F(WorkspaceTest, PublishedReleaseSurvivesBaselineFailureWithDiagnostic)
 	EXPECT_EQ(error.native_code, SQLITE_CONSTRAINT);
 	EXPECT_NE(std::string(error.message).find("was published"),
 		std::string::npos);
-	EXPECT_TRUE(fs::exists(root / "releases/snapshots/published.json"));
+	EXPECT_TRUE(fs::exists(root / "releases/snapshots/published.bin"));
 	EXPECT_EQ(changes(), std::vector<std::string>{"file"});
 }
 
@@ -1027,7 +1027,7 @@ TEST_F(WorkspaceTest, MalformedPersistedLaunchSettingsClearOutputWithoutWrites)
 TEST_F(WorkspaceTest, CommitHasNoCancellableCallbacksAfterPublication)
 {
 	select("file", publisher_test::empty_fingerprint("file"));
-	fs::path manifest = root / "releases/snapshots/completed.json";
+	fs::path manifest = root / "releases/snapshots/completed.bin";
 	auto cancel_visible = [](const publisher_progress *, void *opaque) {
 		return fs::exists(*static_cast<fs::path *>(opaque)) ? 0 : 1;
 	};

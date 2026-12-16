@@ -1,3 +1,4 @@
+#include "../catalog_fixture.hpp"
 #include "../support.hpp"
 #include "../../launcher/state.h"
 #include "../../launcher/transaction.h"
@@ -144,7 +145,7 @@ protected:
 		ASSERT_EQ(publisher_release_encode(&info, &bytes, &error),
 			PUBLISHER_OK) << error.message;
 		source = (releases / "snapshots" /
-			(std::string(name) + ".json")).u8string();
+			(std::string(name) + ".bin")).u8string();
 		publisher_test::write(source, std::string((const char *)
 			publisher_buffer_data(bytes),
 			publisher_buffer_size(bytes)));
@@ -223,56 +224,44 @@ protected:
 			std::string(64, 'b')};
 		std::string archives[] = {"prefix", "prefix"};
 		bool used[] = {groups.empty(), false};
-		yyjson_mut_doc *doc = yyjson_mut_doc_new(nullptr);
-		ASSERT_NE(doc, nullptr);
-		auto *catalog = yyjson_mut_obj(doc);
-		yyjson_mut_doc_set_root(doc, catalog);
-		yyjson_mut_obj_add_str(doc, catalog, "schema",
-			"publisher.pack-catalog/1");
-		auto *packs = yyjson_mut_obj_add_obj(doc, catalog, "packs");
-		auto *objects = yyjson_mut_obj_add_obj(doc, catalog, "objects");
-		auto *records = yyjson_mut_obj_add_obj(doc, catalog, "versions");
-		yyjson_mut_obj_add_arr(doc, catalog, "retired");
+		std::vector<publisher_test::CatalogPack> files;
+		std::vector<publisher_test::CatalogObject> objects;
+		std::vector<std::pair<std::string, std::string>> metadata;
+		std::set<std::string> digests;
 		for (size_t i = 0; i < versions.size(); ++i) {
 			const auto *info = publisher_version_info(versions[i]);
 			publisher_buffer *bytes = nullptr;
 			ASSERT_EQ(px_version_serialize(versions[i], &bytes,
 				&error), PUBLISHER_OK) << error.message;
-			yyjson_mut_obj_add_strncpy(doc, records, info->version,
+			metadata.emplace_back(info->version, std::string(
 				(const char *)publisher_buffer_data(bytes),
-				publisher_buffer_size(bytes));
+				publisher_buffer_size(bytes)));
 			publisher_buffer_free(&bytes);
-			if (yyjson_mut_obj_get(objects, info->sha256))
+			if (!digests.insert(info->sha256).second)
 				continue;
 			const size_t group = groups.empty() ? 0 : groups[i];
 			ASSERT_LT(group, 2u);
 			used[group] = true;
 			std::string &archive = archives[group];
-			auto *entry = yyjson_mut_obj_add_obj(doc, objects,
-				info->sha256);
-			yyjson_mut_obj_add_str(doc, entry, "pack",
-				ids[group].c_str());
-			yyjson_mut_obj_add_uint(doc, entry, "offset", archive.size());
-			yyjson_mut_obj_add_uint(doc, entry, "size", payloads[i].size());
+			objects.push_back({info->sha256, group, archive.size(),
+				payloads[i].size()});
 			archive += payloads[i];
 		}
 		for (size_t i = 0; i < 2; ++i) {
 			if (!used[i])
 				continue;
+			if (i != files.size())
+				for (auto &object : objects)
+					if (object.pack == i)
+						object.pack = files.size();
 			const auto &archive = archives[i];
-			auto *desc = yyjson_mut_obj_add_obj(doc, packs,
-				ids[i].c_str());
-			yyjson_mut_obj_add_bool(doc, desc, "base", i == 0);
-			yyjson_mut_obj_add_uint(doc, desc, "size",
-				archive.size());
+			files.push_back({ids[i], archive.size(), i == 0});
 			publisher_test::write(packed / "packs" /
 				(ids[i] + ".hogg"), archive);
 		}
-		char *json = yyjson_mut_write(doc, 0, nullptr);
-		ASSERT_NE(json, nullptr);
-		publisher_test::write(packed / "catalog.json", json);
-		free(json);
-		yyjson_mut_doc_free(doc);
+		publisher_test::write(packed / "catalog.bin",
+			publisher_test::catalog_fixture(files, objects,
+				metadata));
 	}
 
 	void channel(const char *name, const char *release)
@@ -395,7 +384,7 @@ TEST_F(LauncherInstall, UpdatesOnlyTheChangedHoggInPlace)
 	verify_archive(archive, {0, 2, 3});
 	verify_archive(stable_archive, {1});
 
-	source = (releases / "snapshots/seed.json").u8string();
+	source = (releases / "snapshots/seed.bin").u8string();
 	options.source = source.c_str();
 	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_OK)
 		<< error.message;
@@ -888,7 +877,7 @@ TEST_F(LauncherInstall, UsesOnlyTheCachedReleaseForTheObservedChannel)
 
 	publish("two", {{nullptr, a.c_str(), PUBLISHER_LOOSE, nullptr}});
 	channel("live", "two");
-	fs::remove(releases / "snapshots/two.json");
+	fs::remove(releases / "snapshots/two.bin");
 	EXPECT_EQ(pl_update(&options, "live", "Live", &result, &error),
 		PUBLISHER_NOT_FOUND) << error.message;
 	pl_play_record play = {};
@@ -1832,7 +1821,7 @@ TEST_F(LauncherInstall, TransitionsArchiveEntriesBetweenFileAndDirectory)
 	EXPECT_EQ(archive_identity(path), identity);
 	verify_archive(archive, {1});
 
-	source = (releases / "snapshots/parent.json").u8string();
+	source = (releases / "snapshots/parent.bin").u8string();
 	options.source = source.c_str();
 	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_OK)
 		<< error.message;
@@ -3884,6 +3873,8 @@ TEST_F(LauncherInstall, PackedRangesOverlapAndFeedOneArchiveIncrementally)
 	ASSERT_NO_FATAL_FAILURE(pack(packed, {a, b, header, repeated},
 		{a_first ? 0u : 1u, a_first ? 1u : 0u, 0u, 0u}));
 	publisher_test::HttpServer server(packed, 2);
+	server.respond("/catalog.bin", 200, publisher_test::gzip(
+		publisher_test::read(packed / "catalog.bin")), "gzip");
 	const std::string paths[] = {
 		"/packs/" + std::string(64, 'a') + ".hogg",
 		"/packs/" + std::string(64, 'b') + ".hogg"
@@ -3922,7 +3913,7 @@ TEST_F(LauncherInstall, PackedRangesOverlapAndFeedOneArchiveIncrementally)
 	EXPECT_TRUE(progress.on_owner);
 	EXPECT_EQ(server.requests(paths[0]), 1u);
 	EXPECT_EQ(server.requests(paths[1]), 1u);
-	EXPECT_EQ(server.requests("/catalog.json"), 1u);
+	EXPECT_EQ(server.requests("/catalog.bin"), 1u);
 	EXPECT_EQ(publisher_test::read(install / "header.bin"), header);
 
 	pl_fs *installed = nullptr;
@@ -3999,7 +3990,7 @@ TEST_F(LauncherInstall, OrderedLooseProviderDefersLowerPackedRange)
 	EXPECT_EQ(publisher_test::read(install / "b.bin"), missing);
 	EXPECT_EQ(earlier.requests(std::string("/objects/") + absent->sha256),
 		1u);
-	EXPECT_EQ(later.requests("/catalog.json"), 1u);
+	EXPECT_EQ(later.requests("/catalog.bin"), 1u);
 	EXPECT_EQ(later.requests(path), 1u);
 	EXPECT_EQ(later.requests(), 2u);
 }

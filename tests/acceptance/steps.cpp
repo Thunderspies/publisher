@@ -362,18 +362,24 @@ THEN("^release \"([^\"]+)\" contains the selected exact version$")
 	publisher_release_free(&release);
 }
 
-THEN("^the snapshot groups fingerprint strings by archive$")
+THEN("^the binary snapshot groups fingerprints by archive$")
 {
 	ScenarioScope<Scenario> s;
 	std::string bytes = publisher_test::read(s->root /
-		"releases/snapshots" / (s->release_name + ".json"));
-	EXPECT_NE(std::string::npos, bytes.find(
-		"\"archives\":{\"piggs/assets.hogg\":[\"" +
-		s->selected + "\"]}"));
-	EXPECT_NE(std::string::npos, bytes.find("\"loose\":[]"));
-	EXPECT_EQ(std::string::npos, bytes.find("\"entries\""));
-	EXPECT_EQ(std::string::npos, bytes.find("\"kind\""));
+		"releases/snapshots" / (s->release_name + ".bin"));
+	EXPECT_EQ(bytes.compare(0, 8, "\x89PSNAP\n\x01", 8), 0);
+	EXPECT_EQ(std::string::npos, bytes.find(s->selected));
 	EXPECT_EQ(std::string::npos, bytes.find(s->name));
+	publisher_release *release = nullptr;
+	ASSERT_EQ(publisher_release_decode(bytes.data(), bytes.size(), &release,
+		&s->error), PUBLISHER_OK) << s->error.message;
+	const auto *info = publisher_release_info_get(release);
+	EXPECT_EQ(info->entry_count, 1u);
+	if (info->entry_count == 1) {
+		EXPECT_STREQ(info->entries[0].archive, "piggs/assets.hogg");
+		EXPECT_EQ(info->entries[0].version, s->selected);
+	}
+	publisher_release_free(&release);
 }
 
 THEN("^verification checks ([0-9]+) local versions "
@@ -677,7 +683,7 @@ THEN("^the imported workspace has no copied file metadata or objects$")
 THEN("^it has not published the imported release$")
 {
 	ScenarioScope<Scenario> s;
-	EXPECT_FALSE(fs::exists(s->root / "releases/snapshots/base001.json"));
+	EXPECT_FALSE(fs::exists(s->root / "releases/snapshots/base001.bin"));
 }
 
 GIVEN("^an unfamiliar exact asset version$")
@@ -732,13 +738,23 @@ THEN("^human show displays the full manifest with indentation$")
 	EXPECT_NE(s->cli.output.find(s->selected), std::string::npos);
 }
 
-THEN("^JSON show exactly matches the published manifest$")
+THEN("^JSON show matches the published snapshot contents$")
 {
 	ScenarioScope<Scenario> s;
 	s->command({"show", s->release_name});
 	ASSERT_EQ(s->cli.exit_code, 0) << s->cli.error;
-	EXPECT_EQ(s->cli.output, publisher_test::read(s->root /
-		"releases/snapshots" / (s->release_name + ".json")));
+	publisher_release *release = nullptr;
+	publisher_buffer *json = nullptr;
+	ASSERT_EQ(publisher_read_release((s->root / "releases").u8string()
+		.c_str(), s->release_name.c_str(), nullptr, nullptr, &release,
+		&s->error), PUBLISHER_OK) << s->error.message;
+	ASSERT_EQ(publisher_release_encode(publisher_release_info_get(release),
+		&json, &s->error), PUBLISHER_OK) << s->error.message;
+	EXPECT_EQ(s->cli.output, std::string(
+		(const char *)publisher_buffer_data(json),
+		publisher_buffer_size(json)));
+	publisher_buffer_free(&json);
+	publisher_release_free(&release);
 }
 
 GIVEN("^a selected exact loose executable version$")
@@ -1059,6 +1075,15 @@ WHEN("^I pack the pending versions$")
 	ScenarioScope<Scenario> scenario;
 	scenario->command({"repository", "pack"});
 	ASSERT_EQ(scenario->cli.exit_code, 0) << scenario->cli.error;
+}
+
+THEN("^the repository publishes a binary pack catalog$")
+{
+	ScenarioScope<Scenario> scenario;
+	const auto catalog = publisher_test::read(
+		scenario->repository / "catalog.bin");
+	EXPECT_EQ(catalog.compare(0, 8, "\x89PCAT\r\n\x01", 8), 0);
+	EXPECT_EQ(catalog.find(scenario->version), std::string::npos);
 }
 
 THEN("^consumers can verify the exact captured version$")

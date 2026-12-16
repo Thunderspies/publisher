@@ -22,7 +22,7 @@ Feature: Explicit file ingestion and exact release authoring
     When I select the stored version
     And I publish "first"
     Then release "first" contains the selected exact version
-    And the snapshot groups fingerprint strings by archive
+    And the binary snapshot groups fingerprints by archive
     And verification checks 1 local versions and 0 external references
 
   Scenario: Reuse only an explicitly requested unchanged asset
@@ -180,7 +180,7 @@ Feature: Explicit file ingestion and exact release authoring
     And I select the stored version
     And I publish "readable"
     Then human show displays the full manifest with indentation
-    And JSON show exactly matches the published manifest
+    And JSON show matches the published snapshot contents
 
   Scenario: Inspect and deliberately replace launch arguments
     Given a selected exact loose executable version

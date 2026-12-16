@@ -142,7 +142,7 @@ TEST(LauncherWorkflow, CanonicalSnapshotFilenameMustMatchReleaseName)
 {
 	Fixture fixture;
 	auto snapshot = fixture.publish();
-	auto wrong = fixture.releases / "snapshots/wrong.json";
+	auto wrong = fixture.releases / "snapshots/wrong.bin";
 	fs::copy_file(snapshot, wrong);
 	auto result = fixture.launch(wrong.u8string());
 	EXPECT_EQ(result.exit_code, 1);
@@ -173,12 +173,16 @@ TEST(LauncherWorkflow, PreservesFullHttpSnapshotUrlAndContentDecoding)
 {
 	Fixture fixture;
 	fixture.add("game.exe", "HTTP snapshot executable");
-	auto snapshot = fixture.publish();
+	const std::string argument(4096, 'x');
+	auto snapshot = fixture.publish("first", {}, "game.exe",
+		{argument.c_str()});
+	const std::string bytes = publisher_test::read(snapshot);
+	ASSERT_GT(bytes.size(), 20u);
+	EXPECT_EQ(bytes[20], 1);
 	publisher_test::HttpServer documents(fixture.releases);
 	publisher_test::HttpServer files(fixture.repository);
 	const std::string path = "/download?token=literal%2Fvalue";
-	documents.respond(path, 200,
-		publisher_test::gzip(publisher_test::read(snapshot)), "gzip");
+	documents.respond(path, 200, publisher_test::gzip(bytes), "gzip");
 	auto result = fixture.launch(documents.url + path,
 		{"--file-repository", files.url}, false);
 	ASSERT_EQ(result.exit_code, 0) << result.error;
@@ -202,7 +206,7 @@ TEST(LauncherWorkflow, ResolvesHttpChannelAndSnapshot)
 		{"--file-repository", files.url}, false);
 	ASSERT_EQ(result.exit_code, 0) << result.error;
 	EXPECT_EQ(documents.requests(path), 1u);
-	EXPECT_EQ(documents.requests("/snapshots/first.json"), 1u);
+	EXPECT_EQ(documents.requests("/snapshots/first.bin"), 1u);
 	EXPECT_EQ(publisher_test::read(fixture.install / "game.exe"),
 		"HTTP channel executable");
 }
@@ -328,7 +332,7 @@ TEST(LauncherIndex, ListsResolvedLocationsWithoutFetchingEntries)
 		"\"channels\":{\"play\":\"/channels/live.json?channel-secret\""
 		"},\"snapshots\":{\"pinned\":\"http://"
 		"index-user:index-password@" + base.substr(7) +
-		"/snapshots/first.json?snapshot-secret#fragment-secret\"}}"),
+		"/snapshots/first.bin?snapshot-secret#fragment-secret\"}}"),
 		"gzip");
 	for (bool json : {false, true}) {
 		std::vector<std::string> arguments{"list", index,
@@ -354,7 +358,7 @@ TEST(LauncherIndex, ListsResolvedLocationsWithoutFetchingEntries)
 		EXPECT_LT(primary, mirror);
 		EXPECT_NE(result.output.find(base + "/channels/live.json"),
 			std::string::npos);
-		EXPECT_NE(result.output.find(base + "/snapshots/first.json"),
+		EXPECT_NE(result.output.find(base + "/snapshots/first.bin"),
 			std::string::npos);
 		EXPECT_NE(result.output.find("play"), std::string::npos);
 		EXPECT_NE(result.output.find("pinned"), std::string::npos);
@@ -379,7 +383,7 @@ TEST(LauncherIndex, KeepsIndexedSnapshotQueryWhenFetching)
 	for (const std::string query : {"?token=exact%2Fvalue", "?"}) {
 		SCOPED_TRACE(query);
 		const std::string index = "/catalog/index.json" + query;
-		const std::string path = "/snapshots/first.json" + query;
+		const std::string path = "/snapshots/first.bin" + query;
 		documents.respond(path, 200, publisher_test::read(snapshot));
 		documents.respond(index, 200,
 			"{\"schema\":\"publisher.launcher-index/1\","
@@ -611,7 +615,7 @@ TEST(LauncherIndex, EarlierIndexedRepositoryIntegrityFailureStopsInstall)
 		"{\"schema\":\"publisher.launcher-index/1\","
 		"\"file_repositories\":[\"corrupt\",\"File Repository\"],"
 		"\"snapshots\":{\"pinned\":"
-		"\"Release Repository/snapshots/first.json\"}}");
+		"\"Release Repository/snapshots/first.bin\"}}");
 	auto result = fixture.install_index(index.u8string(), "--snapshot",
 		"pinned");
 	EXPECT_EQ(result.exit_code, 1);
@@ -672,7 +676,7 @@ TEST(LauncherIndex, MissingSelectionAndMismatchedKindFailBeforeInstall)
 	publisher_test::write(index,
 		"{\"schema\":\"publisher.launcher-index/1\","
 		"\"channels\":{\"play\":"
-		"\"Release Repository/snapshots/first.json\"}}");
+		"\"Release Repository/snapshots/first.bin\"}}");
 	auto missing = fixture.install_index(index.u8string(), "--channel",
 		"absent");
 	EXPECT_EQ(missing.exit_code, 1);
@@ -754,7 +758,7 @@ TEST(LauncherIndex, ValidatesLaterIndexBeforeListingOrInstalling)
 	publisher_test::write(first,
 		"{\"schema\":\"publisher.launcher-index/1\","
 		"\"snapshots\":{\"pinned\":"
-		"\"Release Repository/snapshots/first.json\"}}");
+		"\"Release Repository/snapshots/first.bin\"}}");
 	publisher_test::write(second, "{");
 	auto listed = fixture.run({"list", first.u8string(), second.u8string(),
 		"--json"});

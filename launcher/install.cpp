@@ -319,10 +319,6 @@ static publisher_status resolve_versions(
 					entry->archive ? entry->archive : "");
 		} else {
 			context->same_placements = false;
-			if (status == PUBLISHER_OK && !context->share_channels)
-				status = pl_packed_version(context->packed,
-					entry->version, &record->version,
-					error);
 		}
 		if (status != PUBLISHER_OK)
 			return status;
@@ -343,6 +339,23 @@ static publisher_status resolve_versions(
 			!context->options->offline);
 		if (status != PUBLISHER_OK)
 			return status;
+	}
+	/* A small change or a repair can skip most catalog metadata. */
+	if (context->saved.count) {
+		const char *missing[2] = {};
+		size_t count = 0;
+		for (size_t i = 0; missing_versions &&
+		     i < release->entry_count; ++i) {
+			if (context->target.records[i].version)
+				continue;
+			if (count == 2) {
+				++count;
+				break;
+			}
+			missing[count++] = release->entries[i].version;
+		}
+		if (count <= 2)
+			pl_packed_select(context->packed, missing, count);
 	}
 	if (!missing_versions)
 		return PUBLISHER_OK;

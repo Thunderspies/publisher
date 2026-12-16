@@ -8,7 +8,7 @@ The empty executable is test data, not a playable game.
 Use `repository/files` and `repository/releases` as their corresponding roots.
 Metadata lives at `versions/IDENTIFIER.json`. Payload/header objects live at
 `objects/SHA256`, independently of names or metadata. Objects have no added LF;
-canonical metadata, snapshots, and channels have one final LF.
+canonical metadata and channels have one final LF. The snapshot is binary.
 [vectors.json](vectors.json) is test data, not a public repository index. Its
 `kind` and `archive` fields describe fixture release placement, not metadata.
 
@@ -117,7 +117,7 @@ It has no cached-header object.
 
 ## Complete release and validation
 
-[snapshots/example.json](repository/releases/snapshots/example.json) selects all
+[snapshots/example.bin](repository/releases/snapshots/example.bin) selects all
 four versions. Three assets use `piggs/assets.hogg`; empty `game.exe` is the
 loose entrypoint. Its arguments include spaces and an empty string; preserve
 those literally. [channels/test.json](repository/releases/channels/test.json)

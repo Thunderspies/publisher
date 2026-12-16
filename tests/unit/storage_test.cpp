@@ -464,20 +464,82 @@ TEST_F(Storage, StatelessReleaseWritesCanonicalUnresolvedReferences)
 		PUBLISHER_OK);
 	std::string expected((const char *)publisher_buffer_data(canonical),
 		publisher_buffer_size(canonical));
-	EXPECT_EQ(publisher_test::read(std::filesystem::path(releases) /
-		"snapshots/base001.json"), expected);
+	const auto path = std::filesystem::path(releases) /
+		"snapshots/base001.bin";
+	const auto binary = publisher_test::read(path);
+	EXPECT_LT(binary.size(), expected.size());
+	EXPECT_EQ(binary.find(identity), std::string::npos);
+	ASSERT_GT(binary.size(), 20u);
+	EXPECT_EQ(binary[20], 0);
 	publisher_buffer_free(&canonical);
 	publisher_release *read = nullptr;
 	ASSERT_EQ(publisher_read_release(releases.c_str(), "base001", nullptr,
 		nullptr, &read, &error), PUBLISHER_OK) << error.message;
 	EXPECT_EQ(publisher_release_info_get(read)->entry_count, 1u);
+	ASSERT_EQ(publisher_release_encode(publisher_release_info_get(read),
+		&canonical, &error), PUBLISHER_OK) << error.message;
+	EXPECT_EQ(std::string((const char *)publisher_buffer_data(canonical),
+		publisher_buffer_size(canonical)), expected);
+	publisher_buffer_free(&canonical);
 	EXPECT_FALSE(std::filesystem::exists(root / "standalone/.publisher"));
 	EXPECT_FALSE(std::filesystem::exists(root / "standalone/files"));
 	publisher_release_free(&read);
 	EXPECT_EQ(publisher_write_release(releases.c_str(), &info, nullptr,
 		nullptr, &error), PUBLISHER_CONFLICT);
-	EXPECT_EQ(publisher_test::read(std::filesystem::path(releases) /
-		"snapshots/base001.json"), expected);
+	EXPECT_EQ(publisher_test::read(path), binary);
+
+	const std::string invalid[] = {binary.substr(0, binary.size() - 1),
+		binary + 'x', binary.substr(0, 8) + std::string(4, '\xff') +
+		binary.substr(12)};
+	for (const auto &bytes : invalid) {
+		publisher_test::write(path, bytes);
+		EXPECT_EQ(publisher_read_release(releases.c_str(), "base001",
+			nullptr, nullptr, &read, &error), PUBLISHER_INTEGRITY);
+		EXPECT_EQ(read, nullptr);
+	}
+}
+
+TEST_F(Storage, CompressesSnapshotOnlyWhenItSavesSpace)
+{
+	const std::string releases = (root / "releases").u8string();
+	const std::string identity = identity_for("game.exe");
+	publisher_release_entry entry = {"game.exe", identity.c_str(),
+		PUBLISHER_LOOSE, nullptr};
+	const std::string argument(4096, 'x');
+	const char *arguments[] = {argument.c_str()};
+	publisher_release_info info{};
+	info.name = "compressible";
+	info.entries = &entry;
+	info.entry_count = 1;
+	info.entrypoint = "game.exe";
+	info.run_arguments = arguments;
+	info.run_argument_count = 1;
+	ASSERT_EQ(publisher_write_release(releases.c_str(), &info, nullptr,
+		nullptr, &error), PUBLISHER_OK) << error.message;
+	const auto path = root / "releases/snapshots/compressible.bin";
+	const auto binary = publisher_test::read(path);
+	ASSERT_GT(binary.size(), 20u);
+	EXPECT_EQ(binary[20], 1);
+	EXPECT_LT(binary.size(), argument.size());
+	publisher_release *read = nullptr;
+	ASSERT_EQ(publisher_read_release(releases.c_str(), info.name, nullptr,
+		nullptr, &read, &error), PUBLISHER_OK) << error.message;
+	const auto *actual = publisher_release_info_get(read);
+	EXPECT_STREQ(actual->entrypoint, info.entrypoint);
+	ASSERT_EQ(actual->run_argument_count, 1u);
+	EXPECT_STREQ(actual->run_arguments[0], argument.c_str());
+	publisher_release_free(&read);
+
+	std::string invalid_flags = binary;
+	invalid_flags[20] = 2;
+	const std::string invalid[] = {binary.substr(0, binary.size() - 1),
+		binary + 'x', invalid_flags};
+	for (const auto &bytes : invalid) {
+		publisher_test::write(path, bytes);
+		EXPECT_EQ(publisher_read_release(releases.c_str(), info.name,
+			nullptr, nullptr, &read, &error), PUBLISHER_INTEGRITY);
+		EXPECT_EQ(read, nullptr);
+	}
 }
 
 TEST_F(Storage, StatelessReleaseRejectsInvalidRootsFieldsAndCancellation)
@@ -499,7 +561,7 @@ TEST_F(Storage, StatelessReleaseRejectsInvalidRootsFieldsAndCancellation)
 	EXPECT_EQ(publisher_write_release(releases.c_str(), &info, cancel,
 		nullptr, &error), PUBLISHER_CANCELLED);
 	EXPECT_FALSE(std::filesystem::exists(std::filesystem::path(releases) /
-		"snapshots/base001.json"));
+		"snapshots/base001.bin"));
 }
 
 TEST_F(Storage, StatelessChannelValidatesTargetAndPreservesPreviousPointer)
@@ -520,7 +582,7 @@ TEST_F(Storage, StatelessChannelValidatesTargetAndPreservesPreviousPointer)
 		nullptr, nullptr, &error), PUBLISHER_NOT_FOUND);
 	EXPECT_EQ(publisher_test::read(pointer), original);
 	publisher_test::write(std::filesystem::path(releases) /
-		"snapshots/corrupt.json", "corrupt");
+		"snapshots/corrupt.bin", "corrupt");
 	EXPECT_EQ(publisher_write_channel(releases.c_str(), "live", "corrupt",
 		nullptr, nullptr, &error), PUBLISHER_INTEGRITY);
 	EXPECT_EQ(publisher_test::read(pointer), original);
@@ -679,7 +741,7 @@ TEST_F(Storage, ColdVerificationReadsMetadataAndSharedRawObjects)
 		<< error.message;
 	EXPECT_EQ(PUBLISHER_OK, publisher_verify_version(providers, 1,
 		downloaded, nullptr, nullptr, &error)) << error.message;
-	EXPECT_EQ(2u, server.requests("/catalog.json"));
+	EXPECT_EQ(2u, server.requests("/catalog.bin"));
 	EXPECT_EQ(1u, server.requests(std::string("/versions/") +
 		info->version + ".json"));
 	EXPECT_EQ(1u, server.requests(std::string("/objects/") + info->sha256));
@@ -1599,7 +1661,7 @@ TEST_F(Storage, ChannelDisplayCreateEditAndClear)
 	EXPECT_EQ(publisher_write_channel_display(path.c_str(), "live", "first",
 		nullptr, nullptr, nullptr, &error), PUBLISHER_CONFLICT);
 	EXPECT_EQ(publisher_test::read(pointer), original);
-	ASSERT_TRUE(std::filesystem::remove(repository / "snapshots/first.json"));
+	ASSERT_TRUE(std::filesystem::remove(repository / "snapshots/first.bin"));
 	publisher_channel_display edited{};
 	edited.description.text = "A new description";
 	ASSERT_EQ(publisher_write_channel_display(path.c_str(), "live", nullptr,

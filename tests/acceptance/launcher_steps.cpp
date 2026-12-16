@@ -153,7 +153,7 @@ WHEN("^I install the launcher channel over HTTP$")
 		documents.url + "/channels/live.json",
 		{"--file-repository", files.url}, false);
 	EXPECT_EQ(documents.requests("/channels/live.json"), 1u);
-	EXPECT_EQ(documents.requests("/snapshots/first.json"), 1u);
+	EXPECT_EQ(documents.requests("/snapshots/first.bin"), 1u);
 	EXPECT_EQ(documents.requests("/display/about.txt"), 0u);
 	EXPECT_EQ(documents.requests("/display/icon.png"), 0u);
 }
@@ -167,7 +167,7 @@ WHEN("^I install the indexed launcher snapshot from a local index$")
 		"{\"schema\":\"publisher.launcher-index/1\","
 		"\"file_repositories\":[\"../missing\",\"../File Repository\"],"
 		"\"snapshots\":{\"pinned\":"
-		"\"../Release Repository/snapshots/first.json\"}}");
+		"\"../Release Repository/snapshots/first.bin\"}}");
 	scenario->result = fixture.install_index(index.u8string(),
 		"--snapshot", "pinned");
 }
@@ -185,13 +185,13 @@ WHEN("^I list and install the indexed launcher channel over HTTP$")
 		"{\"schema\":\"publisher.launcher-index/1\","
 		"\"file_repositories\":[\"../missing\",\"" + files.url + "\"],"
 		"\"channels\":{\"play\":\"../channels/live.json\"},"
-		"\"snapshots\":{\"pinned\":\"../snapshots/first.json\"}}");
+		"\"snapshots\":{\"pinned\":\"../snapshots/first.bin\"}}");
 	auto index = documents.url + alias;
 	auto listed = fixture.run({"list", index, "--json"});
 	ASSERT_EQ(listed.exit_code, 0) << listed.error;
 	EXPECT_NE(listed.output.find(documents.url + "/channels/live.json"),
 		std::string::npos);
-	EXPECT_NE(listed.output.find(documents.url + "/snapshots/first.json"),
+	EXPECT_NE(listed.output.find(documents.url + "/snapshots/first.bin"),
 		std::string::npos);
 	EXPECT_NE(listed.output.find(files.url), std::string::npos);
 	EXPECT_EQ(documents.requests(), 2u);
@@ -200,7 +200,7 @@ WHEN("^I list and install the indexed launcher channel over HTTP$")
 	EXPECT_EQ(documents.requests(alias), 2u);
 	EXPECT_EQ(documents.requests(path), 2u);
 	EXPECT_EQ(documents.requests("/channels/live.json"), 1u);
-	EXPECT_EQ(documents.requests("/snapshots/first.json"), 1u);
+	EXPECT_EQ(documents.requests("/snapshots/first.bin"), 1u);
 	auto missing = "/missing/objects/" + scenario->loose_sha256;
 	EXPECT_EQ(documents.requests(missing), 1u);
 	EXPECT_GT(files.requests(), 0u);

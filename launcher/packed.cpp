@@ -18,6 +18,7 @@ struct pl_packed {
 	const pl_options *options;
 	pack_repository *repositories;
 	bool finished_versions;
+	bool wanted[256];
 };
 
 static publisher_status read_catalog(pl_packed *packed, size_t provider,
@@ -76,6 +77,20 @@ publisher_status pl_packed_version(pl_packed *packed, const char *version,
 		options->state, out, error, packed->repositories);
 }
 
+void pl_packed_select(pl_packed *packed, const char *const *versions,
+	size_t count)
+{
+	for (size_t i = 0; i < count; ++i) {
+		publisher_fingerprint_info info = {};
+		if (publisher_fingerprint_decode(versions[i], &info, NULL)
+		    != PUBLISHER_OK)
+			return;
+		packed->wanted[info.name_sha256[0]] = true;
+	}
+	for (size_t i = 0; i < packed->options->repository_count; ++i)
+		packed->repositories[i].wanted_versions = packed->wanted;
+}
+
 void pl_packed_finish_versions(pl_packed *packed)
 {
 	packed->finished_versions = true;
@@ -105,7 +120,14 @@ static publisher_status resolve_route(pl_packed *packed, const char *digest,
 				NULL, 0};
 			return PUBLISHER_OK;
 		}
-		const pack_object *object = px_packed_find_object(repo, digest);
+		if (load_catalogs && repo->index) {
+			auto status = px_packed_objects(repo, digest, error);
+			if (status != PUBLISHER_OK)
+				return status;
+		}
+		const auto *object = px_packed_find_object(repo, digest);
+		if (!object && !load_catalogs && repo->index)
+			break;
 		if (!object)
 			continue;
 		if (object->size != size)
