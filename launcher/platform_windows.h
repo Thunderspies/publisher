@@ -403,22 +403,32 @@ publisher_status pl_fs_validate(pl_fs *fs, publisher_error *error)
 {
 	if (!fs)
 		return pl_fail(error, PUBLISHER_INVALID, "Missing directory");
-	pl_fs *current = NULL;
-	publisher_status status = pl_open_root(fs->path, 0, true, &current, error);
+	/* The original handles still pin every ancestor without delete
+	 * sharing. Reopen the stored absolute path to check its identity. */
+	wchar_t *name = pl_win_name(fs->path);
+	if (!name)
+		return pl_fail(error, PUBLISHER_MEMORY, "Native path failed");
+	HANDLE current = CreateFileW(name, GENERIC_READ,
+		FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+		FILE_FLAG_BACKUP_SEMANTICS, NULL);
+	DWORD code = GetLastError();
+	free(name);
+	if (current == INVALID_HANDLE_VALUE)
+		return pl_native(error, (int)code, "Open directory", fs->path);
+
 	BY_HANDLE_FILE_INFORMATION before, after;
-	if (status == PUBLISHER_OK) {
-		if (!GetFileInformationByHandle(fs->directory, &before) ||
-			!GetFileInformationByHandle(current->directory, &after))
-			status = pl_native(error, (int)GetLastError(),
-				"Validate directory", fs->path);
-		else if (before.dwVolumeSerialNumber !=
-				after.dwVolumeSerialNumber ||
-				before.nFileIndexHigh != after.nFileIndexHigh ||
-				before.nFileIndexLow != after.nFileIndexLow)
-			status = pl_fail(error, PUBLISHER_CONFLICT,
-				"Directory was substituted '%s'", fs->path);
-	}
-	pl_fs_close(&current);
+	publisher_status status = PUBLISHER_OK;
+	if (!GetFileInformationByHandle(fs->directory, &before) ||
+	    !GetFileInformationByHandle(current, &after))
+		status = pl_native(error, (int)GetLastError(),
+			"Validate directory", fs->path);
+	else if (!(after.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+		 before.dwVolumeSerialNumber != after.dwVolumeSerialNumber ||
+		 before.nFileIndexHigh != after.nFileIndexHigh ||
+		 before.nFileIndexLow != after.nFileIndexLow)
+		status = pl_fail(error, PUBLISHER_CONFLICT,
+			"Directory was substituted '%s'", fs->path);
+	CloseHandle(current);
 	return status;
 }
 
