@@ -104,11 +104,20 @@ publisher_status px_check_identifier(const char *name, const char *kind,
 
 int px_digest_valid(const char *digest, size_t size)
 {
+	/* Unlisted bytes, including an early terminator, are invalid. */
+	static const unsigned char valid[256] = {
+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+		1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0,
+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+		0, 1, 1, 1, 1, 1, 1
+	};
 	if (!digest)
 		return 0;
 	for (size_t i = 0; i < size; ++i)
-		if (!((digest[i] >= '0' && digest[i] <= '9') ||
-			    (digest[i] >= 'a' && digest[i] <= 'f')))
+		if (!valid[(unsigned char)digest[i]])
 			return 0;
 	return !digest[size];
 }
