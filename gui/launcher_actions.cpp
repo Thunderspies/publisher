@@ -51,7 +51,7 @@ publisher_status launcher_update_channel(const launcher_settings *settings,
 	const char *alias, const char *observed_source,
 	const char *display_name, publisher_progress_fn progress, void *state,
 	publisher_error *error, bool cached, bool *used_cache,
-	bool repair, pl_work_progress_fn work_progress)
+	bool repair, pl_work_progress_fn work_progress, pl_play_record *play)
 {
 	px_clear(error);
 	if (used_cache)
@@ -120,7 +120,7 @@ publisher_status launcher_update_channel(const launcher_settings *settings,
 	if (status == PUBLISHER_OK) {
 		pl_result result = {};
 		status = pl_update(&options, alias, display_name, &result,
-			error);
+			error, play);
 		if (status == PUBLISHER_OK && used_cache)
 			*used_cache = result.cached;
 		if (status == PUBLISHER_NOT_FOUND &&

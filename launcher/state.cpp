@@ -1255,7 +1255,8 @@ publisher_status pl_play_record_load(pl_fs *fs, const char *generation,
 }
 
 publisher_status pl_play_record_save(pl_fs *fs, const char *channel,
-	const char *name, const char *digest, publisher_error *error)
+	const char *name, const char *digest, publisher_error *error,
+	pl_play_record *out)
 {
 	FILE *file = NULL;
 	char generation[256];
@@ -1299,6 +1300,8 @@ publisher_status pl_play_record_save(pl_fs *fs, const char *channel,
 		};
 		status = save_private(fs, "play.json", "play.next", write_play,
 			&play, error);
+		if (status == PUBLISHER_OK && out)
+			status = pl_play_record_load(fs, generation, out, error);
 	}
 	free(bytes);
 	yyjson_mut_doc_free(doc);

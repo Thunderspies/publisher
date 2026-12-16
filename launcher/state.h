@@ -101,6 +101,7 @@ void pl_inventory_free(pl_inventory *inventory);
 publisher_status pl_play_record_load(pl_fs *fs, const char *generation,
 	pl_play_record *out, publisher_error *error);
 publisher_status pl_play_record_save(pl_fs *fs, const char *channel,
-	const char *name, const char *digest, publisher_error *error);
+	const char *name, const char *digest, publisher_error *error,
+	pl_play_record *out = NULL);
 
 #endif

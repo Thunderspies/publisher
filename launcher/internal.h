@@ -77,7 +77,8 @@ struct pl_play_record {
 
 /* Record the selected channel only after a successful verified install. */
 publisher_status pl_update(const pl_options *options, const char *channel,
-	const char *display_name, pl_result *out, publisher_error *error);
+	const char *display_name, pl_result *out, publisher_error *error,
+	pl_play_record *play = NULL);
 publisher_status pl_play_source_digest(const char *source, char out[65],
 	publisher_error *error);
 /* Output strings are owned. No matching complete record returns NOT_FOUND. */

@@ -2038,10 +2038,18 @@ TEST_F(LauncherInstall, BindsOfflinePlayToTheExactInventoryGeneration)
 	publish("first", {{nullptr, game.c_str(), PUBLISHER_LOOSE, nullptr}},
 		{}, "game");
 	channel("live", "first");
+	pl_play_record updated{};
 	ASSERT_EQ(pl_update(&options, "catalog-alias", "Test channel", &result,
-		&error), PUBLISHER_OK) << error.message;
+		&error, &updated), PUBLISHER_OK) << error.message;
 	ASSERT_EQ(pl_read_play(destination.c_str(), &playable, &error),
 		PUBLISHER_OK) << error.message;
+	EXPECT_STREQ(updated.generation, playable.generation);
+	EXPECT_STREQ(updated.release, playable.release);
+	EXPECT_STREQ(updated.channel, playable.channel);
+	EXPECT_STREQ(updated.display_name, playable.display_name);
+	EXPECT_STREQ(updated.source_digest, playable.source_digest);
+	EXPECT_EQ(updated.has_entrypoint, playable.has_entrypoint);
+	pl_play_record_free(&updated);
 	EXPECT_STREQ(playable.channel, "catalog-alias");
 	EXPECT_STREQ(playable.display_name, "Test channel");
 	EXPECT_STREQ(playable.release, "first");

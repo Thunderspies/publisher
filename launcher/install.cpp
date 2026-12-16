@@ -5966,7 +5966,7 @@ static publisher_status install_target(install_context *context,
 
 static publisher_status install_release(const pl_options *options,
 	const char *channel, const char *display_name, const char *digest,
-	pl_result *out, publisher_error *error)
+	pl_result *out, publisher_error *error, pl_play_record *play = NULL)
 {
 	px_clear(error);
 	if (out)
@@ -6078,7 +6078,7 @@ static publisher_status install_release(const pl_options *options,
 			error);
 	if (status == PUBLISHER_OK && channel) {
 		status = pl_play_record_save(context.private_fs, channel,
-			display_name, digest, error);
+			display_name, digest, error, play);
 		if (status != PUBLISHER_OK)
 			px_error_context(error, "Save Play record for",
 				channel);
@@ -6091,6 +6091,10 @@ static publisher_status install_release(const pl_options *options,
 		out->files = release->entry_count;
 		out->archives = release->archive_count;
 		out->cached = context.cached_selection;
+		if (play) {
+			strcpy(play->release, release->name);
+			play->has_entrypoint = release->entrypoint != NULL;
+		}
 		px_clear(error);
 	}
 	context_free(&context);
@@ -6160,8 +6164,11 @@ publisher_status pl_play_source_digest(const char *source, char out[65],
 }
 
 publisher_status pl_update(const pl_options *options, const char *channel,
-	const char *display_name, pl_result *out, publisher_error *error)
+	const char *display_name, pl_result *out, publisher_error *error,
+	pl_play_record *play)
 {
+	if (play)
+		*play = {};
 	px_clear(error);
 	if (out)
 		*out = {};
@@ -6184,7 +6191,7 @@ publisher_status pl_update(const pl_options *options, const char *channel,
 	selected.source_kind = PL_SOURCE_CHANNEL;
 	return install_release(&selected, channel,
 		display_name && *display_name ? display_name : channel,
-		digest, out, error);
+		digest, out, error, play);
 }
 
 publisher_status pl_read_retained_channels(const char *install,

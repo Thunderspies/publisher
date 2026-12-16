@@ -251,7 +251,8 @@ static int SDLCALL use_installation(void *state)
 		launcher_update_channel(work->settings, work->alias,
 			work->source, work->display_name, keep_working, task,
 			&task->error, work->cached, &work->used_cache,
-			work->kind == INSTALL_REPAIR, report_work);
+			work->kind == INSTALL_REPAIR, report_work, &work->result);
+		work->result_valid = task->error.status == PUBLISHER_OK;
 	} else if (work->kind == INSTALL_DISCARD) {
 		pl_options options = {};
 		options.install = work->settings->install_path;
@@ -261,7 +262,7 @@ static int SDLCALL use_installation(void *state)
 			track_progress, task, &task->error);
 	}
 	publisher_error read_error = {};
-	if (!SDL_GetAtomicInt(&task->cancelled)) {
+	if (!work->result_valid && !SDL_GetAtomicInt(&task->cancelled)) {
 		const char *path = work->settings->install_path;
 		publisher_status status = pl_read_play(path, &work->result,
 			&read_error, &work->pending);
