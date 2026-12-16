@@ -35,6 +35,8 @@ struct pl_record;
 publisher_status pl_packed_versions(pl_packed *packed,
 	const publisher_release_info *release, pl_record *records, bool sparse,
 	publisher_error *error);
+publisher_status pl_packed_select_objects(pl_packed *packed,
+	const pl_fetch_route **required, size_t count, publisher_error *error);
 void pl_packed_finish_versions(pl_packed *packed);
 /* Coordinator only. Resume after a loose NOT_FOUND with provider + 1. */
 publisher_status pl_packed_resolve(pl_packed *packed, const char *digest,

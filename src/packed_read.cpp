@@ -97,6 +97,8 @@ static void write_digest(catalog_writer *writer, const char *hex,
 static constexpr size_t slots = 514;
 static constexpr size_t directory_size = catalog_header + slots * 44;
 static constexpr size_t primary_probe = 32768;
+static constexpr size_t default_gap_cost = 32 * 1024;
+static constexpr size_t max_gap_cost = 256 * 1024;
 
 static unsigned bucket(const char *hex)
 {
@@ -428,16 +430,16 @@ struct catalog_block {
 struct catalog_index {
 	catalog_block blocks[slots];
 	uint64_t total;
+	size_t gap_cost;
 	const char *root;
 	size_t provider;
 	publisher_progress_fn progress;
 	void *state;
 	publisher_buffer *prefix;
 	const pack_repository *owner;
-	/* Keep previous routes alive when switching to bulk acquisition. */
 	pack_repository *objects[256];
-	pack_repository bulk_objects;
-	uint64_t object_cost;
+	pack_repository selected_objects;
+	bool selected[256];
 };
 
 static bool read_directory(catalog_index *index, const unsigned char *data)
@@ -496,19 +498,40 @@ static publisher_status expand_block(const catalog_block &block,
 	return status;
 }
 
-/* Adjacent selected buckets share one request. The pack table normally
- * fits inside the initial probe and is reused by every object lookup.
+static size_t block_end(const catalog_block &block)
+{
+	return (size_t)block.offset + block.stored;
+}
+
+static size_t range_end(const catalog_index *index, const bool *selected,
+	size_t first, size_t limit, bool full)
+{
+	size_t end = first + 1;
+	for (size_t next = end; next < slots; ++next) {
+		if (!selected[next])
+			continue;
+		size_t stop = block_end(index->blocks[end - 1]);
+		size_t offset = index->blocks[next].offset;
+		if (offset - stop > limit ||
+		    (!full && stop <= index->prefix->size &&
+		     block_end(index->blocks[next]) > index->prefix->size))
+			break;
+		end = next + 1;
+	}
+	return end;
+}
+
+/* Include cheap gaps in one transfer, but validate and decode only
+ * selected blocks. Cached blocks are verified against the pinned digest.
  */
 static publisher_status read_blocks(catalog_index *index, size_t begin,
-	size_t end, const unsigned char *full, unsigned char *dest,
-	publisher_error *error)
+	size_t end, const bool *missing, unsigned char *const *dest,
+	const unsigned char *full, publisher_error *error)
 {
 	auto *blocks = index->blocks;
 	const auto &last = blocks[end - 1];
 	size_t start = blocks[begin].offset;
 	size_t stop = last.offset + last.stored;
-	if (start == stop)
-		return PUBLISHER_OK;
 	unsigned char *buffer = NULL;
 	const unsigned char *source = full ? full : index->prefix->data;
 	publisher_status status = PUBLISHER_OK;
@@ -528,10 +551,11 @@ static publisher_status read_blocks(catalog_index *index, size_t begin,
 	}
 	for (size_t i = begin; status == PUBLISHER_OK && i < end; ++i) {
 		const auto &b = blocks[i];
-		if (b.count)
-			status = expand_block(b, source, dest, error);
+		if (missing[i]) {
+			status = expand_block(b, source, dest[i], error);
+
+		}
 		source += b.stored;
-		dest += b.size;
 	}
 	free(buffer);
 	return status;
@@ -577,7 +601,7 @@ static bool parse_bucket(catalog_reader *reader, pack_repository *repo,
  */
 static publisher_status select_blocks(catalog_index *index,
 	pack_repository *repo, const unsigned char *full, const bool *versions,
-	int object, publisher_error *error)
+	const bool *objects, publisher_error *error)
 {
 	bool take[slots] = {};
 	size_t bytes = 0;
@@ -587,11 +611,13 @@ static publisher_status select_blocks(catalog_index *index,
 		else if (!i)
 			take[i] = !index->owner;
 		else if (i <= 256)
-			take[i] = object == 256 || object == (int)i - 1;
+			take[i] = objects && objects[i - 1];
 		else if (i <= 512 && versions)
 			take[i] = versions[i - 257];
-		if (!take[i])
+		if (!take[i] || !index->blocks[i].count) {
+			take[i] = false;
 			continue;
+		}
 		auto &b = index->blocks[i];
 		bytes += b.size;
 		if (!i)
@@ -612,24 +638,37 @@ static publisher_status select_blocks(catalog_index *index,
 	if (!raw)
 		return px_fail(error, PUBLISHER_MEMORY,
 			"Cannot expand catalog blocks");
-	repo->object_count = repo->version_count = 0;
-	catalog_reader reader = {raw, 0, repo->keys};
+	unsigned char *dest[slots] = {};
+	bool missing[slots] = {};
+	size_t at = 0, remote = 0;
+	for (size_t i = 0; i < slots; ++i) {
+		if (!take[i])
+			continue;
+		const auto &block = index->blocks[i];
+		dest[i] = raw + at;
+		at += block.size;
+		missing[i] = true;
+		if (full || block.offset + block.stored <= index->prefix->size)
+			continue;
+		remote += missing[i];
+	}
+	size_t limit = full ? 0 : remote < 8 ? default_gap_cost :
+		index->gap_cost;
 	for (size_t i = 0; i < slots && status == PUBLISHER_OK;) {
-		if (!take[i]) {
+		if (!missing[i]) {
 			++i;
 			continue;
 		}
-		size_t end = i + 1;
-		while (end < slots && take[end])
-			++end;
-		status = read_blocks(index, i, end, full,
-			raw + (reader.next - raw), error);
-		for (; i < end && status == PUBLISHER_OK; ++i) {
-			auto &b = index->blocks[i];
-			if (b.count && !parse_bucket(&reader, repo, b, i,
-					index))
-				status = catalog_error(error);
-		}
+		size_t end = range_end(index, missing, i, limit, full != NULL);
+		status = read_blocks(index, i, end, missing, dest, full, error);
+		i = end;
+	}
+	repo->object_count = repo->version_count = 0;
+	catalog_reader reader = {raw, 0, repo->keys};
+	for (size_t i = 0; i < slots && status == PUBLISHER_OK; ++i) {
+		if (take[i] && !parse_bucket(&reader, repo, index->blocks[i],
+				i, index))
+			status = catalog_error(error);
 	}
 	if (status == PUBLISHER_OK)
 		status = validate_catalog(repo, error);
@@ -654,46 +693,60 @@ static publisher_status indexed_catalog(pack_repository *repo,
 	index->provider = provider;
 	auto *data = repo->catalog->data;
 	auto status = read_directory(index, data) ?
-		select_blocks(index, repo, data, NULL, -1, error) :
+		select_blocks(index, repo, data, NULL, NULL, error) :
 		catalog_error(error);
 	free(index);
 	return status;
 }
 
-/* Charge a request the equivalent of 32 KiB of transfer. Compare
- * against one contiguous read of the section still needed by the caller.
- */
-static uint64_t range_cost(const catalog_index *index, size_t first,
-	size_t end)
-{
-	uint64_t start = index->blocks[first].offset;
-	const auto &last = index->blocks[end - 1];
-	uint64_t stop = last.offset + last.stored;
-	return stop == start || stop <= index->prefix->size ? 0 :
-		stop - start + 32 * 1024;
-}
-
 static bool sparse_versions(const catalog_index *index, const bool *wanted)
 {
-	uint64_t cost = range_cost(index, 0, 1);
-	for (size_t i = 0; i < 256;) {
-		if (!wanted[i]) {
+	bool selected[slots] = {};
+	selected[0] = index->blocks[0].count;
+	size_t remote = block_end(index->blocks[0]) > index->prefix->size;
+	for (size_t i = 0; i < 256; ++i) {
+		const auto &block = index->blocks[257 + i];
+		selected[257 + i] = wanted[i] && block.count;
+		remote += selected[257 + i];
+	}
+	size_t gap = remote < 8 ? default_gap_cost : index->gap_cost;
+	uint64_t cost = 0;
+	for (size_t i = 0; i < slots;) {
+		if (!selected[i]) {
 			++i;
 			continue;
 		}
-		size_t end = i + 1;
-		while (end < 256 && wanted[end])
-			++end;
-		cost += range_cost(index, 257 + i, 257 + end);
+		size_t end = range_end(index, selected, i, gap, false);
+		size_t stop = block_end(index->blocks[end - 1]);
+		if (stop > index->prefix->size)
+			cost += stop - index->blocks[i].offset + gap;
 		i = end;
 	}
-	return cost < index->total;
+	return cost < index->total + gap;
 }
 
 static pack_repository *cached_bucket(catalog_index *index, unsigned key)
 {
-	return index->bulk_objects.catalog ? &index->bulk_objects :
+	return index->selected[key] ? &index->selected_objects :
 		index->objects[key];
+}
+
+publisher_status px_packed_select_objects(pack_repository *repo,
+	const bool *wanted, publisher_error *error)
+{
+	auto *index = repo->index;
+	if (!index || index->selected_objects.catalog)
+		return PUBLISHER_OK;
+	bool any = false;
+	for (size_t i = 0; i < 256; ++i) {
+		index->selected[i] = wanted[i] && !cached_bucket(index, i) &&
+			index->blocks[i + 1].count;
+		any |= index->selected[i];
+	}
+	if (!any)
+		return PUBLISHER_OK;
+	return select_blocks(index, &index->selected_objects, NULL, NULL,
+		index->selected, error);
 }
 
 publisher_status px_packed_objects(pack_repository *repo, const char *digest,
@@ -705,24 +758,16 @@ publisher_status px_packed_objects(pack_repository *repo, const char *digest,
 	unsigned key = bucket(digest);
 	if (cached_bucket(index, key) || !index->blocks[key + 1].count)
 		return PUBLISHER_OK;
-	uint64_t cost = range_cost(index, key + 1, key + 2);
-	uint64_t bulk = range_cost(index, 1, 257);
-	if (cost && cost + index->object_cost >= bulk) {
-		auto status = select_blocks(index, &index->bulk_objects, NULL,
-			NULL, 256, error);
-		if (status != PUBLISHER_OK)
-			px_packed_clear(&index->bulk_objects);
-		return status;
-	}
 	auto *part = (pack_repository *)calloc(1, sizeof(pack_repository));
 	if (!part)
 		return px_fail(error, PUBLISHER_MEMORY,
 			"Cannot allocate object catalog bucket");
-	auto status = select_blocks(index, part, NULL, NULL, (int)key, error);
-	if (status == PUBLISHER_OK) {
+	bool wanted[256] = {};
+	wanted[key] = true;
+	auto status = select_blocks(index, part, NULL, NULL, wanted, error);
+	if (status == PUBLISHER_OK)
 		index->objects[key] = part;
-		index->object_cost += cost;
-	} else {
+	else {
 		px_packed_clear(part);
 		free(part);
 	}
@@ -857,7 +902,7 @@ void px_packed_clear(pack_repository *repo)
 				px_packed_clear(part);
 			free(part);
 		}
-		px_packed_clear(&repo->index->bulk_objects);
+		px_packed_clear(&repo->index->selected_objects);
 		publisher_buffer_free(&repo->index->prefix);
 		free(repo->index);
 	}
@@ -882,10 +927,21 @@ publisher_status px_packed_load(pack_repository *repo, size_t provider,
 		if (!index)
 			return px_fail(error, PUBLISHER_MEMORY,
 				"Cannot allocate catalog directory");
+		px_http_timing timing = {};
 		auto status = px_fetch_prefix(root, px_catalog_path,
 			primary_probe,
 			px_catalog_limit, &index->prefix, &index->total,
-			progress, state, error);
+			progress, state, error, &timing);
+		index->gap_cost = default_gap_cost;
+		if (timing.startup_us) {
+			/* The small probe gives a noisy throughput estimate.
+			 * Bound extra bytes before applying it to many gaps. */
+			uint64_t duration = timing.body_us ? timing.body_us : 1;
+			double rate = (double)primary_probe / duration;
+			double cost = rate * timing.startup_us;
+			index->gap_cost = cost > max_gap_cost ? max_gap_cost :
+				(size_t)cost;
+		}
 		if (status == PUBLISHER_OK &&
 		    index->total == index->prefix->size) {
 			repo->catalog = index->prefix;
@@ -907,7 +963,7 @@ publisher_status px_packed_load(pack_repository *repo, size_t provider,
 			index->state = state;
 			repo->index = index;
 			status = select_blocks(index, repo, NULL,
-				repo->wanted_versions, -1, error);
+				repo->wanted_versions, NULL, error);
 			index->owner = repo;
 			if (status == PUBLISHER_OK)
 				repo->loaded = true;

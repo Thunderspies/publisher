@@ -43,9 +43,14 @@ publisher_status px_buffer_take(char *data, size_t size, publisher_buffer **out,
 publisher_status px_binary_pack(unsigned char *bytes, size_t size,
 	size_t header, publisher_buffer **out, publisher_error *error,
 	bool dense = false);
+struct px_http_timing {
+	uint64_t startup_us;
+	uint64_t body_us;
+};
 publisher_status px_fetch_prefix(const char *root, const char *relative,
 	size_t size, size_t limit, publisher_buffer **out, uint64_t *total,
-	publisher_progress_fn progress, void *state, publisher_error *error);
+	publisher_progress_fn progress, void *state, publisher_error *error,
+	px_http_timing *timing);
 publisher_status px_binary_unpack(const unsigned char *data, size_t size,
 	size_t header, size_t limit, publisher_buffer **out,
 	publisher_error *error);

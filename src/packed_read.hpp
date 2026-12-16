@@ -57,6 +57,8 @@ void px_packed_clear(pack_repository *repo);
 /* Discard descriptor lookup data after resolving all selected versions. */
 void px_packed_drop_versions(pack_repository *repo);
 pack_object *px_packed_find_object(pack_repository *repo, const char *digest);
+publisher_status px_packed_select_objects(pack_repository *repo,
+	const bool *wanted, publisher_error *error);
 publisher_status px_packed_objects(pack_repository *repo, const char *digest,
 	publisher_error *error);
 bool px_packed_is_retired(const pack_repository *repo, const char *version);

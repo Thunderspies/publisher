@@ -2297,6 +2297,15 @@ static publisher_status build_stage_plan(staging_plan *plan,
 	if (status == PUBLISHER_OK)
 		status = bind_objects(plan, refs, refs_count, error);
 	free(refs);
+	size_t required = 0;
+	for (size_t i = 0; status == PUBLISHER_OK && i < next; ++i) {
+		const auto *entry = &plan->entries[i];
+		if (entry->payload && !entry->reuse)
+			plan->demand[required++] = &entry->payload->route;
+	}
+	if (status == PUBLISHER_OK)
+		status = pl_packed_select_objects(context->packed, plan->demand,
+			required, error);
 	for (size_t i = 0; status == PUBLISHER_OK && i < next; ++i) {
 		auto *entry = &plan->entries[i];
 		if (!entry->payload || entry->reuse)

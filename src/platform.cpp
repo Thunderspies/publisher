@@ -1721,6 +1721,7 @@ struct transfer_range {
 	char request[48];
 	char response[80];
 	uint64_t *prefix_total;
+	px_http_timing *timing;
 };
 
 struct transfer {
@@ -2131,6 +2132,15 @@ static inline publisher_status fetch_http(const char *path,
 	curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &response);
 	publisher_status status = http_result(transfer_state, result, response,
 		error);
+	if (status == PUBLISHER_OK && transfer_state->range &&
+	    transfer_state->range->timing) {
+		curl_off_t first = 0, total = 0;
+		curl_easy_getinfo(curl, CURLINFO_STARTTRANSFER_TIME_T, &first);
+		curl_easy_getinfo(curl, CURLINFO_TOTAL_TIME_T, &total);
+		if (first > 0 && total >= first)
+			*transfer_state->range->timing = {
+				(uint64_t)first, (uint64_t)(total - first)};
+	}
 	if (status == PUBLISHER_OK && effective_location) {
 		char *url = NULL;
 		CURLcode info = curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL,
@@ -2658,11 +2668,13 @@ publisher_status px_read_file(const char *path, size_t limit,
 
 publisher_status px_fetch_prefix(const char *root, const char *relative,
 	size_t size, size_t limit, publisher_buffer **out, uint64_t *total,
-	publisher_progress_fn progress, void *state, publisher_error *error)
+	publisher_progress_fn progress, void *state, publisher_error *error,
+	px_http_timing *timing)
 {
 	transfer_range range{};
 	init_transfer_range(&range, 0, size, size);
 	range.prefix_total = total;
+	range.timing = timing;
 	*total = 0;
 	memory_sink_state sink = {NULL, 0, 0, limit};
 	auto status = fetch(root, relative, memory_sink, &sink, limit, 0,

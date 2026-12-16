@@ -130,6 +130,44 @@ publisher_status pl_packed_versions(pl_packed *packed,
 	return PUBLISHER_OK;
 }
 
+publisher_status pl_packed_select_objects(pl_packed *packed,
+	const pl_fetch_route **required, size_t count, publisher_error *error)
+{
+	if (!packed->options->repository_count ||
+	    !packed->repositories[0].wanted_versions)
+		return PUBLISHER_OK;
+	size_t providers = packed->options->repository_count;
+	for (size_t i = 0; count && i < providers; ++i) {
+		auto status = read_catalog(packed, i, error);
+		if (status != PUBLISHER_OK)
+			return status;
+		auto *repo = &packed->repositories[i];
+		/* Existence at a loose provider is established by the actual
+		 * object request. Later providers remain lazy in that case. */
+		if (!repo->catalog)
+			break;
+		if (repo->index) {
+			bool wanted[256] = {};
+			for (size_t n = 0; n < count; ++n) {
+				const char *digest = required[n]->digest;
+				char prefix[] = {digest[0], digest[1], 0};
+				wanted[strtoul(prefix, NULL, 16)] = true;
+			}
+			status = px_packed_select_objects(repo, wanted, error);
+			if (status != PUBLISHER_OK)
+				return status;
+		}
+		size_t remaining = 0;
+		for (size_t n = 0; n < count; ++n) {
+			const char *digest = required[n]->digest;
+			if (!px_packed_find_object(repo, digest))
+				required[remaining++] = required[n];
+		}
+		count = remaining;
+	}
+	return PUBLISHER_OK;
+}
+
 void pl_packed_finish_versions(pl_packed *packed)
 {
 	packed->finished_versions = true;
