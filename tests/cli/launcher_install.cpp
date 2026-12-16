@@ -774,6 +774,32 @@ TEST_F(LauncherInstall, ReusesVerificationOfUnchangedLooseFile)
 	EXPECT_TRUE(verify.triggered);
 }
 
+TEST_F(LauncherInstall, RechecksChangedArchiveWithSameSnapshotMembership)
+{
+	const char *archive = "piggs/assets.hogg";
+	const auto file = capture("data/seed.bin", "seed bytes",
+		PUBLISHER_ASSET);
+	const publisher_release_entry entry{nullptr, file.c_str(),
+		PUBLISHER_ASSET, archive};
+	publish("first", {entry});
+	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_OK)
+		<< error.message;
+
+	const auto path = install / archive;
+	const auto modified = fs::last_write_time(path);
+	auto bytes = publisher_test::read(path);
+	const auto offset = bytes.find("seed bytes");
+	ASSERT_NE(offset, std::string::npos);
+	bytes[offset] ^= 1;
+	publisher_test::write(path, bytes);
+	fs::last_write_time(path, modified + std::chrono::seconds(1));
+
+	publish("second", {entry});
+	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_OK)
+		<< error.message;
+	verify_archive(archive, {0});
+}
+
 TEST_F(LauncherInstall, ChecksArchiveRecoveryOnIdenticalSnapshot)
 {
 	const char *archive = "piggs/assets.hogg";
@@ -2661,6 +2687,20 @@ TEST_F(LauncherInstall, AllowsEmptyReleaseWithoutRepositories)
 	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_OK)
 		<< error.message;
 	EXPECT_GT(fs::file_size(install / "piggs/empty.hogg"), 0u);
+}
+
+TEST_F(LauncherInstall, ReplacesLooseDestinationWithEmptyArchive)
+{
+	const char *path = "piggs/empty.hogg";
+	const auto loose = capture(path, "loose bytes");
+	publish("first", {{nullptr, loose.c_str(), PUBLISHER_LOOSE, nullptr}});
+	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_OK)
+		<< error.message;
+
+	publish("second", {}, {path});
+	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_OK)
+		<< error.message;
+	verify_archive(path, {});
 }
 
 TEST_F(LauncherInstall, TransitionsOwnedFileIntoDirectory)

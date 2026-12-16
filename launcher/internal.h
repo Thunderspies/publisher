@@ -252,14 +252,11 @@ struct pl_archive_edits {
 /* Plan against a verified listing. Writes borrow files; removals own names.
 	* Integrity errors allow a rebuild. After replaying eligible redo, return
 	* recovered and let the caller refresh the file observation and replan.
-	* A metadata-only plan is a probe for a prepared retained view. It must
-	* never be used to edit or accept the active archive. The caller
-	* releases the plan, including on failure. */
+	* The caller releases the plan, including on failure. */
 publisher_status pl_archive_plan_edits(pl_fs *fs, const char *path,
 	const pl_archive_file *files, size_t count, pl_archive_edits *edits,
 	bool recover, bool *recovered, publisher_progress_fn progress,
-	void *state, publisher_error *error, bool repair = false,
-	bool metadata_only = false);
+	void *state, publisher_error *error, bool repair = false);
 void pl_archive_edits_free(pl_archive_edits *edits);
 /* Remove obsolete entries, then apply verified writes from a private stage.
 	* Deletion-only plans need no stage. Validate the anchored destination

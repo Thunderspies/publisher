@@ -43,8 +43,9 @@ struct pl_file_observation {
 
 /* Binds payload verification to one physical destination in the release. */
 struct pl_verified_destination {
-	/* Computed from the accepted snapshot for archive relocation. */
+	/* Computed from the accepted snapshot during planning. */
 	size_t member_count;
+	bool is_archive;
 	bool relocating;
 	char *path;
 	pl_file_observation file;

@@ -754,8 +754,7 @@ static publisher_status queue_verification(verify_pool *queue, pg_file **file,
 static publisher_status inspect_archive(pl_fs *fs, const char *path,
 	const pl_archive_file *files, size_t count, pl_archive_edits *edits,
 	bool recover, bool *recovered, publisher_progress_fn progress,
-	void *state, publisher_error *error, size_t jobs, bool repair = false,
-	bool metadata_only = false)
+	void *state, publisher_error *error, size_t jobs, bool repair = false)
 {
 	px_clear(error);
 	if (recovered)
@@ -806,8 +805,7 @@ static publisher_status inspect_archive(pl_fs *fs, const char *path,
 			error);
 	verify_pool queue = {};
 	repair_payloads input = {};
-	if (!metadata_only)
-		load_repair_payloads(&input, view.guard);
+	load_repair_payloads(&input, view.guard);
 	if (status == PUBLISHER_OK && !edits && jobs > 1 &&
 	    jobs <= PL_MAX_JOBS && count >= min_parallel_entries) {
 		size_t unchecked = 0;
@@ -855,8 +853,7 @@ static publisher_status inspect_archive(pl_fs *fs, const char *path,
 				} else
 					status = inspect_target_entry(file,
 						&entry, expected, edits,
-						metadata_only ? NULL : &input,
-						progress, state, error);
+						&input, progress, state, error);
 			} else if (edits)
 				status = plan_removal(edits, &removal_capacity,
 					name, error);
@@ -915,14 +912,14 @@ publisher_status pl_archive_verify(pl_fs *fs, const char *path,
 publisher_status pl_archive_plan_edits(pl_fs *fs, const char *path,
 	const pl_archive_file *files, size_t count, pl_archive_edits *edits,
 	bool recover, bool *recovered, publisher_progress_fn progress,
-	void *state, publisher_error *error, bool repair, bool metadata_only)
+	void *state, publisher_error *error, bool repair)
 {
 	if (!edits || (recover && !recovered))
 		return px_fail(error, PUBLISHER_INVALID,
 			"Missing archive edit plan output");
 	*edits = {};
 	return inspect_archive(fs, path, files, count, edits, recover, recovered,
-		progress, state, error, 1, repair, metadata_only);
+		progress, state, error, 1, repair);
 }
 
 static pg_stored_write_options stored_options(const publisher_file_info *info,

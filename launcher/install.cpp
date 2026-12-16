@@ -1133,6 +1133,47 @@ static bool previously_verified(install_context *context, const char *version,
 	return false;
 }
 
+static void index_archive_membership(install_context *context)
+{
+	const auto *release = publisher_release_info_get(context->saved.release);
+	if (!release || !context->reuse_staged_verification ||
+	    context->options->repair || !context->saved.verified_count)
+		return;
+
+	for (size_t i = 0; i < release->archive_count; ++i) {
+		const char *path = pl_destination_path(&context->saved,
+			release->archives[i]);
+		auto *saved = saved_destination(context, path);
+		if (saved)
+			saved->is_archive = true;
+	}
+	/* Both manifest readers keep entries in contiguous archive groups. */
+	for (size_t i = 0; i < release->entry_count;) {
+		const char *archive = release->entries[i].archive;
+		size_t end = i + 1;
+		while (end < release->entry_count &&
+		       release->entries[end].archive == archive)
+			++end;
+		auto *saved = archive ? saved_destination(context,
+			pl_destination_path(&context->saved, archive)) : NULL;
+		if (saved)
+			saved->member_count += end - i;
+		i = end;
+	}
+}
+
+static bool same_archive_membership(install_context *context,
+	const destination *dest, const pl_verified_destination *saved)
+{
+	if (dest->count != saved->member_count)
+		return false;
+	for (size_t i = 0; i < dest->count; ++i)
+		if (!previously_verified(context, dest->files[i].info->version,
+				dest->path))
+			return false;
+	return true;
+}
+
 /* A null observation invalidates trust for all entries at this path. */
 static void mark_entry_verification(install_context *context,
 	destination *dest, const archive_observation *observed)
@@ -3939,20 +3980,11 @@ static publisher_status prepare_retained_archive(install_context *context,
 			"archive-view", dest->path, 1, 1, error);
 	return status;
 }
-/* The active table is only needed to establish that an edit is needed.
- * Once the saved target is prepared, verify its metadata before activation.
- * A failed prepare must fall back to planning with payload verification. */
-static publisher_status probe_retained_edits(install_context *context,
-	destination *dest, const archive_observation &old,
-	publisher_error *error)
+/* The snapshots already established that this verified archive differs.
+ * A missing retained view falls back to normal edit planning. */
+static publisher_status try_retained_view(install_context *context,
+	destination *dest, publisher_error *error)
 {
-	if (!context->share_channels || !context->reuse_staged_verification ||
-	    dest->checkpoint.kind || !same_archive(&old, &dest->original))
-		return PUBLISHER_OK;
-	const auto *saved = saved_verification(context, dest->path);
-	if (!saved || !same_archive(saved, &old) ||
-	    !archive_redo_absent(context->install, dest->path))
-		return PUBLISHER_OK;
 	char key[160];
 	auto status = archive_cache_key(context, dest->path, true, "view",
 		key, error);
@@ -3967,15 +3999,7 @@ static publisher_status probe_retained_edits(install_context *context,
 	if (status != PUBLISHER_OK || !bound)
 		return status;
 
-	pl_archive_edits probe = {};
-	status = pl_archive_plan_edits(context->install, dest->path,
-		dest->files, dest->count, &probe, false, NULL,
-		NULL, NULL, error, false, true);
-	bool changed = probe.write_count || probe.removal_count;
-	pl_archive_edits_free(&probe);
-	if (status == PUBLISHER_OK && changed)
-		status = prepare_retained_archive(context, dest, true, error);
-	return status;
+	return prepare_retained_archive(context, dest, true, error);
 }
 #endif
 
@@ -3990,23 +4014,27 @@ static publisher_status plan_archive_update(install_context *context,
 		&old, error);
 	if (status != PUBLISHER_OK)
 		return status;
-	/* A sibling may need restoring on an otherwise identical release. */
-	if (context->identical_release) {
-		const auto *saved = saved_verification(context, dest->path);
-		if (saved && same_archive(&old, saved) &&
-		    archive_redo_absent(context->install, dest->path)) {
+	const auto *saved = saved_destination(context, dest->path);
+	if (context->reuse_staged_verification && saved && saved->is_archive &&
+	    same_archive(&old, &saved->file) &&
+	    archive_redo_absent(context->install, dest->path)) {
+		if (same_archive_membership(context, dest, saved)) {
 			dest->verified_file = old;
 			return PUBLISHER_OK;
 		}
+#ifdef PL_PIGGLE_RETENTION
+		if (context->share_channels && old.writable && old.links == 1 &&
+		    !dest->checkpoint.kind &&
+		    same_archive(&old, &dest->original)) {
+			status = try_retained_view(context, dest, error);
+			if (status != PUBLISHER_OK || dest->check_prepared_view)
+				return status;
+		}
+#endif
 	}
 	if (!old.writable || old.links != 1)
 		return verify_destination(context, dest, error);
 
-#ifdef PL_PIGGLE_RETENTION
-	status = probe_retained_edits(context, dest, old, error);
-	if (status != PUBLISHER_OK || dest->check_prepared_view)
-		return status;
-#endif
 	const archive_observation *verified = &old;
 #ifdef PL_PIGGLE_SESSION
 	if (dest->checkpoint_base_verified)
@@ -4631,23 +4659,6 @@ static publisher_status stage_relocated_archives(install_context *context,
 	if (!context->reuse_staged_verification || context->options->repair ||
 	    context->identical_release || !context->saved.verified_count)
 		return PUBLISHER_OK;
-	const auto *release =
-		publisher_release_info_get(context->saved.release);
-	if (!release)
-		return PUBLISHER_OK;
-	/* A decoded snapshot stores each archive's entries contiguously. */
-	for (size_t i = 0; i < release->entry_count;) {
-		const char *path = release->entries[i].archive;
-		size_t end = i + 1;
-		while (end < release->entry_count &&
-		       release->entries[end].archive == path)
-			++end;
-		auto *saved = path ? saved_destination(context,
-			pl_destination_path(&context->saved, path)) : NULL;
-		if (saved)
-			saved->member_count += end - i;
-		i = end;
-	}
 	for (size_t i = 0; i < context->count; ++i) {
 		auto *dest = &context->destinations[i];
 		auto *source = relocation_source(context, dest);
@@ -5913,6 +5924,7 @@ static publisher_status install_target(install_context *context,
 	context->reuse_edit_verification = context->reuse_staged_verification &&
 		(context->options->repair || !old ||
 		 strcmp(old->name, target->name));
+	index_archive_membership(context);
 	publisher_status status = pl_packed_open(context->options,
 		&context->packed, error);
 	if (status == PUBLISHER_OK)
