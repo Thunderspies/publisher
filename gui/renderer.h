@@ -64,8 +64,8 @@ void publisher_gui_renderer_end(struct publisher_gui_renderer *renderer);
 int publisher_gui_renderer_draw(struct publisher_gui_renderer *renderer);
 void publisher_gui_draw_refresh(struct nk_command_buffer *canvas,
 	struct nk_rect bounds, struct nk_color color, float scale);
-void publisher_gui_draw_throbber(struct publisher_gui_renderer *renderer,
-	struct nk_rect bounds, uint64_t ticks);
+void publisher_gui_progress_bar(struct publisher_gui_renderer *renderer,
+	float height, uint64_t completed, uint64_t total, uint64_t ticks);
 /* Copy text for labels, escaping characters absent from the current atlas.
 	* Returns text released with SDL_free, or NULL on allocation failure. */
 char *publisher_gui_display_text(struct publisher_gui_renderer *renderer,

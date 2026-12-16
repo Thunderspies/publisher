@@ -117,7 +117,7 @@ struct nk_rect gui_processing_bounds(gui_app *app,
 	if (*progress->path)
 		height += row_height(app) * 2 + 4 * scale;
 	if (progress->total)
-		height += row_height(app) * 2 + 4 * scale;
+		height += row_height(app) + 4 * scale;
 	if (app->close_requested)
 		height += row_height(app) + 4 * scale;
 	if (width > viewport_width - 24 * scale)
@@ -138,7 +138,6 @@ void draw_processing(gui_app *app)
 	struct nk_rect body = gui_processing_bounds(app, &progress);
 	if (body.w <= 0 || body.h <= 0)
 		return;
-	float scale = app->render.scale;
 	int cancellable = gui_operation_cancellable(app->submitted.command);
 	if (app->submitted.command == GUI_PUBLISH &&
 		!strcmp(progress.phase, "publish"))
@@ -150,16 +149,11 @@ void draw_processing(gui_app *app)
 			    NK_WINDOW_NO_SCROLLBAR)) {
 		int previous_dialog = app->in_dialog;
 		app->in_dialog = 1;
-		nk_layout_row_begin(ctx, NK_STATIC, row_height(app) * 1.5f, 2);
-		nk_layout_row_push(ctx, row_height(app) * 1.5f);
-		struct nk_rect spinner;
-		nk_widget(&spinner, ctx);
-		publisher_gui_draw_throbber(&app->render, spinner,
-			SDL_GetTicks());
-		nk_layout_row_push(ctx,
-			body.w - row_height(app) * 1.5f - 24 * scale);
+		rows(app, 1);
 		nk_label_wrap(ctx, processing_action(app->submitted.command));
-		nk_layout_row_end(ctx);
+		rows(app, 1);
+		publisher_gui_progress_bar(&app->render, 10 * app->render.scale,
+			progress.completed, progress.total, SDL_GetTicks());
 		rows(app, 1);
 		nk_label(ctx, app->cancel_requested ? "Cancelling" :
 			cancellable ? "Working" : "Please wait", NK_TEXT_LEFT);
@@ -170,12 +164,6 @@ void draw_processing(gui_app *app)
 		if (*progress.path)
 			processing_path(app, progress.path);
 		if (progress.total) {
-			double ratio = (double)progress.completed /
-				(double)progress.total;
-			nk_size value =
-				(nk_size)((ratio > 1 ? 1 : ratio) * 1000);
-			rows(app, 1);
-			nk_progress(ctx, &value, 1000, NK_FIXED);
 			char count[100];
 			SDL_snprintf(count, sizeof(count), "%llu / %llu",
 				(unsigned long long)progress.completed,

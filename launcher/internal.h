@@ -18,6 +18,9 @@ struct pl_channel_cache {
 	const char *alias;
 };
 
+typedef void (*pl_work_progress_fn)(uint64_t completed, uint64_t total,
+	void *state);
+
 /* Private installer inputs are borrowed for the duration of install. */
 struct pl_options {
 	const char *source;
@@ -34,6 +37,8 @@ struct pl_options {
 	bool offline = false;
 	const char *retained_key = NULL;
 	const pl_channel_cache *channel_cache = NULL;
+	/* Optional overall progress, reported by the calling thread. */
+	pl_work_progress_fn work_progress = NULL;
 };
 
 publisher_status pl_select_channel_cache(pl_options *options,

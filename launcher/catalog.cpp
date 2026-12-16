@@ -38,7 +38,8 @@ static publisher_status read_channel_card(const char *location,
 
 publisher_status pl_catalog_read(const char *const *locations, size_t count,
 	publisher_progress_fn progress, void *state, pl_catalog *out,
-	publisher_error *error, bool *unavailable)
+	publisher_error *error, bool *unavailable,
+	pl_work_progress_fn work_progress)
 {
 	if (unavailable)
 		*unavailable = false;
@@ -60,6 +61,8 @@ publisher_status pl_catalog_read(const char *const *locations, size_t count,
 		return px_fail(error, PUBLISHER_MEMORY,
 			"Channel catalog allocation failed");
 	}
+	if (work_progress)
+		work_progress(0, out->index.channel_count, state);
 	for (size_t i = 0; i < out->index.channel_count; ++i) {
 		pl_channel_card *card = &out->channels[i];
 		status = read_channel_card(out->index.channels[i].location,
@@ -71,6 +74,8 @@ publisher_status pl_catalog_read(const char *const *locations, size_t count,
 			pl_catalog_free(out);
 			return status;
 		}
+		if (work_progress)
+			work_progress(i + 1, out->index.channel_count, state);
 	}
 	return PUBLISHER_OK;
 }

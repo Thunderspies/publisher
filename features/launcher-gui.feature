@@ -36,6 +36,7 @@ Feature: Play a channel from the desktop launcher
     Given two desktop launcher channels with playable releases
     When I save the desktop launcher options and update the first channel
     Then the first channel is installed and the game has not started
+    And update progress increases against a fixed total until it is complete
     When I play the installed desktop launcher channel
     Then the game starts in the installation with the saved literal arguments
     When I update the other desktop launcher channel

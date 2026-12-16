@@ -20,6 +20,7 @@ struct launcher_task {
 	SDL_Thread *thread;
 	SDL_AtomicInt cancelled;
 	SDL_AtomicInt done;
+	SDL_AtomicInt progress;
 	publisher_error error;
 };
 
@@ -124,10 +125,27 @@ static void cancel(launcher_task *task)
 		SDL_SetAtomicInt(&task->cancelled, 1);
 }
 
-static int progress(const publisher_progress *, void *state)
+enum { PROGRESS_SCALE = 1000 };
+
+static void report_work(uint64_t completed, uint64_t total, void *state)
+{
+	auto *task = (launcher_task *)state;
+	/* Zero is indeterminate. Publish the whole display state at once. */
+	int value = total ? 1 + (int)(PROGRESS_SCALE *
+		((double)SDL_min(completed, total) / total)) : 0;
+	SDL_SetAtomicInt(&task->progress, value);
+}
+
+static int keep_working(const publisher_progress *, void *state)
 {
 	auto *task = (launcher_task *)state;
 	return !SDL_GetAtomicInt(&task->cancelled);
+}
+
+static int track_progress(const publisher_progress *event, void *state)
+{
+	report_work(event->completed, event->total, state);
+	return keep_working(event, state);
 }
 
 static bool completed(launcher_task *task)
@@ -159,23 +177,33 @@ static bool workers_running(const launcher_window *app)
 }
 
 #ifdef PUBLISHER_LAUNCHER_SELF_UPDATE
+static int track_launcher_download(const publisher_progress *event, void *state)
+{
+	/* Download and hash the same bytes, then close the staged file. */
+	uint64_t offset = !strcmp(event->phase, "hash") ? event->total : 0;
+	report_work(offset + event->completed, 2 * event->total + 1, state);
+	return keep_working(event, state);
+}
+
 static int SDLCALL update_launcher(void *state)
 {
 	auto *work = (self_update_work *)state;
 	launcher_task *task = &work->task;
 	if (work->stage == SELF_UPDATE_CHECK) {
 		launcher_self_update_check(PUBLISHER_LAUNCHER_VERSION,
-			progress, task, &work->release, &task->error);
+			keep_working, task, &work->release, &task->error);
 	} else {
 		FILE *output = nullptr;
 		if (launcher_update_stage(&work->update_file, &output,
 		    &task->error) == PUBLISHER_OK) {
 			publisher_status status = launcher_self_update_download(
-				&work->release, output, progress, task,
-				&task->error);
+				&work->release, output, track_launcher_download,
+				task, &task->error);
 			if (fclose(output) && status == PUBLISHER_OK)
-				px_fail(&task->error, PUBLISHER_IO,
+				status = px_fail(&task->error, PUBLISHER_IO,
 					"Cannot close the launcher download.");
+			if (status == PUBLISHER_OK)
+				report_work(1, 1, task);
 		}
 	}
 	SDL_SetAtomicInt(&task->done, 1);
@@ -198,15 +226,16 @@ static int SDLCALL fetch_data(void *state)
 	launcher_task *task = &work->task;
 	switch (work->kind) {
 	case CATALOG_READ:
-		launcher_read_catalog(&work->settings, progress, task,
-			&work->result, &work->cached, &task->error);
+		launcher_read_catalog(&work->settings, keep_working, task,
+			&work->result, &work->cached, &task->error,
+			report_work);
 		break;
 	case CATALOG_NAME:
-		pl_read_display_name(work->url, progress, task,
+		pl_read_display_name(work->url, track_progress, task,
 			&work->asset, &task->error);
 		break;
 	case CATALOG_ICON:
-		pl_read_display_icon(work->url, progress, task,
+		pl_read_display_icon(work->url, track_progress, task,
 			&work->asset, &task->error);
 		break;
 	}
@@ -220,16 +249,16 @@ static int SDLCALL use_installation(void *state)
 	launcher_task *task = &work->task;
 	if (work->kind == INSTALL_UPDATE || work->kind == INSTALL_REPAIR) {
 		launcher_update_channel(work->settings, work->alias,
-			work->source, work->display_name, progress, task,
+			work->source, work->display_name, keep_working, task,
 			&task->error, work->cached, &work->used_cache,
-			work->kind == INSTALL_REPAIR);
+			work->kind == INSTALL_REPAIR, report_work);
 	} else if (work->kind == INSTALL_DISCARD) {
 		pl_options options = {};
 		options.install = work->settings->install_path;
 		pl_discard_pending(&options, &task->error);
 	} else if (work->kind == INSTALL_PLAY) {
 		launcher_play_installed(work->settings, work->expected,
-			progress, task, &task->error);
+			track_progress, task, &task->error);
 	}
 	publisher_error read_error = {};
 	if (!SDL_GetAtomicInt(&task->cancelled)) {
@@ -820,59 +849,67 @@ static const publisher_error *current_error(const launcher_window *app)
 	return nullptr;
 }
 
-static const char *current_operation(const launcher_window *app)
+struct launcher_operation {
+	const char *label;
+	launcher_task *task;
+};
+
+static launcher_operation current_operation(launcher_window *app)
 {
 	if (app->closing)
-		return "Closing";
+		return {"Closing", nullptr};
 #ifdef PUBLISHER_LAUNCHER_SELF_UPDATE
-	if (app->self_update.manual && !updating_launcher(app) &&
-	    working(&app->self_update.task))
-		return "Checking for launcher updates";
-	if (app->self_update.stage == SELF_UPDATE_DOWNLOAD)
-		return "Downloading launcher update";
-	if (app->self_update.stage == SELF_UPDATE_READY)
-		return "Restarting launcher";
+	auto *update = &app->self_update;
+	if (update->manual && !updating_launcher(app) && working(&update->task))
+		return {"Checking for launcher updates", &update->task};
+	if (update->stage == SELF_UPDATE_DOWNLOAD)
+		return {"Updating launcher", &update->task};
+	if (update->stage == SELF_UPDATE_READY)
+		return {"Restarting launcher", nullptr};
 #endif
-	if (working(&app->install.task)) {
+	auto *install = &app->install.task;
+	if (working(install)) {
 		switch (app->install.kind) {
 		case INSTALL_READ:
-			return "Checking installation";
+			return {"Checking installation", install};
 		case INSTALL_UPDATE:
-			return "Updating";
+			return {"Updating", install};
 		case INSTALL_REPAIR:
-			return "Repairing installation";
+			return {"Repairing installation", install};
 		case INSTALL_DISCARD:
-			return "Discarding pending update";
+			return {"Discarding pending update", install};
 		case INSTALL_PLAY:
-			return "Verifying and starting game";
+			return {"Verifying and starting game", install};
 		}
 	}
 	if (working(&app->fetch.task))
-		return app->fetch.kind == CATALOG_READ ? "Loading channels"
-			: "Loading channel artwork and names";
-	return nullptr;
+		return {app->fetch.kind == CATALOG_READ ? "Loading channels"
+			: "Loading channel artwork and names",
+			&app->fetch.task};
+	return {};
 }
 
 static void draw_status(launcher_window *app, float row, const char *hint)
 {
 	struct nk_context *ctx = &app->render.context;
-	const char *busy = current_operation(app);
+	launcher_operation busy = current_operation(app);
 	const publisher_error *error = current_error(app);
-	bool show_busy = busy && (!app->options ||
+	bool show_busy = busy.label && (!app->options ||
 		app->options_error.status == PUBLISHER_OK);
-	nk_layout_row_template_begin(ctx, row);
+	static const float widths[] = {0.72f, 0.28f};
 	if (show_busy)
-		nk_layout_row_template_push_static(ctx, row);
-	nk_layout_row_template_push_dynamic(ctx);
-	nk_layout_row_template_end(ctx);
+		nk_layout_row(ctx, NK_DYNAMIC, row, 2, widths);
+	else
+		nk_layout_row_dynamic(ctx, row, 1);
 	char *message = nullptr;
 	struct nk_rect message_bounds = {};
 	if (show_busy) {
-		struct nk_rect bounds;
-		if (nk_widget(&bounds, ctx))
-			publisher_gui_draw_throbber(&app->render, bounds,
-				SDL_GetTicks());
-		nk_label(ctx, busy, NK_TEXT_LEFT);
+		nk_label(ctx, busy.label, NK_TEXT_LEFT);
+		int value = busy.task ? SDL_GetAtomicInt(&busy.task->progress)
+			: 0;
+		publisher_gui_progress_bar(&app->render, 10 * app->render.scale,
+			value ? value - 1 : 0, value ? PROGRESS_SCALE : 0,
+			SDL_GetTicks());
 	} else if (error) {
 		message = display_text(app, error->message);
 		message_bounds = nk_widget_bounds(ctx);
@@ -979,7 +1016,8 @@ static launcher_command draw_main(launcher_window *app, float height, float row,
 	float action_row = 54 * scale;
 	bool has_path = *text(app->settings.install_path);
 	const char *hint = main_status_hint(app, has_path);
-	bool show_status = current_operation(app) || current_error(app) || hint;
+	bool show_status = current_operation(app).label || current_error(app) ||
+		hint;
 	float status_row = row + 10 * scale;
 	struct nk_vec2 spacing = ctx->style.window.spacing;
 	float status_space = show_status ? status_row + spacing.y : 0;

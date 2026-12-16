@@ -111,8 +111,18 @@ struct install_context {
 	destination *destinations;
 	pl_archive_file *destination_files;
 	size_t count;
+	uint64_t work_completed;
+	uint64_t work_total;
 	char identity[128];
 };
+
+static void report_install_work(install_context *context, uint64_t completed)
+{
+	context->work_completed = completed;
+	if (context->options->work_progress)
+		context->options->work_progress(completed, context->work_total,
+			context->options->state);
+}
 
 static publisher_status observe_archive(pl_fs *fs, const char *path,
 	archive_observation *out, publisher_error *error);
@@ -2257,6 +2267,10 @@ static publisher_status build_stage_plan(staging_plan *plan,
 	/* Finish related entries together so a whole range can be released. */
 	for (size_t i = 0; status == PUBLISHER_OK && i < context->count; ++i) {
 		auto *job = &plan->destinations[i];
+		/* Reused content and resumed entries need no staging work. */
+		size_t ready = job->finished ? job->target->count :
+			job->target->count - job->count + job->next;
+		report_install_work(context, context->work_completed + ready);
 		if (!job->finished && !job->target->direct && job->count > 1)
 			qsort(job->entries, job->count,
 				sizeof(*job->entries), compare_entries);
@@ -2742,6 +2756,8 @@ static publisher_status complete_destination(staging_plan *plan,
 		if (status != PUBLISHER_OK)
 			return status;
 	}
+	report_install_work(plan->context,
+		plan->context->work_completed + job->completed);
 	if (job->next == job->count) {
 		job->finished = true;
 		--plan->pending;
@@ -4693,6 +4709,7 @@ static publisher_status stage_destinations(install_context *context,
 	}
 	for (size_t i = 0; status == PUBLISHER_OK && i < context->count; ++i) {
 		auto *dest = &context->destinations[i];
+		report_install_work(context, i);
 		if (dest->checkpoint.kind)
 			continue;
 		if (pl_transaction_committed(context->transaction) &&
@@ -4739,6 +4756,8 @@ static publisher_status stage_destinations(install_context *context,
 			}
 		}
 	}
+	if (status == PUBLISHER_OK)
+		report_install_work(context, context->count);
 #ifdef PL_PIGGLE_SESSION
 	if (status == PUBLISHER_OK)
 		select_direct_archives(context);
@@ -4823,7 +4842,10 @@ static publisher_status stage_destinations(install_context *context,
 			status = synced;
 	}
 	free_stage_plan(&plan);
-	return close_saved_archives(context, status, error);
+	status = close_saved_archives(context, status, error);
+	if (status == PUBLISHER_OK)
+		report_install_work(context, context->work_completed + 1);
+	return status;
 }
 
 struct cleanup_visit {
@@ -5417,8 +5439,10 @@ static publisher_status activate(
 		status = prepare_relocations(context, true, error);
 	if (status == PUBLISHER_OK)
 		status = remove_obsolete(context, error);
+	uint64_t activation_start = context->work_completed;
 	for (size_t i = 0; status == PUBLISHER_OK && i < context->count; ++i) {
 		destination *dest = &context->destinations[i];
+		report_install_work(context, activation_start + i);
 		status = px_progress(context->options->progress,
 			context->options->state, "install", dest->path, i,
 			context->count, error);
@@ -5522,9 +5546,15 @@ static publisher_status activate(
 		if (status == PUBLISHER_OK)
 			status = pl_fs_flush(context->install, error);
 	}
-	for (size_t i = 0; status == PUBLISHER_OK && i < context->count; ++i)
+	uint64_t verification_start = activation_start + context->count;
+	for (size_t i = 0; status == PUBLISHER_OK && i < context->count; ++i) {
+		report_install_work(context, verification_start + i);
 		status = verify_destination(
 			context, &context->destinations[i], error, true);
+	}
+	if (status == PUBLISHER_OK)
+		report_install_work(context,
+			verification_start + context->count);
 	for (size_t i = 0;
 		status == PUBLISHER_OK && i < context->saved.owned.count; ++i) {
 		const char *path = context->saved.owned.items[i];
@@ -5878,6 +5908,13 @@ static publisher_status install_target(install_context *context,
 		pl_packed_finish_versions(context->packed);
 		status = collect_destinations(context, error);
 	}
+	if (status == PUBLISHER_OK) {
+		/* Check, activate and verify each destination, stage each
+		 * entry, and reserve steps for staging and final cleanup. */
+		context->work_total = 3 * (uint64_t)context->count +
+			context->target.count + 2;
+		report_install_work(context, 0);
+	}
 	if (status == PUBLISHER_OK && context->share_channels &&
 	    !context->same_placements &&
 	    (!context->transaction ||
@@ -6028,6 +6065,8 @@ static publisher_status install_release(const pl_options *options,
 		px_clear(error);
 	}
 	context_free(&context);
+	if (status == PUBLISHER_OK && context.work_total)
+		report_install_work(&context, context.work_total);
 	return status;
 }
 

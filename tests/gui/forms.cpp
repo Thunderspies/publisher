@@ -2405,38 +2405,57 @@ TEST_F(GuiLaunchForm, SafeCancellationKeepsProcessingUntilWorkerCompletes)
 	}
 }
 
-TEST_F(GuiLaunchForm, ProcessingAnimationChangesAtExplicitTickPhases)
+TEST_F(GuiLaunchForm, ProgressBarFillsOrBouncesWithinTheTrack)
 {
 	ASSERT_NO_FATAL_FAILURE(open_renderer());
-	auto phase = [&](uint64_t ticks) {
+	auto frame = [&](uint64_t completed, uint64_t total, uint64_t ticks) {
 		publisher_gui_renderer_begin(&app->render);
 		publisher_gui_renderer_end(&app->render);
 		struct nk_context *ctx = &app->render.context;
-		if (nk_begin(ctx, "Animation regression",
-			nk_rect(0, 0, 300, 200), 0))
-			publisher_gui_draw_throbber(&app->render,
-				nk_rect(100, 60, 40, 40), ticks);
+		ctx->style.progress.normal =
+			nk_style_item_color(nk_rgb(1, 2, 3));
+		ctx->style.progress.cursor_normal =
+			nk_style_item_color(nk_rgb(4, 5, 6));
+		if (nk_begin(ctx, "Progress", nk_rect(0, 0, 300, 200), 0)) {
+			nk_layout_row_static(ctx, 20, 200, 1);
+			publisher_gui_progress_bar(&app->render, 10, completed,
+				total, ticks);
+		}
 		nk_end(ctx);
-		std::vector<int> commands;
+		std::vector<std::pair<int, int>> rectangles;
 		const struct nk_command *command = nullptr;
 		nk_foreach(command, ctx) {
-			if (command->type != NK_COMMAND_LINE)
+			if (command->type != NK_COMMAND_RECT_FILLED)
 				continue;
-			const auto *line =
-				(const struct nk_command_line *)command;
-			commands.insert(commands.end(), {line->begin.x,
-				line->begin.y, line->end.x, line->end.y,
-				line->color.r, line->color.g, line->color.b,
-				line->color.a});
+			const auto *rect =
+				(const struct nk_command_rect_filled *)command;
+			if (rect->color.r == 1 || rect->color.r == 4)
+				rectangles.emplace_back(rect->x, rect->w);
 		}
 		EXPECT_TRUE(publisher_gui_renderer_draw(&app->render));
-		return commands;
+		return rectangles;
 	};
-	const auto first = phase(0);
-	const auto later = phase(160);
-	EXPECT_FALSE(first.empty());
-	EXPECT_FALSE(later.empty());
-	EXPECT_NE(first, later);
+	const auto empty = frame(0, 4, 0);
+	ASSERT_EQ(empty.size(), 1u);
+	auto [left, width] = empty.front();
+	ASSERT_EQ(width, 200);
+
+	const auto partial = frame(1, 4, 300);
+	ASSERT_EQ(partial.size(), 2u);
+	EXPECT_EQ(partial.back(), std::make_pair(left, 50));
+	EXPECT_EQ(partial, frame(1, 4, 800));
+	const auto full = frame(5, 4, 0);
+	ASSERT_EQ(full.size(), 2u);
+	EXPECT_EQ(full.front(), full.back());
+
+	const auto start = frame(0, 0, 0);
+	const auto turn = frame(0, 0, 800);
+	ASSERT_EQ(start.size(), 2u);
+	ASSERT_EQ(turn.size(), 2u);
+	EXPECT_EQ(start.back(), std::make_pair(left, 50));
+	EXPECT_EQ(turn.back(), std::make_pair(left + width - 50, 50));
+	EXPECT_EQ(frame(0, 0, 400), frame(0, 0, 1200));
+	EXPECT_EQ(start, frame(0, 0, 1600));
 }
 
 TEST_F(GuiLaunchForm, ProcessingRejectsInputAndDefersWindowClose)

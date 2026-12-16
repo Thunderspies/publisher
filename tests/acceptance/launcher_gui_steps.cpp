@@ -46,6 +46,7 @@ struct LauncherGuiScenario {
 	std::string first_source;
 	std::string other_source;
 	std::string game_fixture;
+	std::vector<std::pair<uint64_t, uint64_t>> work_progress;
 
 	~LauncherGuiScenario()
 	{
@@ -425,9 +426,34 @@ WHEN("^I save the desktop launcher options and update the first channel$")
 	ASSERT_EQ(status, PUBLISHER_OK) << error.message;
 	ASSERT_EQ(launcher_settings_save(preferences.c_str(), &settings,
 		&error), PUBLISHER_OK) << error.message;
+	auto report = [](uint64_t completed, uint64_t total, void *state) {
+		auto *s = static_cast<LauncherGuiScenario *>(state);
+		s->work_progress.emplace_back(completed, total);
+	};
 	ASSERT_EQ(launcher_update_channel(&settings, "stable",
 		scenario->first_source.c_str(), "Stable client", nullptr,
-		nullptr, &error), PUBLISHER_OK) << error.message;
+		&*scenario, &error, false, nullptr, false, report),
+		PUBLISHER_OK) << error.message;
+}
+
+THEN("^update progress increases against a fixed total until it is complete$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	const auto &events = scenario->work_progress;
+	ASSERT_FALSE(events.empty());
+	const auto total = events.front().second;
+	// One loose file requires inspection, staging, staging finalization,
+	// activation, verification and cleanup.
+	ASSERT_EQ(total, 6u);
+	uint64_t last = 0;
+	EXPECT_EQ(events.front().first, 0u);
+	for (const auto &[completed, expected] : events) {
+		EXPECT_EQ(expected, total);
+		EXPECT_GE(completed, last);
+		EXPECT_LE(completed, last + 1);
+		last = completed;
+	}
+	EXPECT_EQ(last, total);
 }
 
 THEN("^the first channel is installed and the game has not started$")

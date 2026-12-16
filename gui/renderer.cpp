@@ -701,28 +701,30 @@ void publisher_gui_draw_refresh(struct nk_command_buffer *canvas,
 	nk_stroke_polyline(canvas, head, 3, stroke, color);
 }
 
-void publisher_gui_draw_throbber(struct publisher_gui_renderer *r,
-	struct nk_rect bounds, uint64_t ticks)
+void publisher_gui_progress_bar(struct publisher_gui_renderer *r,
+	float height, uint64_t completed, uint64_t total, uint64_t ticks)
 {
 	struct nk_context *ctx = &r->context;
+	struct nk_rect bounds;
+	if (!nk_widget(&bounds, ctx))
+		return;
+	height = SDL_min(height, bounds.h);
+	if (bounds.w <= 0 || height <= 0)
+		return;
+	bounds.y += (bounds.h - height) / 2;
+	bounds.h = height;
+	const struct nk_style_progress *style = &ctx->style.progress;
 	struct nk_command_buffer *canvas = nk_window_get_canvas(ctx);
-	struct nk_color base = ctx->style.text.color;
-	float radius = (bounds.w < bounds.h ? bounds.w : bounds.h) * 0.42f;
-	float x = bounds.x + bounds.w / 2;
-	float y = bounds.y + bounds.h / 2;
-	unsigned active = (unsigned)((ticks / 80) % 12);
-	for (unsigned i = 0; i < 12; ++i) {
-		float angle = (float)i * 6.2831853f / 12 - 1.5707963f;
-		float dx = cosf(angle);
-		float dy = sinf(angle);
-		unsigned age = (active + 12 - i) % 12;
-		float fade = 0.2f + 0.8f * (float)(12 - age) / 12;
-		struct nk_color color = base;
-		color.r = (nk_byte)(color.r * fade);
-		color.g = (nk_byte)(color.g * fade);
-		color.b = (nk_byte)(color.b * fade);
-		nk_stroke_line(canvas, x + dx * radius * 0.48f,
-			y + dy * radius * 0.48f, x + dx * radius,
-			y + dy * radius, 2 * r->scale, color);
+	nk_fill_rect(canvas, bounds, style->rounding, style->normal.data.color);
+
+	if (total) {
+		bounds.w *= (float)((double)SDL_min(completed, total) / total);
+	} else {
+		float position = (float)(ticks % 1600) / 800;
+		position = 1 - SDL_fabsf(1 - position);
+		bounds.x += bounds.w * 0.75f * position;
+		bounds.w *= 0.25f;
 	}
+	nk_fill_rect(canvas, bounds, style->rounding,
+		style->cursor_normal.data.color);
 }

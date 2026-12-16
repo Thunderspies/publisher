@@ -5,7 +5,7 @@
 
 publisher_status launcher_read_catalog(const launcher_settings *settings,
 	publisher_progress_fn progress, void *state, pl_catalog *out,
-	bool *cached, publisher_error *error)
+	bool *cached, publisher_error *error, pl_work_progress_fn work_progress)
 {
 	if (!settings || !out || !cached)
 		return px_fail(error, PUBLISHER_INVALID,
@@ -16,7 +16,8 @@ publisher_status launcher_read_catalog(const launcher_settings *settings,
 	bool unavailable = false;
 	bool has_install = settings->install_path && *settings->install_path;
 	auto status = pl_catalog_read(indexes, settings->index_count,
-		progress, state, out, &live, has_install ? &unavailable : NULL);
+		progress, state, out, &live, has_install ? &unavailable : NULL,
+		work_progress);
 	if (status == PUBLISHER_OK || !unavailable) {
 		if (error)
 			*error = live;
@@ -49,7 +50,7 @@ publisher_status launcher_update_channel(const launcher_settings *settings,
 	const char *alias, const char *observed_source,
 	const char *display_name, publisher_progress_fn progress, void *state,
 	publisher_error *error, bool cached, bool *used_cache,
-	bool repair)
+	bool repair, pl_work_progress_fn work_progress)
 {
 	px_clear(error);
 	if (used_cache)
@@ -62,6 +63,7 @@ publisher_status launcher_update_channel(const launcher_settings *settings,
 	options.install = settings->install_path;
 	options.repair = repair;
 	options.progress = progress;
+	options.work_progress = work_progress;
 	options.state = state;
 	options.source_kind = PL_SOURCE_CHANNEL;
 	const auto *indexes = (const char *const *)settings->indexes;
