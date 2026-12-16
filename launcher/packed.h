@@ -31,7 +31,7 @@ struct pl_fetch_range {
 publisher_status pl_packed_open(const pl_options *options, pl_packed **out,
 	publisher_error *error);
 void pl_packed_free(pl_packed **packed);
-/* Supply all missing versions before the first provider lookup. */
+/* Accumulate missing version buckets before the first provider lookup. */
 void pl_packed_select(pl_packed *packed, const char *const *versions,
 	size_t count);
 void pl_packed_finish_versions(pl_packed *packed);

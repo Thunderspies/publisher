@@ -1151,6 +1151,15 @@ TEST_F(LauncherAcquisition, IndexedCatalogPinsAndCachesSelectedRanges)
 		return offset;
 	};
 	size_t object = 1 + std::stoul(std::string(info->sha256, 2), 0, 16);
+	std::vector<size_t> extra;
+	for (size_t i = 0; i < keys.size() && extra.size() < 2; ++i) {
+		size_t slot = 1 + std::stoul(keys[i].substr(0, 2), 0, 16);
+		if (slot != object && block(slot) > 32768 &&
+		    (extra.empty() || keys[i].substr(0, 2) !=
+		     keys[extra.front()].substr(0, 2)))
+			extra.push_back(i);
+	}
+	ASSERT_EQ(extra.size(), 2u);
 	for (bool corrupt : {false, true}) {
 		publisher_test::HttpServer server(root);
 		auto serve = [&](size_t start, size_t end) {
@@ -1193,7 +1202,18 @@ TEST_F(LauncherAcquisition, IndexedCatalogPinsAndCachesSelectedRanges)
 			EXPECT_EQ(resolve(), PUBLISHER_OK);
 			EXPECT_EQ(route.offset, 16000u);
 		}
-		EXPECT_EQ(server.requests("/catalog.bin"), 3u);
+		for (size_t i : extra) {
+			if (corrupt)
+				break;
+			size_t slot = 1 + std::stoul(keys[i].substr(0, 2), 0, 16);
+			serve(block(slot), block(slot + 1));
+			EXPECT_EQ(pl_packed_resolve(packed, keys[i].c_str(), 1,
+				0, &route, &error), PUBLISHER_OK) << error.message;
+			EXPECT_EQ(route.offset, i);
+		}
+		if (!corrupt)
+			EXPECT_EQ(resolve(), PUBLISHER_OK);
+		EXPECT_EQ(server.requests("/catalog.bin"), corrupt ? 3u : 5u);
 		pl_packed_free(&packed);
 	}
 }

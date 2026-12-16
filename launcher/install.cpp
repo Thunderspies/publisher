@@ -340,22 +340,14 @@ static publisher_status resolve_versions(
 		if (status != PUBLISHER_OK)
 			return status;
 	}
-	/* A small change or a repair can skip most catalog metadata. */
+	/* A repair can start directly with an empty version selection. */
 	if (context->saved.count) {
-		const char *missing[2] = {};
-		size_t count = 0;
+		pl_packed_select(context->packed, NULL, 0);
 		for (size_t i = 0; missing_versions &&
-		     i < release->entry_count; ++i) {
-			if (context->target.records[i].version)
-				continue;
-			if (count == 2) {
-				++count;
-				break;
-			}
-			missing[count++] = release->entries[i].version;
-		}
-		if (count <= 2)
-			pl_packed_select(context->packed, missing, count);
+		     i < release->entry_count; ++i)
+			if (!context->target.records[i].version)
+				pl_packed_select(context->packed,
+					&release->entries[i].version, 1);
 	}
 	if (!missing_versions)
 		return PUBLISHER_OK;

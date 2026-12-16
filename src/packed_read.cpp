@@ -437,9 +437,9 @@ struct catalog_index {
 	publisher_buffer *prefix;
 	const pack_repository *owner;
 	/* Keep previous routes alive when switching to bulk acquisition. */
-	pack_repository cache[3];
-	int keys[3];
-	size_t used;
+	pack_repository *objects[256];
+	pack_repository bulk_objects;
+	uint64_t object_cost;
 };
 
 static bool read_directory(catalog_index *index, const unsigned char *data)
@@ -662,12 +662,40 @@ static publisher_status indexed_catalog(pack_repository *repo,
 	return status;
 }
 
-static pack_repository *cached_bucket(catalog_index *index, int key)
+/* Charge a request the equivalent of 32 KiB of transfer. Compare
+ * against one contiguous read of the section still needed by the caller.
+ */
+static uint64_t range_cost(const catalog_index *index, size_t first,
+	size_t end)
 {
-	for (size_t i = 0; i < index->used; ++i)
-		if (index->keys[i] == key || index->keys[i] == 256)
-			return &index->cache[i];
-	return NULL;
+	uint64_t start = index->blocks[first].offset;
+	const auto &last = index->blocks[end - 1];
+	uint64_t stop = last.offset + last.stored;
+	return stop == start || stop <= index->prefix->size ? 0 :
+		stop - start + 32 * 1024;
+}
+
+static bool sparse_versions(const catalog_index *index, const bool *wanted)
+{
+	uint64_t cost = range_cost(index, 0, 1);
+	for (size_t i = 0; i < 256;) {
+		if (!wanted[i]) {
+			++i;
+			continue;
+		}
+		size_t end = i + 1;
+		while (end < 256 && wanted[end])
+			++end;
+		cost += range_cost(index, 257 + i, 257 + end);
+		i = end;
+	}
+	return cost < index->total;
+}
+
+static pack_repository *cached_bucket(catalog_index *index, unsigned key)
+{
+	return index->bulk_objects.catalog ? &index->bulk_objects :
+		index->objects[key];
 }
 
 publisher_status px_packed_objects(pack_repository *repo, const char *digest,
@@ -676,19 +704,29 @@ publisher_status px_packed_objects(pack_repository *repo, const char *digest,
 	auto *index = repo->index;
 	if (!index)
 		return PUBLISHER_OK;
-	int key = (int)bucket(digest);
-	if (cached_bucket(index, key))
+	unsigned key = bucket(digest);
+	if (cached_bucket(index, key) || !index->blocks[key + 1].count)
 		return PUBLISHER_OK;
-	size_t i = index->used;
-	if (i == 2)
-		key = 256;
-	auto status = select_blocks(index, &index->cache[i], NULL, NULL,
-		key, error);
+	uint64_t cost = range_cost(index, key + 1, key + 2);
+	uint64_t bulk = range_cost(index, 1, 257);
+	if (cost && cost + index->object_cost >= bulk) {
+		auto status = select_blocks(index, &index->bulk_objects, NULL,
+			NULL, 256, error);
+		if (status != PUBLISHER_OK)
+			px_packed_clear(&index->bulk_objects);
+		return status;
+	}
+	auto *part = (pack_repository *)calloc(1, sizeof(pack_repository));
+	if (!part)
+		return px_fail(error, PUBLISHER_MEMORY,
+			"Cannot allocate object catalog bucket");
+	auto status = select_blocks(index, part, NULL, NULL, (int)key, error);
 	if (status == PUBLISHER_OK) {
-		index->keys[i] = key;
-		++index->used;
+		index->objects[key] = part;
+		index->object_cost += cost;
 	} else {
-		px_packed_clear(&index->cache[i]);
+		px_packed_clear(part);
+		free(part);
 	}
 	return status;
 }
@@ -816,8 +854,12 @@ void px_packed_drop_versions(pack_repository *repo)
 void px_packed_clear(pack_repository *repo)
 {
 	if (repo->index) {
-		for (auto &part : repo->index->cache)
-			px_packed_clear(&part);
+		for (auto *part : repo->index->objects) {
+			if (part)
+				px_packed_clear(part);
+			free(part);
+		}
+		px_packed_clear(&repo->index->bulk_objects);
 		publisher_buffer_free(&repo->index->prefix);
 		free(repo->index);
 	}
@@ -859,7 +901,8 @@ publisher_status px_packed_load(pack_repository *repo, size_t provider,
 		}
 		if (status == PUBLISHER_OK &&
 		    index->prefix->size >= directory_size &&
-		    read_directory(index, index->prefix->data)) {
+		    read_directory(index, index->prefix->data) &&
+		    sparse_versions(index, repo->wanted_versions)) {
 			index->root = root;
 			index->provider = provider;
 			index->progress = progress;
