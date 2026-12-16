@@ -1,4 +1,5 @@
 #include "packed.h"
+#include "state.h"
 #include "../src/internal.h"
 #include "../src/packed_read.hpp"
 #include "../src/util.h"
@@ -18,7 +19,6 @@ struct pl_packed {
 	const pl_options *options;
 	pack_repository *repositories;
 	bool finished_versions;
-	bool wanted[256];
 };
 
 static publisher_status read_catalog(pl_packed *packed, size_t provider,
@@ -26,6 +26,8 @@ static publisher_status read_catalog(pl_packed *packed, size_t provider,
 {
 	const pl_options *options = packed->options;
 	auto *repo = &packed->repositories[provider];
+	if (repo->loaded)
+		return PUBLISHER_OK;
 	publisher_status status = px_packed_load(repo, provider,
 		options->repositories[provider], options->progress,
 		options->state, error);
@@ -68,27 +70,64 @@ void pl_packed_free(pl_packed **packed)
 	*packed = NULL;
 }
 
-publisher_status pl_packed_version(pl_packed *packed, const char *version,
-	publisher_version **out, publisher_error *error)
+publisher_status pl_packed_versions(pl_packed *packed,
+	const publisher_release_info *release, pl_record *records, bool sparse,
+	publisher_error *error)
 {
-	const pl_options *options = packed->options;
-	return px_read_version_cached(options->repositories,
-		options->repository_count, NULL, version, options->progress,
-		options->state, out, error, packed->repositories);
-}
-
-void pl_packed_select(pl_packed *packed, const char *const *versions,
-	size_t count)
-{
-	for (size_t i = 0; i < count; ++i) {
-		publisher_fingerprint_info info = {};
-		if (publisher_fingerprint_decode(versions[i], &info, NULL)
-		    != PUBLISHER_OK)
-			return;
-		packed->wanted[info.name_sha256[0]] = true;
+	const auto *options = packed->options;
+	/* Start object-only providers with an empty version mask on warm
+	 * installs. A provider's mask is valid until its first load. */
+	static constexpr bool empty[256] = {};
+	if (sparse)
+		for (size_t p = 0; p < options->repository_count; ++p)
+			packed->repositories[p].wanted_versions = empty;
+	for (size_t p = 0; p < options->repository_count; ++p) {
+		bool wanted[256] = {};
+		bool missing = false;
+		for (size_t i = 0; i < release->entry_count; ++i) {
+			if (records[i].version)
+				continue;
+			missing = true;
+			if (sparse) {
+				const char *id = release->entries[i].version;
+				char prefix[] = {id[0], id[1], 0};
+				wanted[strtoul(prefix, NULL, 16)] = true;
+			}
+		}
+		if (!missing) {
+			px_clear(error);
+			return PUBLISHER_OK;
+		}
+		auto *repo = &packed->repositories[p];
+		if (sparse)
+			repo->wanted_versions = wanted;
+		auto status = read_catalog(packed, p, error);
+		repo->wanted_versions = sparse ? empty : NULL;
+		if (status != PUBLISHER_OK)
+			return status;
+		for (size_t i = 0; i < release->entry_count; ++i) {
+			if (records[i].version)
+				continue;
+			status = px_read_version_cached(options->repositories +
+				p, 1, NULL, release->entries[i].version,
+				options->progress, options->state,
+				&records[i].version, error, repo);
+			if (status != PUBLISHER_OK &&
+			    status != PUBLISHER_NOT_FOUND)
+				return status;
+		}
 	}
-	for (size_t i = 0; i < packed->options->repository_count; ++i)
-		packed->repositories[i].wanted_versions = packed->wanted;
+	for (size_t i = 0; i < release->entry_count; ++i)
+		if (!records[i].version) {
+			auto status = px_fail(error, PUBLISHER_NOT_FOUND,
+				"Exact file version is absent from configured "
+				"repositories");
+			px_error_context(error, "Find version",
+				release->entries[i].version);
+			return status;
+		}
+	px_clear(error);
+	return PUBLISHER_OK;
 }
 
 void pl_packed_finish_versions(pl_packed *packed)

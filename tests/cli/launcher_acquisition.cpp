@@ -1,5 +1,6 @@
 #include "../catalog_fixture.hpp"
 #include "../../launcher/packed.h"
+#include "../../launcher/state.h"
 #include "../../src/internal.h"
 #include "../../src/low_level.hpp"
 #include "../../src/pack_authoring.hpp"
@@ -1184,11 +1185,15 @@ TEST_F(LauncherAcquisition, IndexedCatalogPinsAndCachesSelectedRanges)
 		pl_packed *packed = nullptr;
 		ASSERT_EQ(pl_packed_open(&options, &packed, &error),
 			PUBLISHER_OK);
-		pl_packed_select(packed, &entry.id, 1);
-		publisher_version *found = nullptr;
-		ASSERT_EQ(pl_packed_version(packed, entry.id, &found, &error),
-			PUBLISHER_OK) << error.message;
-		publisher_version_free(&found);
+		publisher_release_entry selection{};
+		selection.version = entry.id;
+		publisher_release_info release{};
+		release.entries = &selection;
+		release.entry_count = 1;
+		pl_record found{};
+		ASSERT_EQ(pl_packed_versions(packed, &release, &found, true,
+			&error), PUBLISHER_OK) << error.message;
+		publisher_version_free(&found.version);
 		pl_packed_finish_versions(packed);
 		pl_fetch_route route{};
 		auto resolve = [&] {

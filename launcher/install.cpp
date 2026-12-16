@@ -341,28 +341,15 @@ static publisher_status resolve_versions(
 		if (status != PUBLISHER_OK)
 			return status;
 	}
-	/* A repair can start directly with an empty version selection. */
-	if (context->saved.count) {
-		pl_packed_select(context->packed, NULL, 0);
-		for (size_t i = 0; missing_versions &&
-		     i < release->entry_count; ++i)
-			if (!context->target.records[i].version)
-				pl_packed_select(context->packed,
-					&release->entries[i].version, 1);
-	}
-	if (!missing_versions)
-		return PUBLISHER_OK;
+	auto status = pl_packed_versions(context->packed, release,
+		context->target.records, context->saved.count != 0, error);
+	if (status != PUBLISHER_OK || !missing_versions)
+		return status;
 	for (size_t i = 0; i < release->entry_count; ++i) {
 		const auto *entry = release->entries + i;
 		auto *record = context->target.records + i;
 		if (record->borrowed_version)
 			continue;
-		if (!record->version) {
-			auto status = pl_packed_version(context->packed,
-				entry->version, &record->version, error);
-			if (status != PUBLISHER_OK)
-				return status;
-		}
 		auto status = assign_archive(record, entry->archive, error);
 		if (status != PUBLISHER_OK)
 			return status;

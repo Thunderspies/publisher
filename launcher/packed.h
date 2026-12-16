@@ -31,12 +31,11 @@ struct pl_fetch_range {
 publisher_status pl_packed_open(const pl_options *options, pl_packed **out,
 	publisher_error *error);
 void pl_packed_free(pl_packed **packed);
-/* Accumulate missing version buckets before the first provider lookup. */
-void pl_packed_select(pl_packed *packed, const char *const *versions,
-	size_t count);
+struct pl_record;
+publisher_status pl_packed_versions(pl_packed *packed,
+	const publisher_release_info *release, pl_record *records, bool sparse,
+	publisher_error *error);
 void pl_packed_finish_versions(pl_packed *packed);
-publisher_status pl_packed_version(pl_packed *packed, const char *version,
-	publisher_version **out, publisher_error *error);
 /* Coordinator only. Resume after a loose NOT_FOUND with provider + 1. */
 publisher_status pl_packed_resolve(pl_packed *packed, const char *digest,
 	uint64_t size, size_t first_provider, pl_fetch_route *out,

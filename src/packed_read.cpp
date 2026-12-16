@@ -96,9 +96,7 @@ static void write_digest(catalog_writer *writer, const char *hex,
  */
 static constexpr size_t slots = 514;
 static constexpr size_t directory_size = catalog_header + slots * 44;
-/* Favor latency for small overlay repositories reached after a miss. */
 static constexpr size_t primary_probe = 32768;
-static constexpr size_t fallback_probe = 1024 * 1024;
 
 static unsigned bucket(const char *hex)
 {
@@ -885,7 +883,7 @@ publisher_status px_packed_load(pack_repository *repo, size_t provider,
 			return px_fail(error, PUBLISHER_MEMORY,
 				"Cannot allocate catalog directory");
 		auto status = px_fetch_prefix(root, px_catalog_path,
-			provider ? fallback_probe : primary_probe,
+			primary_probe,
 			px_catalog_limit, &index->prefix, &index->total,
 			progress, state, error);
 		if (status == PUBLISHER_OK &&
