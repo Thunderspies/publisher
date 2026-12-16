@@ -1436,6 +1436,7 @@ struct pl_archive_session {
 	pg_hogg_batch *batch;
 	uint64_t partial;
 	uint64_t uncheckpointed;
+	uint64_t checkpoint_interval;
 	bool verified_input;
 	void (*observe_write)(void *, bool);
 	void *observer;
@@ -1741,6 +1742,9 @@ publisher_status pl_archive_session_open(pl_fs *fs, const char *path,
 		return px_fail(error, PUBLISHER_MEMORY,
 			"Cannot allocate HOGG edit plan");
 	}
+	/* Private seed archives can amortize the durable journal writes
+	 * over more data. Keep the tighter bound for live archive edits. */
+	session->checkpoint_interval = (edits ? 64 : 256) * UINT64_C(1048576);
 	pg_hogg_transaction_id identity = {};
 	memcpy(identity.bytes, id, sizeof(identity.bytes));
 	publisher_status status = PUBLISHER_OK;
@@ -2057,7 +2061,7 @@ static publisher_status read_session_transfer(void *opaque,
 	if (pg != PG_OK || written != *length)
 		return piggle_error(pg, &detail, "Write HOGG update", error);
 	session->uncheckpointed += written;
-	if (session->uncheckpointed >= UINT64_C(64) * 1024 * 1024)
+	if (session->uncheckpointed >= session->checkpoint_interval)
 		return pl_archive_session_checkpoint(session, error);
 	return PUBLISHER_OK;
 }
