@@ -26,6 +26,14 @@ struct pack_object {
 	size_t order;
 };
 
+struct pack_block_cache {
+	void *state;
+	bool (*read)(void *state, const unsigned char *hash,
+		unsigned char *bytes, size_t size);
+	void (*write)(void *state, const unsigned char *hash,
+		const unsigned char *bytes, size_t size);
+};
+
 struct pack_repository {
 	/* Compact catalog strings to routing keys before acquisition. */
 	publisher_buffer *catalog;
@@ -41,6 +49,7 @@ struct pack_repository {
 	bool loaded;
 	const bool *wanted_versions;
 	struct catalog_index *index;
+	const pack_block_cache *block_cache;
 };
 
 /* An initially zeroed repository pins a provider's catalog for one operation.

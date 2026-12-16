@@ -5935,7 +5935,7 @@ static publisher_status install_target(install_context *context,
 		 strcmp(old->name, target->name));
 	index_archive_membership(context);
 	publisher_status status = pl_packed_open(context->options,
-		&context->packed, error);
+		&context->packed, error, context->private_fs);
 	if (status == PUBLISHER_OK)
 		status = resolve_versions(context, error);
 	if (status == PUBLISHER_OK) {

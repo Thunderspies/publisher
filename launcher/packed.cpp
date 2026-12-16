@@ -19,6 +19,7 @@ struct pl_packed {
 	const pl_options *options;
 	pack_repository *repositories;
 	bool finished_versions;
+	pack_block_cache cache;
 };
 
 static publisher_status read_catalog(pl_packed *packed, size_t provider,
@@ -36,8 +37,54 @@ static publisher_status read_catalog(pl_packed *packed, size_t provider,
 	return status;
 }
 
+/* Bound an installation's cache to 1024 files of at most 128 KiB.
+ * A collision only evicts the previous block at the digest's slot.
+ */
+static constexpr size_t cached_block_limit = 128 * 1024;
+
+static void cached_block_path(const unsigned char *hash, char path[24])
+{
+	unsigned slot = hash[0] * 4 + (hash[1] >> 6);
+	snprintf(path, 24, "catalog-blocks/%03x", slot);
+}
+
+static bool read_cached_block(void *opaque, const unsigned char *hash,
+	unsigned char *bytes, size_t size)
+{
+	if (size > cached_block_limit)
+		return false;
+	char path[24];
+	cached_block_path(hash, path);
+	FILE *file = NULL;
+	auto *fs = (pl_fs *)opaque;
+	if (pl_fs_read(fs, path, &file, NULL) != PUBLISHER_OK)
+		return false;
+	bool ok = fread(bytes, 1, size, file) == size &&
+		fgetc(file) == EOF && !ferror(file);
+	fclose(file);
+	return ok;
+}
+
+static void write_cached_block(void *opaque, const unsigned char *hash,
+	const unsigned char *bytes, size_t size)
+{
+	if (size > cached_block_limit)
+		return;
+	auto *fs = (pl_fs *)opaque;
+	const char *pending = "catalog-blocks/pending";
+	FILE *file = NULL;
+	if (pl_fs_write(fs, pending, 1, &file, NULL) != PUBLISHER_OK)
+		return;
+	bool ok = fwrite(bytes, 1, size, file) == size;
+	ok = fclose(file) == 0 && ok;
+	char path[24];
+	cached_block_path(hash, path);
+	if (!ok || pl_fs_replace(fs, pending, fs, path, NULL) != PUBLISHER_OK)
+		pl_fs_remove(fs, pending, 0, NULL);
+}
+
 publisher_status pl_packed_open(const pl_options *options, pl_packed **out,
-	publisher_error *error)
+	publisher_error *error, pl_fs *cache)
 {
 	*out = NULL;
 	pl_packed *packed = (pl_packed *)calloc(1, sizeof(pl_packed));
@@ -54,6 +101,17 @@ publisher_status pl_packed_open(const pl_options *options, pl_packed **out,
 		}
 	}
 	packed->options = options;
+	bool remote = false;
+	for (size_t i = 0; i < options->repository_count; ++i)
+		remote |= !strncmp(options->repositories[i], "http://", 7) ||
+			!strncmp(options->repositories[i], "https://", 8);
+	if (cache && remote && !options->offline &&
+	    pl_fs_mkdirs(cache, "catalog-blocks", NULL) == PUBLISHER_OK) {
+		pl_fs_remove(cache, "catalog-blocks/pending", 0, NULL);
+		packed->cache = {cache, read_cached_block, write_cached_block};
+		for (size_t i = 0; i < options->repository_count; ++i)
+			packed->repositories[i].block_cache = &packed->cache;
+	}
 	*out = packed;
 	return PUBLISHER_OK;
 }

@@ -1161,6 +1161,67 @@ TEST_F(LauncherAcquisition, IndexedCatalogPinsAndCachesSelectedRanges)
 			extra.push_back(i);
 	}
 	ASSERT_EQ(extra.size(), 2u);
+	/* Reuse a hashed
+	 * catalog block across operations, then recover from cache corruption.
+	 */
+	{
+		publisher_test::HttpServer ranged(root);
+		auto serve = [&](size_t start, size_t stop) {
+			const std::string range = std::to_string(start) + "-" +
+				std::to_string(stop - 1);
+			ranged.respond_variant("/catalog.bin", 206,
+				data.substr(start, stop - start),
+				"Content-Range: bytes " + range + "/" +
+				std::to_string(data.size()) + "\r\n",
+				"Range: bytes=" + range);
+		};
+		serve(0, 32768);
+		serve(block(257), data.size());
+		struct Cache {
+			std::string digest, body;
+		} cached;
+		pack_block_cache cache{
+			&cached,
+			[](void *data, const unsigned char *hash,
+			   unsigned char *bytes, size_t size) {
+				const auto *value = static_cast<Cache *>(data);
+				if (value->body.size() != size ||
+				    value->digest.compare(0, 32,
+					(const char *)hash, 32))
+					return false;
+				memcpy(bytes, value->body.data(), size);
+				return true;
+			},
+			[](void *data, const unsigned char *hash,
+			   const unsigned char *bytes, size_t size) {
+				auto *value = static_cast<Cache *>(data);
+				value->digest.assign((const char *)hash, 32);
+				value->body.assign((const char *)bytes, size);
+			}
+		};
+		bool wanted[256] = {};
+		wanted[std::stoul(std::string(info->version, 2), 0, 16)] = true;
+		for (size_t expected : {2u, 3u, 5u}) {
+			pack_repository repo{};
+			repo.wanted_versions = wanted;
+			repo.block_cache = &cache;
+			ASSERT_EQ(px_packed_load(&repo, 0, ranged.url.c_str(),
+				nullptr, nullptr, &error), PUBLISHER_OK)
+				<< error.message;
+			ASSERT_NE(repo.index, nullptr);
+			publisher_version *version = nullptr;
+			size_t size = 0;
+			ASSERT_EQ(px_packed_find_version(&repo, info->version,
+				&version, &size, &error), PUBLISHER_OK);
+			EXPECT_EQ(ranged.requests("/catalog.bin"), expected);
+			publisher_version_free(&version);
+			px_packed_clear(&repo);
+			ASSERT_FALSE(cached.body.empty());
+			if (expected == 3)
+				cached.body.back() ^= 1;
+		}
+	}
+
 	for (bool corrupt : {false, true}) {
 		publisher_test::HttpServer server(root);
 		auto serve = [&](size_t start, size_t end) {

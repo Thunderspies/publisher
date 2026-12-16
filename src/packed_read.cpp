@@ -97,6 +97,7 @@ static void write_digest(catalog_writer *writer, const char *hex,
 static constexpr size_t slots = 514;
 static constexpr size_t directory_size = catalog_header + slots * 44;
 static constexpr size_t primary_probe = 32768;
+static constexpr size_t cached_block_limit = 128 * 1024;
 static constexpr size_t default_gap_cost = 32 * 1024;
 static constexpr size_t max_gap_cost = 256 * 1024;
 
@@ -437,6 +438,7 @@ struct catalog_index {
 	void *state;
 	publisher_buffer *prefix;
 	const pack_repository *owner;
+	const pack_block_cache *cache;
 	pack_repository *objects[256];
 	pack_repository selected_objects;
 	bool selected[256];
@@ -553,7 +555,9 @@ static publisher_status read_blocks(catalog_index *index, size_t begin,
 		const auto &b = blocks[i];
 		if (missing[i]) {
 			status = expand_block(b, source, dest[i], error);
-
+			if (status == PUBLISHER_OK && buffer && index->cache)
+				index->cache->write(index->cache->state, b.hash,
+					source, b.stored);
 		}
 		source += b.stored;
 	}
@@ -650,6 +654,15 @@ static publisher_status select_blocks(catalog_index *index,
 		missing[i] = true;
 		if (full || block.offset + block.stored <= index->prefix->size)
 			continue;
+		if (index->cache && block.stored <= cached_block_limit) {
+			auto *stored = (unsigned char *)malloc(block.stored);
+			if (stored && index->cache->read(index->cache->state,
+					block.hash, stored, block.stored) &&
+			    expand_block(block, stored, dest[i], NULL) ==
+					PUBLISHER_OK)
+				missing[i] = false;
+			free(stored);
+		}
 		remote += missing[i];
 	}
 	size_t limit = full ? 0 : remote < 8 ? default_gap_cost :
@@ -958,6 +971,7 @@ publisher_status px_packed_load(pack_repository *repo, size_t provider,
 		    read_directory(index, index->prefix->data) &&
 		    sparse_versions(index, repo->wanted_versions)) {
 			index->root = root;
+			index->cache = repo->block_cache;
 			index->provider = provider;
 			index->progress = progress;
 			index->state = state;

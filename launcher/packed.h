@@ -29,7 +29,7 @@ struct pl_fetch_range {
 };
 
 publisher_status pl_packed_open(const pl_options *options, pl_packed **out,
-	publisher_error *error);
+	publisher_error *error, pl_fs *cache = NULL);
 void pl_packed_free(pl_packed **packed);
 struct pl_record;
 publisher_status pl_packed_versions(pl_packed *packed,
