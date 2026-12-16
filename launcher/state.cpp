@@ -570,8 +570,32 @@ static publisher_status check_verified(const pl_inventory *inventory,
 	return PUBLISHER_OK;
 }
 
+static publisher_status check_checkpoint_ownership(
+	const pl_inventory *inventory, char *const *owned,
+	const pl_checkpoint_validation *validation, publisher_error *error)
+{
+	const auto *release = publisher_release_info_get(inventory->release);
+	if (!release)
+		return invalid_state(error);
+	size_t linked = 0;
+	auto owns = [&](const char *name) {
+		const char *path = pl_destination_path(inventory, name);
+		linked += path != name;
+		return strings_contain(owned, inventory->owned.count, path);
+	};
+	for (size_t i = 0; i < release->archive_count; ++i)
+		if (!owns(release->archives[i]))
+			return invalid_state(error);
+	for (size_t i = 0; i < validation->count; ++i)
+		if (!owns(validation->loose[i]))
+			return invalid_state(error);
+	return release->archive_count + validation->count ==
+		inventory->owned.count && linked == inventory->binding_count ?
+		PUBLISHER_OK : invalid_state(error);
+}
+
 static publisher_status check_inventory(const pl_inventory *inventory,
-	publisher_error *error)
+	publisher_error *error, pl_checkpoint_validation *validation = NULL)
 {
 	for (size_t i = 0; i < inventory->binding_count; ++i) {
 		const auto &binding = inventory->bindings[i];
@@ -582,39 +606,44 @@ static publisher_status check_inventory(const pl_inventory *inventory,
 	}
 	if (inventory->incomplete != 0 && inventory->incomplete != 1)
 		return invalid_state(error);
-	if ((inventory->count && !inventory->records) ||
-		inventory->count > SIZE_MAX / sizeof(pl_record *))
-		return invalid_state(error);
+	bool fixed = validation && validation->ready;
 	const pl_record **records = NULL;
-	if (inventory->count)
-		records = (const pl_record **)malloc(inventory->count *
-			sizeof(*records));
-	if (inventory->count && !records)
-		return px_fail(error, PUBLISHER_MEMORY,
-			"Inventory metadata allocation failed");
 	publisher_status status = PUBLISHER_OK;
-	for (size_t i = 0; i < inventory->count; ++i) {
-		const pl_record *record = &inventory->records[i];
-		const publisher_file_info *info =
-			publisher_version_info(record->version);
-		bool invalid_archive = record->archive &&
-			!px_archive_name(record->archive);
-		if (!info || !px_digest_valid(info->version, 128) ||
-			!px_digest_valid(info->logical_sha256, 64) ||
-			invalid_archive) {
-			status = invalid_state(error);
-			break;
-		}
-		records[i] = record;
-	}
-	if (status == PUBLISHER_OK && inventory->count) {
-		qsort(records, inventory->count, sizeof(*records),
-			compare_records);
-		for (size_t i = 1; i < inventory->count; ++i)
-			if (!compare_records(&records[i - 1], &records[i])) {
+	if (!fixed) {
+		if ((inventory->count && !inventory->records) ||
+			inventory->count > SIZE_MAX / sizeof(pl_record *))
+			return invalid_state(error);
+		if (inventory->count)
+			records = (const pl_record **)malloc(inventory->count *
+				sizeof(*records));
+		if (inventory->count && !records)
+			return px_fail(error, PUBLISHER_MEMORY,
+				"Inventory metadata allocation failed");
+		for (size_t i = 0; i < inventory->count; ++i) {
+			const auto *record = &inventory->records[i];
+			const publisher_file_info *info =
+				publisher_version_info(record->version);
+			bool invalid_archive = record->archive &&
+				!px_archive_name(record->archive);
+			if (!info || !px_digest_valid(info->version, 128) ||
+				!px_digest_valid(info->logical_sha256, 64) ||
+				invalid_archive) {
 				status = invalid_state(error);
 				break;
 			}
+			records[i] = record;
+		}
+		if (status == PUBLISHER_OK && inventory->count) {
+			qsort(records, inventory->count, sizeof(*records),
+				compare_records);
+			for (size_t i = 1; i < inventory->count; ++i) {
+				if (compare_records(&records[i - 1],
+						&records[i]))
+					continue;
+				status = invalid_state(error);
+				break;
+			}
+		}
 	}
 	char **owned = NULL, **directories = NULL;
 	if (status == PUBLISHER_OK)
@@ -627,12 +656,39 @@ static publisher_status check_inventory(const pl_inventory *inventory,
 	if (status == PUBLISHER_OK)
 		status = check_verified(inventory, owned, error);
 	if (status == PUBLISHER_OK && !inventory->incomplete)
-		status = check_complete(inventory, records, owned, error);
+		status = fixed ?
+			check_checkpoint_ownership(inventory, owned, validation,
+				error) :
+			check_complete(inventory, records, owned, error);
 	for (size_t i = 0; status == PUBLISHER_OK && !inventory->incomplete &&
 			i < inventory->directories.count; ++i)
 		if (strings_contain(owned, inventory->owned.count,
 				directories[i]))
 			status = invalid_state(error);
+	if (status == PUBLISHER_OK && validation && !fixed &&
+	    !inventory->incomplete && inventory->release) {
+		const auto *release =
+			publisher_release_info_get(inventory->release);
+		size_t loose = inventory->owned.count - release->archive_count;
+		if (loose)
+			validation->loose = (const char **)calloc(loose,
+				sizeof(*validation->loose));
+		if (loose && !validation->loose) {
+			status = px_fail(error, PUBLISHER_MEMORY,
+				"Checkpoint destination allocation failed");
+		} else {
+			for (size_t i = 0; i < inventory->count; ++i) {
+				const auto *record = records[i];
+				if (record->archive)
+					continue;
+				const auto *info =
+					publisher_version_info(record->version);
+				validation->loose[validation->count++] =
+					info->name;
+			}
+			validation->ready = true;
+		}
+	}
 	free(records);
 	free(owned);
 	free(directories);
@@ -1147,13 +1203,14 @@ static publisher_status serialize_state(FILE *file, void *state,
 
 static publisher_status save_state(pl_fs *fs, const char *identity,
 	const pl_inventory *inventory, publisher_error *error,
-	char saved_digest[65], bool fixed_snapshot, const char *token)
+	char saved_digest[65], bool fixed_snapshot, const char *token,
+	pl_checkpoint_validation *validation)
 {
 	px_clear(error);
 	if (!fs || !identity || !*identity || !inventory)
 		return px_fail(error, PUBLISHER_INVALID,
 			"Invalid launcher inventory input");
-	publisher_status status = check_inventory(inventory, error);
+	publisher_status status = check_inventory(inventory, error, validation);
 	if (status != PUBLISHER_OK)
 		return status;
 	char digest[65];
@@ -1178,15 +1235,15 @@ publisher_status pl_state_save(pl_fs *fs, const char *identity,
 	char saved_digest[65], bool fixed_snapshot)
 {
 	return save_state(fs, identity, inventory, error, saved_digest,
-		fixed_snapshot, NULL);
+		fixed_snapshot, NULL, NULL);
 }
 
 publisher_status pl_checkpoint_save(pl_fs *fs, const char *identity,
 	const char *token, const pl_inventory *inventory, char digest[65],
-	publisher_error *error)
+	publisher_error *error, pl_checkpoint_validation *validation)
 {
 	return save_state(fs, identity, inventory, error, digest, true,
-		token);
+		token, validation);
 }
 
 enum { PLAY_NAME_LIMIT = 4096, PLAY_RECORD_LIMIT = 32 * 1024 };

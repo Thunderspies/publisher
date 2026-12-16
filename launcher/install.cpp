@@ -94,6 +94,7 @@ struct install_context {
 #ifdef PL_PIGGLE_RETENTION
 	char view_keys[2][65];
 #endif
+	pl_checkpoint_validation checkpoint_validation;
 	archive_observation target_saved;
 	bool reuse_staged_verification;
 	bool reuse_edit_verification;
@@ -5246,7 +5247,8 @@ static publisher_status save_transaction_target(install_context *context,
 		*context->checkpoint_digest = 0;
 	publisher_status status = pl_checkpoint_save(fs, context->identity,
 		pl_transaction_token(context->transaction),
-		&context->target, context->checkpoint_digest, error);
+		&context->target, context->checkpoint_digest, error,
+		&context->checkpoint_validation);
 
 	if (status == PUBLISHER_OK &&
 	    (observe_archive(fs, "state.json", &context->target_saved, NULL) !=
@@ -5794,6 +5796,7 @@ static void context_free(install_context *context)
 		}
 		free(dest->path);
 	}
+	free(context->checkpoint_validation.loose);
 	free(context->destination_files);
 	free(context->destinations);
 	free(context->index);

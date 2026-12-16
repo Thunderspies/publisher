@@ -93,9 +93,18 @@ publisher_status pl_state_save(pl_fs *fs, const char *identity,
 publisher_status pl_checkpoint_load(pl_fs *fs, const char *identity,
 	const char *token, publisher_release **pinned,
 	const pl_inventory *base, pl_inventory *out, publisher_error *error);
+/* Cache borrows names from fixed, fully validated checkpoint records.
+ * Keep the same release and descriptors until the last checkpoint.
+ */
+struct pl_checkpoint_validation {
+	const char **loose;
+	size_t count;
+	bool ready;
+};
+
 publisher_status pl_checkpoint_save(pl_fs *fs, const char *identity,
 	const char *token, const pl_inventory *inventory, char digest[65],
-	publisher_error *error);
+	publisher_error *error, pl_checkpoint_validation *validation = NULL);
 void pl_inventory_free(pl_inventory *inventory);
 
 publisher_status pl_play_record_load(pl_fs *fs, const char *generation,
