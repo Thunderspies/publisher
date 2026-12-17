@@ -15,6 +15,7 @@ enum launcher_command {
 	LAUNCHER_UPDATE,
 	LAUNCHER_REPAIR,
 	LAUNCHER_DISCARD,
+	LAUNCHER_MIGRATE,
 	LAUNCHER_PREFERENCES,
 	LAUNCHER_DOCUMENTATION,
 	LAUNCHER_NOTES,
@@ -32,6 +33,7 @@ struct launcher_controls {
 	bool update;
 	bool repair;
 	bool discard;
+	bool migrate;
 	bool preferences;
 	bool check;
 	bool cached;

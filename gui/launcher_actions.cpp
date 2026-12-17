@@ -3,6 +3,138 @@
 #include "../launcher/catalog.h"
 #include "../src/internal.h"
 #include <stdlib.h>
+#ifdef _WIN32
+#include <windows.h>
+
+static bool path_separator(wchar_t c)
+{
+	return c == L'\\' || c == L'/';
+}
+
+static char *legacy_install_path()
+{
+	const wchar_t key[] = L"Software\\Thunderspy Gaming\\Sweet Tea";
+	DWORD bytes = 0;
+	LONG read = RegGetValueW(HKEY_CURRENT_USER, key, L"datadir",
+		RRF_RT_REG_SZ, nullptr, nullptr, &bytes);
+	if (read != ERROR_SUCCESS || bytes < sizeof(wchar_t) ||
+	    bytes > 32768 * sizeof(wchar_t) || bytes % sizeof(wchar_t))
+		return nullptr;
+	auto *path = (wchar_t *)calloc(bytes / sizeof(wchar_t) + 1,
+		sizeof(wchar_t));
+	if (!path)
+		return nullptr;
+	read = RegGetValueW(HKEY_CURRENT_USER, key, L"datadir",
+		RRF_RT_REG_SZ, nullptr, path, &bytes);
+	char *utf8 = nullptr;
+	if (read == ERROR_SUCCESS) {
+		size_t length = wcslen(path);
+		bool drive = length >= 3 && path[1] == L':' &&
+			path_separator(path[2]);
+		bool unc = length >= 3 && path_separator(path[0]) &&
+			path_separator(path[1]);
+		if ((drive || unc) && (length + 1) * sizeof(*path) == bytes) {
+			const DWORD conversion = WC_ERR_INVALID_CHARS;
+			int size = WideCharToMultiByte(CP_UTF8, conversion,
+				path, -1, nullptr, 0, nullptr, nullptr);
+			if (size > 0)
+				utf8 = (char *)malloc((size_t)size);
+			if (utf8 && !WideCharToMultiByte(CP_UTF8, conversion,
+			    path, -1, utf8, size, nullptr, nullptr)) {
+				free(utf8);
+				utf8 = nullptr;
+			}
+		}
+	}
+	free(path);
+	return utf8;
+}
+#endif
+
+static char *find_legacy_install()
+{
+#ifdef _WIN32
+	char *path = legacy_install_path();
+	pl_fs *directory = nullptr;
+	if (path && pl_fs_open_install(path, 0, &directory, nullptr) ==
+	    PUBLISHER_OK) {
+		pl_fs_close(&directory);
+		return path;
+	}
+	free(path);
+#endif
+	return nullptr;
+}
+
+static publisher_status read_legacy_migration(const char *path,
+	char **source, publisher_error *error)
+{
+	*source = nullptr;
+	publisher_buffer *bytes = nullptr;
+	auto status = px_read_file(path, LAUNCHER_SETTING_CAPACITY - 1,
+		nullptr, nullptr, &bytes, error);
+	if (status == PUBLISHER_NOT_FOUND) {
+		px_clear(error);
+		return PUBLISHER_OK;
+	}
+	if (status == PUBLISHER_OK) {
+		const char *data = (const char *)publisher_buffer_data(bytes);
+		size_t size = publisher_buffer_size(bytes);
+		if ((size && memchr(data, '\0', size)) ||
+		    px_utf8_prefix(data, size) != size) {
+			status = px_fail(error, PUBLISHER_INTEGRITY,
+				"Invalid Sweet Tea migration preference.");
+		} else {
+			*source = (char *)calloc(size + 1, 1);
+			if (!*source)
+				status = px_fail(error, PUBLISHER_MEMORY,
+					"Cannot read migration preference.");
+			else if (size)
+				memcpy(*source, data, size);
+		}
+	}
+	publisher_buffer_free(&bytes);
+	return status;
+}
+
+publisher_status launcher_check_legacy_migration(const char *path, bool manual,
+	char **source, bool *prompt, publisher_error *error)
+{
+	*source = nullptr;
+	*prompt = false;
+	px_clear(error);
+	if (!path)
+		return PUBLISHER_OK;
+	if (!manual) {
+		auto status = read_legacy_migration(path, source, error);
+		if (status != PUBLISHER_OK)
+			return status;
+		if (*source) {
+			if (!**source) {
+				free(*source);
+				*source = nullptr;
+			}
+			return PUBLISHER_OK;
+		}
+	}
+	*source = find_legacy_install();
+	*prompt = *source != nullptr;
+	return PUBLISHER_OK;
+}
+
+publisher_status launcher_save_legacy_migration(const char *path,
+	const char *source, publisher_error *error)
+{
+	if (source)
+		return px_write(path, source, strlen(source), 1, nullptr,
+			nullptr, error);
+	auto status = px_remove(path, error);
+	if (status == PUBLISHER_NOT_FOUND) {
+		px_clear(error);
+		return PUBLISHER_OK;
+	}
+	return status;
+}
 
 publisher_status launcher_read_catalog(const launcher_settings *settings,
 	publisher_progress_fn progress, void *state, pl_catalog *out,
@@ -51,7 +183,8 @@ publisher_status launcher_update_channel(const launcher_settings *settings,
 	const char *alias, const char *observed_source,
 	const char *display_name, publisher_progress_fn progress, void *state,
 	publisher_error *error, bool cached, bool *used_cache,
-	bool repair, pl_work_progress_fn work_progress, pl_play_record *play)
+	bool repair, pl_work_progress_fn work_progress, pl_play_record *play,
+	const launcher_legacy_migration *migration)
 {
 	px_clear(error);
 	if (used_cache)
@@ -118,6 +251,11 @@ publisher_status launcher_update_channel(const launcher_settings *settings,
 		}
 	}
 	if (status == PUBLISHER_OK) {
+#ifdef _WIN32
+		options.skip_install_piggs = true;
+#endif
+		if (migration)
+			options.legacy_install = migration->source;
 		pl_result result = {};
 		status = pl_update(&options, alias, display_name, &result,
 			error, play);
@@ -129,6 +267,10 @@ publisher_status launcher_update_channel(const launcher_settings *settings,
 			if (error)
 				*error = live;
 		}
+		if (status == PUBLISHER_OK && options.legacy_install &&
+		    migration->preferences)
+			status = launcher_save_legacy_migration(
+				migration->preferences, "", error);
 	}
 	free(repositories);
 	pl_index_free(&index);

@@ -39,6 +39,9 @@ struct pl_options {
 	const pl_channel_cache *channel_cache = NULL;
 	/* Optional overall progress, reported by the calling thread. */
 	pl_work_progress_fn work_progress = NULL;
+	/* Optional read-only root for legacy PIGG donors. */
+	const char *legacy_install = NULL;
+	bool skip_install_piggs = false;
 };
 
 publisher_status pl_select_channel_cache(pl_options *options,
@@ -294,6 +297,11 @@ void pl_archive_stage_abort(pl_archive_stage **stage);
 #ifdef PL_PIGGLE_SESSION
 struct pl_archive_session;
 struct pl_archive_reader;
+/* Visit indexed PIGG metadata. The name is borrowed during the callback. */
+publisher_status pl_archive_source_list(pl_archive_source *source,
+	publisher_status (*visit)(const char *name, uint64_t size,
+		uint64_t compressed_size, void *state, publisher_error *error),
+	void *state, publisher_error *error);
 /* Locate an exact installed descriptor. Cached header is optional and owned
  * by the caller. Reader handles borrow the source or session until closed.
  */
@@ -302,7 +310,8 @@ publisher_status pl_archive_source_locate(pl_archive_source *source,
 	unsigned char **header, publisher_error *error);
 publisher_status pl_archive_source_reader_open(pl_archive_source *source,
 	const publisher_file_info *info, uint64_t start,
-	pl_archive_reader **out, publisher_error *error);
+	pl_archive_reader **out, publisher_error *error,
+	uint32_t slot = UINT32_MAX);
 publisher_status pl_archive_session_original_reader(pl_archive_session *session,
 	uint32_t slot, uint64_t start, pl_archive_reader **out,
 	publisher_error *error);

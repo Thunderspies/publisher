@@ -51,6 +51,32 @@ Feature: Play a channel from the desktop launcher
     And I damage the installed game and repair the first channel
     Then the original game is restored without starting it
 
+  @windows_registry
+  Scenario Outline: Reuse a PIGG from Sweet Tea's configured folder
+    Given Sweet Tea's configured game folder is <location>
+    When I accept the Sweet Tea migration offer
+    And the selected channel changes before migration can start
+    And I update the channel with the saved migration choice
+    Then the desktop launcher has installed the asset from the PIGG
+    And the launcher no longer offers or uses Sweet Tea migration automatically
+
+    Examples:
+      | location                            |
+      | separate from the new installation  |
+      | shared with the new installation    |
+
+  @windows_registry
+  Scenario: Recheck for Sweet Tea files after dismissing the offer
+    Given Sweet Tea's configured game folder is shared with the new installation
+    When I skip Sweet Tea migration and choose not to be asked again
+    Then the launcher no longer offers or uses Sweet Tea migration automatically
+    And the desktop update cannot use the Sweet Tea PIGG without consent
+    When I manually check and skip without suppressing the Sweet Tea offer
+    Then the launcher offers Sweet Tea migration automatically again
+    When I manually check for Sweet Tea files and accept the offer
+    And I update the channel with the saved migration choice
+    Then the desktop launcher has installed the asset from the PIGG
+
   Scenario: Discard an interrupted channel switch
     Given two desktop launcher channels with playable releases
     When I save the desktop launcher options and update the first channel

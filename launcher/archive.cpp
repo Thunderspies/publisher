@@ -29,6 +29,11 @@ struct archive_view {
 struct pl_archive_source {
 	archive_view view;
 	bool pigg;
+#ifdef PL_PIGGLE_SESSION
+	unsigned char *pigg_rows;
+	uint32_t pigg_count;
+	uint64_t pigg_size;
+#endif
 #ifdef _WIN32
 	SRWLOCK lookup;
 #else
@@ -322,6 +327,36 @@ static publisher_status extract_entry(pg_file *file,
 	return status;
 }
 
+#ifdef PL_PIGGLE_SESSION
+/* Piggle validates PIGG metadata. Cache the common fixed table layout for
+ * reads through the pinned stream, and let Piggle handle other layouts. */
+static void load_pigg_table(pl_archive_source *source)
+{
+	FILE *file = source->view.guard;
+	unsigned char header[16];
+	char observation[256];
+	if (!file || px_observe_file(file, observation, &source->pigg_size,
+	    NULL) != PUBLISHER_OK ||
+	    fread(header, 1, sizeof(header), file) != sizeof(header) ||
+	    pl_hogg_le32(header) != 0x123 || pl_hogg_le16(header + 4) != 2 ||
+	    pl_hogg_le16(header + 6) != 2 || pl_hogg_le16(header + 8) != 16 ||
+	    pl_hogg_le16(header + 10) != 48)
+		return;
+	uint32_t count = pl_hogg_le32(header + 12);
+	uint64_t bytes = (uint64_t)count * 48;
+	if (!bytes || bytes > 32 * 1024 * 1024 ||
+	    sizeof(header) + bytes > source->pigg_size)
+		return;
+	auto *rows = (unsigned char *)malloc((size_t)bytes);
+	if (rows && fread(rows, 1, (size_t)bytes, file) == bytes) {
+		source->pigg_rows = rows;
+		source->pigg_count = count;
+	} else {
+		free(rows);
+	}
+}
+#endif
+
 publisher_status pl_archive_source_open(pl_fs *fs, const char *path,
 	pl_archive_source **out, publisher_error *error, bool pigg)
 {
@@ -333,7 +368,7 @@ publisher_status pl_archive_source_open(pl_fs *fs, const char *path,
 			"Cannot allocate archive source");
 	source->pigg = pigg;
 	publisher_status status = open_view_mode(fs, path, PG_READ, false, NULL,
-		&source->view, error, false, pigg ? PG_PIGG2 : PG_HOGG10);
+		&source->view, error, pigg, pigg ? PG_PIGG2 : PG_HOGG10);
 	if (status == PUBLISHER_OK) {
 #ifdef _WIN32
 		InitializeSRWLock(&source->lookup);
@@ -345,10 +380,19 @@ publisher_status pl_archive_source_open(pl_fs *fs, const char *path,
 		}
 #endif
 	}
-	if (status == PUBLISHER_OK)
+	if (status == PUBLISHER_OK) {
+#ifdef PL_PIGGLE_SESSION
+		if (pigg) {
+#ifndef _WIN32
+			pl_fs_read_stable(fs, path, &source->view.guard, NULL);
+#endif
+			load_pigg_table(source);
+		}
+#endif
 		*out = source;
-	else
+	} else {
 		free(source);
+	}
 	return status;
 }
 
@@ -363,9 +407,30 @@ publisher_status pl_archive_source_close(pl_archive_source **source,
 #ifndef _WIN32
 	pthread_mutex_destroy(&value->lookup);
 #endif
+#ifdef PL_PIGGLE_SESSION
+	free(value->pigg_rows);
+#endif
 	free(value);
 	*source = NULL;
 	return status;
+}
+
+static void source_lock(pl_archive_source *source)
+{
+#ifdef _WIN32
+	AcquireSRWLockExclusive(&source->lookup);
+#else
+	pthread_mutex_lock(&source->lookup);
+#endif
+}
+
+static void source_unlock(pl_archive_source *source)
+{
+#ifdef _WIN32
+	ReleaseSRWLockExclusive(&source->lookup);
+#else
+	pthread_mutex_unlock(&source->lookup);
+#endif
 }
 
 static publisher_status find_source(pl_archive_source *source,
@@ -374,19 +439,11 @@ static publisher_status find_source(pl_archive_source *source,
 	publisher_status status = validate_view(&source->view, error);
 	if (status != PUBLISHER_OK)
 		return status;
-#ifdef _WIN32
-	AcquireSRWLockExclusive(&source->lookup);
-#else
-	pthread_mutex_lock(&source->lookup);
-#endif
+	source_lock(source);
 	pg_error detail = {};
 	pg_status pg = pg_source_find(source->view.source, info->name, out,
 		&detail);
-#ifdef _WIN32
-	ReleaseSRWLockExclusive(&source->lookup);
-#else
-	pthread_mutex_unlock(&source->lookup);
-#endif
+	source_unlock(source);
 	return pg == PG_OK ? PUBLISHER_OK :
 		piggle_error(pg, &detail, "Find archive entry", error);
 }
@@ -1450,10 +1507,12 @@ struct pl_archive_session {
 
 struct pl_archive_reader {
 	pl_archive_session *session;
+	pl_archive_source *stored_source;
 	pg_file *file;
 	pg_reader *reader;
 	uint32_t slot;
 	uint64_t offset;
+	uint64_t remaining;
 	bool pigg;
 };
 
@@ -1473,6 +1532,42 @@ static void session_unlock(pl_archive_session *session)
 #else
 	pthread_mutex_unlock(&session->mutex);
 #endif
+}
+
+publisher_status pl_archive_source_list(pl_archive_source *source,
+	publisher_status (*visit)(const char *name, uint64_t size,
+		uint64_t compressed_size, void *state, publisher_error *error),
+	void *state, publisher_error *error)
+{
+	pg_cursor *cursor = NULL;
+	pg_error detail = {};
+	pg_status pg = pg_source_files(source->view.source, NULL, &cursor,
+		&detail);
+	publisher_status status = pg == PG_OK ? PUBLISHER_OK :
+		piggle_error(pg, &detail, "List legacy archive", error);
+	while (status == PUBLISHER_OK) {
+		pg_file *file = NULL;
+		pg = pg_cursor_next(cursor, &file, &detail);
+		if (pg == PG_END)
+			break;
+		pg_file_info entry = {};
+		if (pg == PG_OK)
+			pg = pg_file_inspect(file, &entry, &detail);
+		if (pg == PG_OK) {
+			uint64_t compressed = entry.encoding == PG_ZLIB ?
+				entry.stored_size : 0;
+			status = visit(entry.canonical_name, entry.logical_size,
+				compressed, state, error);
+		} else {
+			status = piggle_error(pg, &detail,
+				"List legacy archive", error);
+		}
+		status = close_edit_file(&file, status, error);
+	}
+	pg = pg_cursor_close(&cursor, &detail);
+	return status == PUBLISHER_OK && pg != PG_OK ?
+		piggle_error(pg, &detail, "Close legacy archive list", error) :
+		status;
 }
 
 static publisher_status inspect_source(pl_archive_source *source,
@@ -1510,6 +1605,51 @@ static publisher_status inspect_source(pl_archive_source *source,
 	return PUBLISHER_OK;
 }
 
+static bool use_pigg_span(pl_archive_reader *reader,
+	pl_archive_source *source, const publisher_file_info *info,
+	uint32_t slot, uint64_t start)
+{
+	if (slot >= source->pigg_count || start > info->stored_size)
+		return false;
+	const auto *row = source->pigg_rows + (size_t)slot * 48;
+	uint32_t compressed = pl_hogg_le32(row + 44);
+	uint64_t offset = pl_hogg_le32(row + 16);
+	uint64_t payload_start = 40 + (uint64_t)source->pigg_count * 48;
+	bool encoding_matches = info->encoding == PUBLISHER_ZLIB ?
+		compressed && compressed == info->stored_size : !compressed;
+	if (pl_hogg_le32(row) != 0x3456 || !encoding_matches ||
+	    pl_hogg_le32(row + 8) != info->size ||
+	    offset < payload_start || offset > source->pigg_size ||
+	    info->stored_size > source->pigg_size - offset)
+		return false;
+	reader->stored_source = source;
+	reader->offset = offset + start;
+	reader->remaining = info->stored_size - start;
+	return true;
+}
+
+static publisher_status verify_pigg_stored(pl_archive_source *source,
+	pg_file *file, uint32_t slot,
+	const publisher_file_info *info, publisher_error *error)
+{
+	pl_archive_reader reader = {};
+	reader.pigg = true;
+	pg_error detail = {};
+	pg_status pg = use_pigg_span(&reader, source, info, slot, 0) ? PG_OK :
+		pg_reader_open(file, PG_READ_STORED_UNCHECKED,
+			&reader.reader, &detail);
+	if (pg != PG_OK)
+		return piggle_error(pg, &detail, "Read legacy archive", error);
+	bool prefix_ready = false;
+	auto status = px_verify_stored_zlib_reader(pl_archive_reader_read,
+		&reader, info, NULL, NULL, error, NULL, &prefix_ready);
+	pg = pg_reader_close(&reader.reader, &detail);
+	if (status == PUBLISHER_OK && pg != PG_OK)
+		status = piggle_error(pg, &detail,
+			"Close legacy archive reader", error);
+	return status;
+}
+
 publisher_status pl_archive_source_locate(pl_archive_source *source,
 	const publisher_file_info *info, uint32_t *slot,
 	unsigned char **header, publisher_error *error)
@@ -1524,6 +1664,13 @@ publisher_status pl_archive_source_locate(pl_archive_source *source,
 	if (status == PUBLISHER_OK && entry.archive_record >= UINT32_MAX)
 		status = px_fail(error, PUBLISHER_INTEGRITY,
 			"Invalid source archive slot");
+	/* Legacy zlib streams can have equal lengths and different bytes.
+	 * Reject small mismatches before they fragment packed downloads. */
+	if (status == PUBLISHER_OK && source->pigg &&
+	    info->encoding == PUBLISHER_ZLIB &&
+	    info->stored_size <= archive_chunk)
+		status = verify_pigg_stored(source, file,
+			(uint32_t)entry.archive_record, info, error);
 	unsigned char *copy = NULL;
 	bool matching = entry.cached_header_size &&
 		entry.cached_header_size == info->header_size;
@@ -1572,7 +1719,7 @@ publisher_status pl_archive_reader_close(pl_archive_reader **out,
 
 publisher_status pl_archive_source_reader_open(pl_archive_source *source,
 	const publisher_file_info *info, uint64_t start,
-	pl_archive_reader **out, publisher_error *error)
+	pl_archive_reader **out, publisher_error *error, uint32_t slot)
 {
 	*out = NULL;
 	pl_archive_reader *reader = (pl_archive_reader *)calloc(1,
@@ -1582,6 +1729,10 @@ publisher_status pl_archive_source_reader_open(pl_archive_source *source,
 			"Cannot allocate archive reader");
 	pg_file_info entry = {};
 	reader->pigg = source->pigg;
+	if (source->pigg && use_pigg_span(reader, source, info, slot, start)) {
+		*out = reader;
+		return PUBLISHER_OK;
+	}
 	publisher_status status = inspect_source(source, info, &reader->file,
 		&entry, error);
 	pg_error detail = {};
@@ -1634,6 +1785,25 @@ publisher_status pl_archive_reader_read(void *opaque, unsigned char *data,
 {
 	auto *reader = (pl_archive_reader *)opaque;
 	auto *session = reader->session;
+	if (reader->stored_source) {
+		auto *source = reader->stored_source;
+		size_t size = reader->remaining < capacity ?
+			(size_t)reader->remaining : capacity;
+		*bytes = 0;
+		if (!size)
+			return PUBLISHER_OK;
+		FILE *file = source->view.guard;
+		source_lock(source);
+		if (pl_hogg_seek(file, reader->offset, NULL) == PUBLISHER_OK)
+			*bytes = fread(data, 1, size, file);
+		source_unlock(source);
+		if (*bytes != size)
+			return px_fail(error, PUBLISHER_INTEGRITY,
+				"Cannot read the legacy PIGG payload");
+		reader->offset += size;
+		reader->remaining -= size;
+		return PUBLISHER_OK;
+	}
 	pg_error detail = {};
 	pg_status pg;
 	if (session) {

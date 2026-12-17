@@ -75,6 +75,15 @@ struct cached_archive {
 	publisher_error error;
 };
 
+#ifdef PL_PIGGLE_SESSION
+struct pigg_entry {
+	char *name;
+	uint64_t size;
+	uint64_t compressed_size;
+	size_t source;
+};
+#endif
+
 struct install_context {
 	const pl_options *options;
 	pl_fs *install;
@@ -103,8 +112,12 @@ struct install_context {
 	pl_record **objects;
 	pl_packed *packed;
 #ifdef PL_PIGGLE_SESSION
+	pl_fs *legacy_install;
 	pl_archive_source **piggs;
 	size_t pigg_count;
+	pigg_entry *pigg_entries;
+	size_t pigg_entry_count;
+	size_t pigg_entry_capacity;
 #endif
 	cached_archive *archives;
 	size_t archive_count;
@@ -1584,6 +1597,38 @@ static int compare_route_digests(const void *a, const void *b)
 	return strcmp(left->digest, right->digest);
 }
 
+#ifdef PL_PIGGLE_SESSION
+static size_t first_pigg_entry(const install_context *context,
+	const char *name)
+{
+	size_t low = 0, high = context->pigg_entry_count;
+	while (low < high) {
+		size_t middle = low + (high - low) / 2;
+		if (strcmp(context->pigg_entries[middle].name, name) < 0)
+			low = middle + 1;
+		else
+			high = middle;
+	}
+	return low;
+}
+
+static size_t next_pigg_entry(const install_context *context,
+	const publisher_file_info *info, size_t start)
+{
+	for (size_t i = start; i < context->pigg_entry_count; ++i) {
+		const auto &entry = context->pigg_entries[i];
+		if (strcmp(entry.name, info->name))
+			break;
+		bool encoding_matches = info->encoding == PUBLISHER_RAW ||
+			(entry.compressed_size &&
+			 entry.compressed_size == info->stored_size);
+		if (entry.size == info->size && encoding_matches)
+			return i;
+	}
+	return context->pigg_entry_count;
+}
+#endif
+
 /* Candidate selection uses only pinned catalogs and digests known to be
  * absent from the old inventory. The final plan owns reuse and routing.
  */
@@ -1620,6 +1665,12 @@ static void prepare_early_ranges(staging_plan *plan)
 		if (!info->stored_size ||
 		    info->stored_size > PL_STAGED_SPAN_LIMIT)
 			continue;
+#ifdef PL_PIGGLE_SESSION
+		if (context->target.records[i].archive &&
+		    next_pigg_entry(context, info, first_pigg_entry(context,
+			    info->name)) < context->pigg_entry_count)
+			continue;
+#endif
 		size_t index = first_object(context, info->sha256);
 		if (index < context->saved.count) {
 			const auto *saved = publisher_version_info(
@@ -2078,7 +2129,59 @@ static publisher_status locate_session_source(install_context *context,
 	return status;
 }
 
-static publisher_status scan_piggs(install_context *context,
+static publisher_status add_pigg_entry(const char *name, uint64_t size,
+	uint64_t compressed_size, void *state, publisher_error *error)
+{
+	auto *context = (install_context *)state;
+	if (context->pigg_entry_count == context->pigg_entry_capacity) {
+		size_t capacity = context->pigg_entry_capacity;
+		if (capacity > SIZE_MAX / sizeof(pigg_entry) / 2)
+			return plan_memory(error);
+		capacity = capacity ? capacity * 2 : 256;
+		auto *entries = (pigg_entry *)realloc(context->pigg_entries,
+			capacity * sizeof(pigg_entry));
+		if (!entries)
+			return plan_memory(error);
+		context->pigg_entries = entries;
+		context->pigg_entry_capacity = capacity;
+	}
+	char *copy = px_strdup(name);
+	if (!copy)
+		return plan_memory(error);
+	context->pigg_entries[context->pigg_entry_count++] =
+		{copy, size, compressed_size, context->pigg_count};
+	return PUBLISHER_OK;
+}
+
+static publisher_status index_pigg(install_context *context, pl_fs *root,
+	const char *path, publisher_error *error)
+{
+	pl_archive_source *source = NULL;
+	auto status = pl_archive_source_open(root, path, &source, error, true);
+	if (status != PUBLISHER_OK)
+		return status;
+	size_t first = context->pigg_entry_count;
+	status = pl_archive_source_list(source, add_pigg_entry, context, error);
+	if (status == PUBLISHER_OK && context->pigg_entry_count != first) {
+		size_t count = context->pigg_count;
+		auto **sources = count == SIZE_MAX / sizeof(source) ? NULL :
+			(pl_archive_source **)realloc(context->piggs,
+				(count + 1) * sizeof(source));
+		if (sources) {
+			sources[count] = source;
+			context->piggs = sources;
+			++context->pigg_count;
+			return PUBLISHER_OK;
+		}
+		status = plan_memory(error);
+	}
+	while (context->pigg_entry_count > first)
+		free(context->pigg_entries[--context->pigg_entry_count].name);
+	pl_archive_source_close(&source, NULL);
+	return status;
+}
+
+static publisher_status scan_piggs(install_context *context, pl_fs *root,
 	const char *directory, publisher_error *error)
 {
 	const auto *options = context->options;
@@ -2088,10 +2191,11 @@ static publisher_status scan_piggs(install_context *context,
 		return status;
 	struct scan_state {
 		install_context *context;
+		pl_fs *root;
 		const char *directory;
 		publisher_error *error;
 		publisher_status status;
-	} scan = {context, directory, error, PUBLISHER_OK};
+	} scan = {context, root, directory, error, PUBLISHER_OK};
 	auto visit = [](const char *name, int kind, void *data) -> int {
 		auto *scan = (scan_state *)data;
 		if (!*scan->directory &&
@@ -2110,29 +2214,11 @@ static publisher_status scan_piggs(install_context *context,
 		}
 		auto *context = scan->context;
 		if (kind == 2)
-			scan->status = scan_piggs(context, path, scan->error);
+			scan->status = scan_piggs(context, scan->root, path,
+				scan->error);
 		else {
-			pl_archive_source *source = NULL;
-			auto status = pl_archive_source_open(context->install,
-				path, &source, scan->error, true);
-			if (status == PUBLISHER_OK) {
-				size_t count = context->pigg_count;
-				auto **sources = count == SIZE_MAX /
-					sizeof(source) ? NULL :
-					(pl_archive_source **)realloc(
-						context->piggs,
-						(count + 1) * sizeof(source));
-				if (sources) {
-					sources[count] = source;
-					context->piggs = sources;
-					++context->pigg_count;
-				} else {
-					pl_archive_source_close(&source, NULL);
-					status = px_fail(scan->error,
-						PUBLISHER_MEMORY,
-						"Cannot allocate PIGG sources");
-				}
-			}
+			auto status = index_pigg(context, scan->root, path,
+				scan->error);
 			if (status == PUBLISHER_MEMORY)
 				scan->status = status;
 			else
@@ -2142,7 +2228,7 @@ static publisher_status scan_piggs(install_context *context,
 		return scan->status == PUBLISHER_OK;
 	};
 	publisher_error listed = {};
-	status = pl_fs_list(context->install, directory, visit, &scan, &listed);
+	status = pl_fs_list(root, directory, visit, &scan, &listed);
 	if (scan.status != PUBLISHER_OK)
 		return scan.status;
 	if (status == PUBLISHER_MEMORY && error)
@@ -2151,11 +2237,64 @@ static publisher_status scan_piggs(install_context *context,
 	return status == PUBLISHER_MEMORY ? status : PUBLISHER_OK;
 }
 
+static int compare_pigg_entries(const void *left, const void *right)
+{
+	const auto *a = (const pigg_entry *)left;
+	const auto *b = (const pigg_entry *)right;
+	int order = strcmp(a->name, b->name);
+	if (order)
+		return order;
+	return (a->source > b->source) - (a->source < b->source);
+}
+
+static publisher_status discover_piggs(install_context *context,
+	publisher_error *error)
+{
+	/* Archive indexes live for one install, so removed donors disappear
+	 * from the next plan. Use one scan for aliases of the selected root. */
+	const char *path = context->options->legacy_install;
+	auto **legacy = &context->legacy_install;
+	if (path && *path) {
+		publisher_error ignored = {};
+		auto status = pl_fs_open_install(path, 0, legacy, &ignored);
+		if (status == PUBLISHER_MEMORY) {
+			if (error)
+				*error = ignored;
+			return status;
+		}
+		if (status == PUBLISHER_OK &&
+		    !context->options->skip_install_piggs) {
+			char donor[128], install[128];
+			if (pl_fs_identity(*legacy, donor, NULL) !=
+			    PUBLISHER_OK || pl_fs_identity(context->install,
+			    install, NULL) != PUBLISHER_OK ||
+			    !strcmp(donor, install))
+				pl_fs_close(legacy);
+		}
+	}
+	if (*legacy) {
+		auto status = scan_piggs(context, *legacy, "", error);
+		if (status != PUBLISHER_OK)
+			return status;
+	}
+	auto status = context->options->skip_install_piggs ? PUBLISHER_OK :
+		scan_piggs(context, context->install, "", error);
+	if (status == PUBLISHER_OK && context->pigg_entry_count > 1)
+		qsort(context->pigg_entries, context->pigg_entry_count,
+			sizeof(*context->pigg_entries), compare_pigg_entries);
+	return status;
+}
+
 static publisher_status locate_pigg(install_context *context,
 	planned_entry *entry, publisher_error *error)
 {
-	for (size_t i = entry->pigg_index; i < context->pigg_count; ++i) {
-		auto *source = context->piggs[i];
+	const auto *info = entry->file->info;
+	size_t start = entry->pigg_index ? entry->pigg_index :
+		first_pigg_entry(context, info->name);
+	for (size_t i = next_pigg_entry(context, info, start);
+	     i < context->pigg_entry_count;
+	     i = next_pigg_entry(context, info, i + 1)) {
+		auto *source = context->piggs[context->pigg_entries[i].source];
 		auto status = pl_archive_source_locate(source,
 			entry->file->info, &entry->local_slot,
 			&entry->local_header, error);
@@ -2467,7 +2606,8 @@ static publisher_status stage_session_entry(planned_destination *job,
 			if (entry->pigg_index)
 				status = pl_archive_source_reader_open(
 					entry->local_archive, file->info,
-					job->partial, &local_archive, error);
+					job->partial, &local_archive, error,
+					entry->local_slot);
 			else
 				status = open_local_session_reader(job, entry,
 					&local_archive, error);
@@ -4759,16 +4899,16 @@ static publisher_status stage_destinations(install_context *context,
 #ifdef PL_PIGGLE_SESSION
 	for (size_t i = 0; status == PUBLISHER_OK && i < context->count; ++i) {
 		const auto *dest = &context->destinations[i];
-		if (dest->archive && dest->count &&
+		if ((!context->options->skip_install_piggs ||
+		     context->options->legacy_install) &&
+		    dest->archive && dest->count &&
 		    dest->checkpoint.phase < PL_TXN_READY) {
-			status = scan_piggs(context, "", error);
+			status = discover_piggs(context, error);
 			break;
 		}
 	}
-	if (status == PUBLISHER_OK && !context->pigg_count)
-#else
-	if (status == PUBLISHER_OK)
 #endif
+	if (status == PUBLISHER_OK)
 		prepare_early_ranges(&plan);
 	if (plan.early) {
 		status = prune_staging(context, error);
@@ -4913,6 +5053,17 @@ static publisher_status stage_destinations(install_context *context,
 			status = synced;
 	}
 	free_stage_plan(&plan);
+#ifdef PL_PIGGLE_SESSION
+	/* Release donor read handles before publishing destinations. A PIGG
+	 * in the destination tree can itself be replaced by the release. */
+	for (size_t i = 0; i < context->pigg_count; ++i)
+		pl_archive_source_close(&context->piggs[i], NULL);
+	free(context->piggs);
+	for (size_t i = 0; i < context->pigg_entry_count; ++i)
+		free(context->pigg_entries[i].name);
+	free(context->pigg_entries);
+	pl_fs_close(&context->legacy_install);
+#endif
 	status = close_saved_archives(context, status, error);
 	if (status == PUBLISHER_OK)
 		report_install_work(context, context->work_completed + 1);
@@ -5856,11 +6007,6 @@ static void context_free(install_context *context)
 	free(context->destinations);
 	free(context->index);
 	free(context->objects);
-#ifdef PL_PIGGLE_SESSION
-	for (size_t i = 0; i < context->pigg_count; ++i)
-		pl_archive_source_close(&context->piggs[i], NULL);
-	free(context->piggs);
-#endif
 	pl_inventory_free(&context->target);
 	pl_inventory_free(&context->saved);
 	publisher_buffer_free(&context->cached_manifest);

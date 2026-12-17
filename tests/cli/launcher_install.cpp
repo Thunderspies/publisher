@@ -3595,6 +3595,80 @@ TEST_F(LauncherInstall, UpdatesAndRepairsFromNestedPigg)
 	verify_archive(hogg, {0});
 	EXPECT_EQ(publisher_test::read(pigg), original);
 }
+
+TEST_F(LauncherInstall, UsesExternalPiggAndFallsBackAfterRemoval)
+{
+	const char *name = "data/old.bin";
+	const char *hogg = "piggs/assets.hogg";
+	const auto legacy = temporary.path / "old install";
+	const auto pigg = legacy / "piggs" / "base.pigg";
+	const auto legacy_path = legacy.u8string();
+	const std::string logical = "legacy asset " + std::string(4096, 'a');
+	const auto version = capture(name, logical, PUBLISHER_ASSET);
+	const auto *info = publisher_version_info(versions.back());
+	ASSERT_EQ(info->encoding, PUBLISHER_ZLIB);
+	ASSERT_NO_FATAL_FAILURE(write_pigg(pigg, name, logical));
+	publish("first", {{nullptr, version.c_str(), PUBLISHER_ASSET, hogg}});
+	const auto object = repository / "objects" / info->sha256;
+	const auto parked = temporary.path / "parked";
+	fs::rename(object, parked);
+	options.legacy_install = legacy_path.c_str();
+	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_OK)
+		<< error.message;
+	verify_archive(hogg, {0});
+	EXPECT_TRUE(fs::is_regular_file(pigg));
+	EXPECT_FALSE(fs::exists(legacy / pl_private_directory));
+
+	const auto backup = install / "legacy piggs" / "base.pigg";
+	fs::create_directory(backup.parent_path());
+	ASSERT_TRUE(fs::copy_file(pigg, backup));
+	auto damaged = publisher_test::read(pigg);
+	ASSERT_FALSE(damaged.empty());
+	damaged.back() ^= 1;
+	publisher_test::write(pigg, damaged);
+	options.repair = true;
+	ASSERT_TRUE(fs::remove(install / hogg));
+	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_OK)
+		<< error.message;
+	verify_archive(hogg, {0});
+
+	const char *donor_path = "legacy piggs/base.pigg";
+	const auto donor = capture(donor_path, publisher_test::read(backup));
+	ASSERT_TRUE(fs::remove(backup));
+	publish("managed-donor", {
+		{nullptr, version.c_str(), PUBLISHER_ASSET, hogg},
+		{nullptr, donor.c_str(), PUBLISHER_LOOSE}});
+	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_OK)
+		<< error.message;
+	const auto same_root = (install / ".").u8string();
+	fs::remove_all(legacy);
+	ASSERT_TRUE(fs::remove(install / hogg));
+	const auto replacement = capture(donor_path, "new file");
+	publish("same-root", {
+		{nullptr, version.c_str(), PUBLISHER_ASSET, hogg},
+		{nullptr, replacement.c_str(), PUBLISHER_LOOSE}});
+	options.legacy_install = same_root.c_str();
+	int scans = 0;
+	options.state = &scans;
+	options.progress = [](const publisher_progress *event, void *state) {
+		if (!strcmp(event->phase, "legacy") && !*event->path)
+			++*(int *)state;
+		return 1;
+	};
+	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_OK)
+		<< error.message;
+	EXPECT_EQ(scans, 1);
+	verify_archive(hogg, {0});
+	EXPECT_EQ(publisher_test::read(backup), "new file");
+
+	fs::remove_all(install / "legacy piggs");
+	ASSERT_TRUE(fs::remove(install / hogg));
+	fs::rename(parked, object);
+	options.legacy_install = legacy_path.c_str();
+	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_OK)
+		<< error.message;
+	verify_archive(hogg, {0});
+}
 #endif
 
 TEST_F(LauncherInstall, PackedProviderResolvesExactVersionsAndRanges)
