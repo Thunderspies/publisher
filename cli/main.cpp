@@ -404,7 +404,7 @@ static inline int parse_argument(int *index, int argc, char **argv, options *o)
 		return -1;
 	}
 	if (!strcmp(argument, "--version")) {
-		puts("publisher 0.1.0");
+		puts("publisher " PUBLISHER_CLI_VERSION);
 		return -1;
 	}
 	if (!strcmp(argument, "--json")) {

@@ -1,5 +1,7 @@
 add_executable(publisher_cli main.cpp progress.cpp pack.cpp)
 target_link_libraries(publisher_cli PRIVATE publisher_static yyjson)
+target_compile_definitions(publisher_cli PRIVATE
+	PUBLISHER_CLI_VERSION="${PROJECT_VERSION}")
 if(UNIX)
 	target_compile_definitions(publisher_cli PRIVATE _FILE_OFFSET_BITS=64)
 endif()
