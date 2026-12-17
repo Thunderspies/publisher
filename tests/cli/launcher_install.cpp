@@ -2226,6 +2226,103 @@ TEST_F(LauncherInstall, RejectsUnmanagedDestinationWithoutOverwrite)
 	EXPECT_FALSE(fs::exists(sidecar() / "transaction"));
 }
 
+TEST_F(LauncherInstall, MigrationRequiresConsentForThisFolderAndGameFiles)
+{
+	const auto cg = capture("cg.dll", "current DLL");
+	publish("game", {{nullptr, cg.c_str(), PUBLISHER_LOOSE}});
+	publisher_test::write(install / "cg.dll", "old DLL");
+	options.legacy_install = options.install;
+	EXPECT_EQ(pl_install(&options, &result, &error), PUBLISHER_CONFLICT);
+	options.adopt_legacy = true;
+	auto separate = temporary.path.u8string();
+	options.legacy_install = separate.c_str();
+	EXPECT_EQ(pl_install(&options, &result, &error), PUBLISHER_CONFLICT);
+
+	const auto other = capture("notes.txt", "unwanted replacement");
+	publish("other", {{nullptr, other.c_str(), PUBLISHER_LOOSE}});
+	publisher_test::write(install / "notes.txt", "my notes");
+	options.legacy_install = options.install;
+	EXPECT_EQ(pl_install(&options, &result, &error), PUBLISHER_CONFLICT);
+	EXPECT_EQ(publisher_test::read(install / "notes.txt"), "my notes");
+	EXPECT_EQ(publisher_test::read(install / "cg.dll"), "old DLL");
+	EXPECT_FALSE(fs::exists(sidecar() / "transaction"));
+	EXPECT_FALSE(fs::exists(sidecar() / "sweet-tea"));
+}
+
+TEST_F(LauncherInstall, MigrationKeepsOriginalsUntilReadyAndResumesMoves)
+{
+	const auto cg = capture("cg.dll", "new DLL");
+	const auto ini = capture("version.ini", "same version");
+	const auto *info = publisher_version_info(versions.back());
+	publish("first", {{nullptr, cg.c_str(), PUBLISHER_LOOSE},
+		{nullptr, ini.c_str(), PUBLISHER_LOOSE}});
+	const auto alias = (install / ".").u8string();
+	options.legacy_install = alias.c_str();
+	options.adopt_legacy = true;
+	options.skip_install_piggs = true;
+	const auto backup = sidecar() / "sweet-tea";
+	publisher_test::write(install / "cg.dll", "old DLL");
+	publisher_test::write(install / "version.ini", "same version");
+	publisher_test::write(install / "Thunderspy.exe", "older client");
+	publisher_test::write(install / "piggs/base.PIGG", "old archive");
+	publisher_test::write(install / "piggs/notes.txt", "my notes");
+	/* Exact matches must be adopted without a download. */
+	ASSERT_TRUE(fs::remove(repository / "objects" / info->sha256));
+	const auto object = repository / "objects" /
+		publisher_version_info(versions.front())->sha256;
+	const auto missing = temporary.path / "parked";
+	fs::rename(object, missing);
+	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_NOT_FOUND)
+		<< error.message;
+	expect_pending("first", false);
+	ASSERT_EQ(pl_discard_pending(&options, &error), PUBLISHER_OK);
+	EXPECT_FALSE(fs::exists(backup));
+	EXPECT_EQ(publisher_test::read(install / "cg.dll"), "old DLL");
+	EXPECT_TRUE(fs::exists(install / "piggs/base.PIGG"));
+	fs::rename(missing, object);
+
+	/* Interrupt once during backup, then again between the last
+	 * backup and the publication of the new DLL. */
+	InstallInterruption stop{"migrate", "piggs/base.PIGG"};
+	options.progress = interrupt_install;
+	options.state = &stop;
+	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_CANCELLED)
+		<< error.message;
+	expect_pending("first", true);
+	EXPECT_EQ(publisher_test::read(backup / "cg.dll"), "old DLL");
+	EXPECT_FALSE(fs::exists(install / "cg.dll"));
+	EXPECT_TRUE(fs::exists(install / "piggs/base.PIGG"));
+	options.legacy_install = nullptr;
+	options.adopt_legacy = false;
+	stop = {"install", "cg.dll"};
+	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_CANCELLED)
+		<< error.message;
+	EXPECT_FALSE(fs::exists(install / "piggs/base.PIGG"));
+	EXPECT_EQ(publisher_test::read(backup / "piggs/base.PIGG"),
+		"old archive");
+	options.progress = nullptr;
+	options.state = nullptr;
+	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_OK)
+		<< error.message;
+	EXPECT_EQ(publisher_test::read(install / "cg.dll"), "new DLL");
+	EXPECT_EQ(publisher_test::read(install / "version.ini"),
+		"same version");
+	EXPECT_FALSE(fs::exists(backup / "version.ini"));
+	EXPECT_EQ(publisher_test::read(install / "piggs/notes.txt"),
+		"my notes");
+
+	const auto game = capture("thunderspy.exe", "new client");
+	publish("second", {{nullptr, game.c_str(), PUBLISHER_LOOSE}});
+	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_OK)
+		<< error.message;
+	EXPECT_EQ(publisher_test::read(install / "thunderspy.exe"),
+		"new client");
+	EXPECT_EQ(publisher_test::read(backup / "Thunderspy.exe"),
+		"older client");
+	EXPECT_FALSE(fs::exists(install / "version.ini"));
+	EXPECT_FALSE(fs::exists(install / "cg.dll"));
+}
+
 TEST_F(LauncherInstall, IdentifiesPendingReleaseWithMissingVersions)
 {
 	publish("empty", {});

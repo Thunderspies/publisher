@@ -42,6 +42,8 @@ struct pl_options {
 	/* Optional read-only root for legacy PIGG donors. */
 	const char *legacy_install = NULL;
 	bool skip_install_piggs = false;
+	/* Explicit permission to migrate the initial install in place. */
+	bool adopt_legacy = false;
 };
 
 publisher_status pl_select_channel_cache(pl_options *options,

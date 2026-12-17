@@ -14,7 +14,9 @@ enum pl_transaction_kind : uint32_t {
 	PL_TXN_CREATE_DIRECTORY,
 	PL_TXN_KEEP,
 	/* A READY relocation names the obsolete installed source in staged. */
-	PL_TXN_RELOCATE
+	PL_TXN_RELOCATE,
+	/* Move a legacy file to its private backup during activation. */
+	PL_TXN_MIGRATE
 };
 
 enum pl_transaction_phase : uint32_t {

@@ -45,10 +45,8 @@ launcher_command launcher_menu(publisher_gui_renderer *render, float row,
 		{controls.cached ? "Switch" : "Update", LAUNCHER_UPDATE,
 			controls.update},
 		{"Repair installation", LAUNCHER_REPAIR, controls.repair},
-#ifdef _WIN32
 		{"Check for Sweet Tea files...", LAUNCHER_MIGRATE,
 			controls.migrate},
-#endif
 		{"Discard pending update...", LAUNCHER_DISCARD,
 			controls.discard}
 	};

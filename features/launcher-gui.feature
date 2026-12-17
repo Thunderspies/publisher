@@ -52,22 +52,36 @@ Feature: Play a channel from the desktop launcher
     Then the original game is restored without starting it
 
   @windows_registry
-  Scenario Outline: Reuse a PIGG from Sweet Tea's configured folder
-    Given Sweet Tea's configured game folder is <location>
+  Scenario Outline: Migrate Sweet Tea files once when installing a channel
+    Given Sweet Tea uses <location> with <setting> in the registry
+    And the Sweet Tea folder contains old game files and a screenshot
     When I accept the Sweet Tea migration offer
     And the selected channel changes before migration can start
     And I update the channel with the saved migration choice
     Then the desktop launcher has installed the asset from the PIGG
+    And the launcher has installed the new DLL and preserved the originals
     And the launcher no longer offers or uses Sweet Tea migration automatically
+    When I update the same desktop launcher channel
+    Then the launcher has installed the new DLL and preserved the originals
 
     Examples:
-      | location                            |
-      | separate from the new installation  |
-      | shared with the new installation    |
+      | location            | setting  |
+      | a separate folder   | datadir  |
+      | a separate folder   | oldDir   |
+      | the selected folder | datadir  |
+      | the selected folder | no path  |
+
+  @windows_registry
+  Scenario: Decline migration when old game files would be replaced
+    Given Sweet Tea uses the selected folder with datadir in the registry
+    And the Sweet Tea folder contains old game files and a screenshot
+    When I skip Sweet Tea migration and choose not to be asked again
+    Then the launcher no longer offers or uses Sweet Tea migration automatically
+    And the desktop update refuses to replace the old game files
 
   @windows_registry
   Scenario: Recheck for Sweet Tea files after dismissing the offer
-    Given Sweet Tea's configured game folder is shared with the new installation
+    Given Sweet Tea uses the selected folder with datadir in the registry
     When I skip Sweet Tea migration and choose not to be asked again
     Then the launcher no longer offers or uses Sweet Tea migration automatically
     And the desktop update cannot use the Sweet Tea PIGG without consent

@@ -3,19 +3,34 @@
 #include "../launcher/catalog.h"
 #include "../src/internal.h"
 #include <stdlib.h>
+#include <SDL3/SDL_stdinc.h>
 #ifdef _WIN32
 #include <windows.h>
+#include <shlobj.h>
 
-static bool path_separator(wchar_t c)
+static char *legacy_drive_path(const wchar_t *path)
 {
-	return c == L'\\' || c == L'/';
+	if (!*path || path[1] != L':' || (path[2] != L'\\' && path[2] != L'/'))
+		return nullptr;
+	const DWORD flags = WC_ERR_INVALID_CHARS;
+	int size = WideCharToMultiByte(CP_UTF8, flags, path, -1, nullptr, 0,
+		nullptr, nullptr);
+	if (size <= 0 || size > LAUNCHER_SETTING_CAPACITY)
+		return nullptr;
+	char *utf8 = (char *)malloc((size_t)size);
+	if (utf8 && !WideCharToMultiByte(CP_UTF8, flags, path, -1, utf8, size,
+	    nullptr, nullptr)) {
+		free(utf8);
+		return nullptr;
+	}
+	return utf8;
 }
 
-static char *legacy_install_path()
+static char *legacy_install_path(const wchar_t *value)
 {
 	const wchar_t key[] = L"Software\\Thunderspy Gaming\\Sweet Tea";
 	DWORD bytes = 0;
-	LONG read = RegGetValueW(HKEY_CURRENT_USER, key, L"datadir",
+	LONG read = RegGetValueW(HKEY_CURRENT_USER, key, value,
 		RRF_RT_REG_SZ, nullptr, nullptr, &bytes);
 	if (read != ERROR_SUCCESS || bytes < sizeof(wchar_t) ||
 	    bytes > 32768 * sizeof(wchar_t) || bytes % sizeof(wchar_t))
@@ -24,54 +39,130 @@ static char *legacy_install_path()
 		sizeof(wchar_t));
 	if (!path)
 		return nullptr;
-	read = RegGetValueW(HKEY_CURRENT_USER, key, L"datadir",
+	read = RegGetValueW(HKEY_CURRENT_USER, key, value,
 		RRF_RT_REG_SZ, nullptr, path, &bytes);
 	char *utf8 = nullptr;
-	if (read == ERROR_SUCCESS) {
-		size_t length = wcslen(path);
-		bool drive = length >= 3 && path[1] == L':' &&
-			path_separator(path[2]);
-		bool unc = length >= 3 && path_separator(path[0]) &&
-			path_separator(path[1]);
-		if ((drive || unc) && (length + 1) * sizeof(*path) == bytes) {
-			const DWORD conversion = WC_ERR_INVALID_CHARS;
-			int size = WideCharToMultiByte(CP_UTF8, conversion,
-				path, -1, nullptr, 0, nullptr, nullptr);
-			if (size > 0)
-				utf8 = (char *)malloc((size_t)size);
-			if (utf8 && !WideCharToMultiByte(CP_UTF8, conversion,
-			    path, -1, utf8, size, nullptr, nullptr)) {
-				free(utf8);
-				utf8 = nullptr;
-			}
-		}
-	}
+	if (read == ERROR_SUCCESS &&
+	    (wcslen(path) + 1) * sizeof(*path) == bytes)
+		utf8 = legacy_drive_path(path);
 	free(path);
 	return utf8;
 }
-#endif
 
-static char *find_legacy_install()
+static char *legacy_default_path()
 {
-#ifdef _WIN32
-	char *path = legacy_install_path();
-	pl_fs *directory = nullptr;
-	if (path && pl_fs_open_install(path, 0, &directory, nullptr) ==
-	    PUBLISHER_OK) {
-		pl_fs_close(&directory);
-		return path;
-	}
-	free(path);
-#endif
-	return nullptr;
+	/* Qt DataLocation when the player never saved a custom datadir. */
+	wchar_t *folder = nullptr;
+	HRESULT result = SHGetKnownFolderPath(FOLDERID_LocalAppData, 0,
+		nullptr, &folder);
+	char *base = SUCCEEDED(result) ? legacy_drive_path(folder) : nullptr;
+	CoTaskMemFree(folder);
+	char *path = base ? px_join(base, "Thunderspy Gaming/Sweet Tea") :
+		nullptr;
+	free(base);
+	return path;
 }
 
+#endif
+
+static bool has_legacy_files(pl_fs *directory, bool configured)
+{
+	bool found = false;
+	auto visit = [](const char *name, int kind, void *state) -> int {
+		const char *ext = strrchr(name, '.');
+		if (kind != 1 || !ext || SDL_strcasecmp(ext, ".pigg"))
+			return 1;
+		*(bool *)state = true;
+		return 0;
+	};
+	pl_fs_list(directory, "piggs", visit, &found, nullptr);
+	if (found || !configured)
+		return found;
+	/* A partial download may have loose files only. */
+	int kind = 0;
+	char *path = px_join(pl_fs_path(directory), pl_private_directory);
+	pl_fs *private_fs = nullptr;
+	if (path)
+		pl_fs_open_sidecar(path, 0, &private_fs, nullptr);
+	free(path);
+	if (private_fs) {
+		pl_fs_close(&private_fs);
+		return false;
+	}
+	const char *names[] = {"cg.dll", "cgGL.dll", "Thunderspy.exe",
+		"Thunderspy.glsl.exe", "Rebirth.exe"};
+	for (const char *name : names) {
+		if (pl_fs_stat(directory, name, &kind, nullptr, nullptr) ==
+		    PUBLISHER_OK && kind == 1)
+			return true;
+	}
+	return false;
+}
+
+static char *legacy_candidate(const char *path, bool configured)
+{
+	pl_fs *directory = nullptr;
+	if (!path || !*path || pl_fs_open_install(path, 0, &directory,
+	    nullptr) != PUBLISHER_OK)
+		return nullptr;
+	const char *root = pl_fs_path(directory);
+	size_t length = strlen(root);
+	char *source = nullptr;
+	if (length > 3 && length < LAUNCHER_SETTING_CAPACITY &&
+	    has_legacy_files(directory, configured))
+		source = px_strdup(root);
+	pl_fs_close(&directory);
+	return source;
+}
+
+static char *find_legacy_install(const char *install)
+{
+	char *source = legacy_candidate(install, false);
+	if (source)
+		return source;
+#ifdef _WIN32
+	const wchar_t *settings[] = {L"datadir", L"oldDir"};
+	for (const wchar_t *value : settings) {
+		char *path = legacy_install_path(value);
+		source = legacy_candidate(path, true);
+		free(path);
+		if (source)
+			return source;
+	}
+	char *path = legacy_default_path();
+	source = legacy_candidate(path, false);
+	free(path);
+	return source;
+#else
+	return nullptr;
+#endif
+}
+
+bool launcher_same_install(const char *source, const char *install)
+{
+	pl_fs *a = nullptr, *b = nullptr;
+	char first[128], second[128];
+	bool same = source && *source && install && *install &&
+		pl_fs_open_install(source, 0, &a, nullptr) == PUBLISHER_OK &&
+		pl_fs_open_install(install, 0, &b, nullptr) == PUBLISHER_OK &&
+		pl_fs_identity(a, first, nullptr) == PUBLISHER_OK &&
+		pl_fs_identity(b, second, nullptr) == PUBLISHER_OK &&
+		!strcmp(first, second);
+	pl_fs_close(&a);
+	pl_fs_close(&b);
+	return same;
+}
+
+/* Permission to borrow files never grants permission to move them. */
+static const char in_place_prefix[] = "in-place\n";
+
 static publisher_status read_legacy_migration(const char *path,
-	char **source, publisher_error *error)
+	char **source, bool *in_place, publisher_error *error)
 {
 	*source = nullptr;
 	publisher_buffer *bytes = nullptr;
-	auto status = px_read_file(path, LAUNCHER_SETTING_CAPACITY - 1,
+	auto status = px_read_file(path,
+		LAUNCHER_SETTING_CAPACITY + sizeof(in_place_prefix),
 		nullptr, nullptr, &bytes, error);
 	if (status == PUBLISHER_NOT_FOUND) {
 		px_clear(error);
@@ -80,7 +171,14 @@ static publisher_status read_legacy_migration(const char *path,
 	if (status == PUBLISHER_OK) {
 		const char *data = (const char *)publisher_buffer_data(bytes);
 		size_t size = publisher_buffer_size(bytes);
-		if ((size && memchr(data, '\0', size)) ||
+		size_t prefix = sizeof(in_place_prefix) - 1;
+		if (size > prefix && !memcmp(data, in_place_prefix, prefix)) {
+			*in_place = true;
+			data += prefix;
+			size -= prefix;
+		}
+		if (size >= LAUNCHER_SETTING_CAPACITY ||
+		    (size && memchr(data, '\0', size)) ||
 		    px_utf8_prefix(data, size) != size) {
 			status = px_fail(error, PUBLISHER_INTEGRITY,
 				"Invalid Sweet Tea migration preference.");
@@ -98,33 +196,51 @@ static publisher_status read_legacy_migration(const char *path,
 }
 
 publisher_status launcher_check_legacy_migration(const char *path, bool manual,
-	char **source, bool *prompt, publisher_error *error)
+	char **source, bool *prompt, publisher_error *error,
+	const char *install, bool *in_place)
 {
 	*source = nullptr;
 	*prompt = false;
+	*in_place = false;
 	px_clear(error);
 	if (!path)
 		return PUBLISHER_OK;
 	if (!manual) {
-		auto status = read_legacy_migration(path, source, error);
+		auto status = read_legacy_migration(path, source, in_place,
+			error);
 		if (status != PUBLISHER_OK)
 			return status;
 		if (*source) {
 			if (!**source) {
 				free(*source);
 				*source = nullptr;
+			} else {
+				bool same = launcher_same_install(*source,
+					install);
+				*prompt = same && !*in_place;
+				*in_place = same;
 			}
 			return PUBLISHER_OK;
 		}
 	}
-	*source = find_legacy_install();
+	*source = find_legacy_install(install);
 	*prompt = *source != nullptr;
+	*in_place = launcher_same_install(*source, install);
 	return PUBLISHER_OK;
 }
 
 publisher_status launcher_save_legacy_migration(const char *path,
-	const char *source, publisher_error *error)
+	const char *source, publisher_error *error, bool in_place)
 {
+	if (source && *source && in_place) {
+		char saved[LAUNCHER_SETTING_CAPACITY + sizeof(in_place_prefix)];
+		int size = snprintf(saved, sizeof(saved), "%s%s",
+			in_place_prefix, source);
+		if (size < 0 || (size_t)size >= sizeof(saved))
+			return px_fail(error, PUBLISHER_INVALID,
+				"Sweet Tea path is too long");
+		return px_write(path, saved, size, 1, nullptr, nullptr, error);
+	}
 	if (source)
 		return px_write(path, source, strlen(source), 1, nullptr,
 			nullptr, error);
@@ -251,11 +367,11 @@ publisher_status launcher_update_channel(const launcher_settings *settings,
 		}
 	}
 	if (status == PUBLISHER_OK) {
-#ifdef _WIN32
 		options.skip_install_piggs = true;
-#endif
-		if (migration)
+		if (migration && migration->source) {
 			options.legacy_install = migration->source;
+			options.adopt_legacy = migration->in_place;
+		}
 		pl_result result = {};
 		status = pl_update(&options, alias, display_name, &result,
 			error, play);

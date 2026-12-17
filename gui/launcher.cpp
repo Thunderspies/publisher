@@ -44,6 +44,7 @@ struct install_work {
 	char *alias;
 	char *display_name;
 	char *legacy_install;
+	bool in_place;
 	const char *migration_preferences;
 	bool cached;
 	bool used_cache;
@@ -80,6 +81,7 @@ struct migration_prompt {
 	launcher_command action;
 	char channel[65];
 	int dont_ask;
+	bool in_place;
 	bool dismiss;
 };
 
@@ -90,6 +92,7 @@ struct launcher_window {
 	char *preferences;
 	char *migration_preferences;
 	migration_prompt migration;
+	bool suggested_install;
 	char *about_path;
 	bool about;
 	bool dismiss_about;
@@ -261,7 +264,8 @@ static int SDLCALL use_installation(void *state)
 	launcher_task *task = &work->task;
 	if (work->kind == INSTALL_UPDATE || work->kind == INSTALL_REPAIR) {
 		const launcher_legacy_migration migration = {
-			work->migration_preferences, work->legacy_install};
+			work->migration_preferences, work->legacy_install,
+			work->in_place};
 		launcher_update_channel(work->settings, work->alias,
 			work->source, work->display_name, keep_working, task,
 			&task->error, work->cached, &work->used_cache,
@@ -582,7 +586,7 @@ static void poll_workers(launcher_window *app)
 }
 
 static void start_install(launcher_window *app, install_task kind, size_t row,
-	char *legacy_install = nullptr)
+	char *legacy_install = nullptr, bool in_place = false)
 {
 	install_work *work = &app->install;
 	app->install_error = {};
@@ -594,6 +598,7 @@ static void start_install(launcher_window *app, install_task kind, size_t row,
 	work->settings = &app->settings;
 	work->expected = &app->installed;
 	work->legacy_install = legacy_install;
+	work->in_place = in_place;
 	work->migration_preferences = app->migration_preferences;
 	if (kind == INSTALL_UPDATE || kind == INSTALL_REPAIR) {
 		const pl_index_entry *entry = &app->catalog.index.channels[row];
@@ -624,14 +629,16 @@ static void check_legacy_migration(launcher_window *app,
 {
 	bool manual = action == LAUNCHER_MIGRATE;
 	char *source = nullptr;
-	bool prompt = false;
+	bool prompt = false, in_place = false;
 	if (launcher_check_legacy_migration(app->migration_preferences, manual,
-	    &source, &prompt, &app->install_error) != PUBLISHER_OK)
+	    &source, &prompt, &app->install_error,
+	    app->settings.install_path, &in_place) != PUBLISHER_OK)
 		return;
 	if (prompt) {
 		app->migration.source = source;
 		app->migration.action = action;
 		app->migration.dont_ask = 1;
+		app->migration.in_place = in_place;
 		if (!manual)
 			SDL_strlcpy(app->migration.channel,
 				app->catalog.index.channels[row].name,
@@ -646,17 +653,29 @@ static void check_legacy_migration(launcher_window *app,
 		return;
 	}
 	start_install(app, action == LAUNCHER_REPAIR ?
-		INSTALL_REPAIR : INSTALL_UPDATE, row, source);
+		INSTALL_REPAIR : INSTALL_UPDATE, row, source, in_place);
 }
 
 static void answer_legacy_migration(launcher_window *app, bool reuse)
 {
 	auto prompt = app->migration;
 	app->migration = {};
+	if (prompt.in_place && !reuse) {
+		free(prompt.source);
+		return;
+	}
+	if (reuse && app->suggested_install) {
+		if (launcher_settings_save(app->preferences, &app->settings,
+		    &app->install_error) != PUBLISHER_OK) {
+			free(prompt.source);
+			return;
+		}
+		app->suggested_install = false;
+	}
 	const char *decision = reuse ? prompt.source :
 		prompt.dont_ask ? "" : nullptr;
 	auto status = launcher_save_legacy_migration(app->migration_preferences,
-		decision, &app->install_error);
+		decision, &app->install_error, prompt.in_place);
 	if (status == PUBLISHER_OK && prompt.action != LAUNCHER_MIGRATE) {
 		const auto &index = app->catalog.index;
 		for (size_t i = 0; i < index.channel_count; ++i) {
@@ -664,7 +683,8 @@ static void answer_legacy_migration(launcher_window *app, bool reuse)
 				continue;
 			start_install(app, prompt.action == LAUNCHER_REPAIR ?
 				INSTALL_REPAIR : INSTALL_UPDATE, i,
-				reuse ? prompt.source : nullptr);
+				reuse ? prompt.source : nullptr,
+				prompt.in_place);
 			if (reuse)
 				prompt.source = nullptr;
 			break;
@@ -737,6 +757,7 @@ static void save_options(launcher_window *app)
 	bool changed_indexes = !same_indexes(&app->settings, &app->draft);
 	launcher_settings_clear(&app->settings);
 	app->settings = app->draft;
+	app->suggested_install = false;
 	app->draft = {};
 	app->install_error = {};
 	close_options(app);
@@ -950,7 +971,9 @@ static launcher_operation current_operation(launcher_window *app)
 		case INSTALL_READ:
 			return {"Checking installation", install};
 		case INSTALL_UPDATE:
-			return {"Updating", install};
+			return {app->install.legacy_install ?
+				"Migrating Sweet Tea files" : "Updating",
+				install};
 		case INSTALL_REPAIR:
 			return {"Repairing installation", install};
 		case INSTALL_DISCARD:
@@ -1038,6 +1061,8 @@ static const char *main_status_hint(const launcher_window *app, bool has_path)
 	if (app->pending)
 		return "Pending update. Resume with Update or use Game > "
 			"Discard pending update.";
+	if (app->suggested_install)
+		return "Sweet Tea found. Select a channel to migrate.";
 	if (!has_path && *app->selected && !app->offline_selected)
 		return "Set an install path in Options > Preferences";
 	if (app->installed.channel && !app->installed.has_entrypoint &&
@@ -1119,7 +1144,8 @@ static launcher_command draw_main(launcher_window *app, float height, float row,
 		action = LAUNCHER_REFRESH;
 	if (app->render.bold_font)
 		nk_style_push_font(ctx, &app->render.bold_font->handle);
-	const char *label = controls.cached ? "Switch" : "Update";
+	const char *label = app->suggested_install ? "Migrate" :
+		controls.cached ? "Switch" : "Update";
 	if (button(ctx, label, controls.update))
 		action = LAUNCHER_UPDATE;
 	if (button(ctx, "Play", controls.play))
@@ -1226,31 +1252,49 @@ static void draw_legacy_migration(launcher_window *app)
 	float scale = app->render.scale;
 	auto area = nk_window_get_content_region(ctx);
 	float width = SDL_min(area.w, 476 * scale);
-	float height = SDL_min(area.h, 250 * scale);
+	bool same = app->migration.in_place;
+	float height = SDL_min(area.h, (same ? 255 : 240) * scale);
 	auto bounds = nk_rect((area.w - width) / 2, (area.h - height) / 2,
 		width, height);
 	nk_fill_rect(nk_window_get_canvas(ctx), area, 0, nk_rgba(0, 0, 0, 160));
-	if (!nk_popup_begin(ctx, NK_POPUP_STATIC, "Migrate Sweet Tea assets",
+	if (!nk_popup_begin(ctx, NK_POPUP_STATIC, same ?
+	    "Migrate your game here?" : "Reuse Sweet Tea files?",
 	    NK_WINDOW_TITLE, bounds))
 		return;
-	nk_layout_row_dynamic(ctx, 47 * scale, 1);
-	nk_label_wrap(ctx, "Reuse compatible files from this Sweet Tea folder "
-		"during the next update? Your original archives will stay in "
-		"place.");
-	nk_layout_row_dynamic(ctx, 39 * scale, 1);
-	nk_label_wrap(ctx, display_text(app, app->migration.source));
-	nk_layout_row_dynamic(ctx, 30 * scale, 1);
-	nk_checkbox_label(ctx, "Don't ask again", &app->migration.dont_ask);
-	nk_layout_row_dynamic(ctx, 32 * scale, 2);
-	bool skip = nk_button_label(ctx, "Skip");
-	bool reuse = nk_button_label(ctx, "Reuse files");
+	nk_layout_row_dynamic(ctx, 42 * scale, 1);
+	char *path = display_text(app, app->migration.source);
+	auto location = nk_widget_bounds(ctx);
+	nk_label_colored_wrap(ctx, path ? path : app->migration.source,
+		nk_rgb(141, 205, 255));
+	if (nk_input_is_mouse_hovering_rect(&ctx->input, location))
+		nk_tooltip(ctx, path ? path : app->migration.source);
+	SDL_free(path);
+	nk_layout_row_dynamic(ctx, (same ? 94 : 52) * scale, 1);
+	nk_label_wrap(ctx, same ?
+		"Sweet Tea will reuse your game data and manage updates in "
+		"this folder. Once the update is ready, it will back up old "
+		"archives and replaced game files in .launcher/sweet-tea. "
+		"Your screenshots and settings will stay in place." :
+		"Reuse compatible game files from this folder to reduce the "
+		"download. The original installation will stay intact.");
+	if (!same) {
+		nk_layout_row_dynamic(ctx, 30 * scale, 1);
+		nk_checkbox_label(ctx, "Don't ask again",
+			&app->migration.dont_ask);
+	}
+	nk_layout_row_dynamic(ctx, 34 * scale, same ? 3 : 2);
+	bool skip = nk_button_label(ctx, same ? "Cancel" : "Skip");
+	bool change = same && nk_button_label(ctx, "Change folder");
+	bool reuse = nk_button_label(ctx, same ? "Migrate" : "Reuse files");
 	bool dismiss = app->migration.dismiss;
-	if (skip || reuse || dismiss)
+	if (skip || reuse || dismiss || change)
 		nk_popup_close(ctx);
 	nk_popup_end(ctx);
-	if (dismiss) {
+	if (dismiss || change) {
 		free(app->migration.source);
 		app->migration = {};
+		if (change)
+			open_options(app);
 	} else if (skip || reuse) {
 		answer_legacy_migration(app, reuse);
 	}
@@ -1537,10 +1581,8 @@ int publisher_launcher_gui_run(void)
 	}
 	launcher_preferences_path("launcher-about-version", &app->about_path,
 		nullptr);
-#ifdef _WIN32
 	launcher_preferences_path("sweet-tea-migration",
 		&app->migration_preferences, nullptr);
-#endif
 	app->about = launcher_about_due(app->about_path,
 		PUBLISHER_LAUNCHER_VERSION);
 	publisher_status status = launcher_preferences_path(
@@ -1552,6 +1594,21 @@ int publisher_launcher_gui_run(void)
 			&app->install_error);
 	if (status == PUBLISHER_NOT_FOUND)
 		app->install_error = {};
+	if (status == PUBLISHER_OK && !*text(app->settings.install_path)) {
+		/* Suggest the old game folder without persisting it or
+		 * changing any game files before the player agrees. */
+		bool prompt = false, in_place = false;
+		char *source = nullptr;
+		auto found = launcher_check_legacy_migration(
+			app->migration_preferences, false, &source, &prompt,
+			nullptr, nullptr, &in_place);
+		if (found == PUBLISHER_OK && prompt)
+			app->suggested_install = launcher_settings_set_options(
+				&app->settings, source, app->settings.arguments,
+				app->settings.wine_runner, nullptr) ==
+				PUBLISHER_OK;
+		free(source);
+	}
 	if (status == PUBLISHER_OK) {
 		app->refresh = 1;
 		start_install(app, INSTALL_READ, 0);

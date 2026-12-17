@@ -1,4 +1,5 @@
 #include "../../gui/launcher_settings.h"
+#include "../../gui/launcher_actions.h"
 #include "../support.hpp"
 #include "../../gui/launcher.h"
 #include "../../gui/launcher_menu.h"
@@ -26,6 +27,31 @@ protected:
 	launcher_settings loaded = {};
 	publisher_error error = {};
 };
+
+TEST_F(LauncherSettings, BorrowingFilesRequiresNewConsentToMigrateInPlace)
+{
+	const auto game = directory.path / "game";
+	publisher_test::write(game / "piggs/base.pigg", "old archive");
+	auto root = game.u8string();
+	auto alias = (game / ".").u8string();
+	ASSERT_EQ(launcher_save_legacy_migration(path.c_str(), root.c_str(),
+		&error), PUBLISHER_OK);
+	char *source = nullptr;
+	bool prompt = false, same = false;
+	ASSERT_EQ(launcher_check_legacy_migration(path.c_str(), false,
+		&source, &prompt, &error, alias.c_str(), &same), PUBLISHER_OK);
+	EXPECT_TRUE(prompt);
+	EXPECT_TRUE(same);
+	free(source);
+
+	ASSERT_EQ(launcher_save_legacy_migration(path.c_str(), root.c_str(),
+		&error, true), PUBLISHER_OK);
+	ASSERT_EQ(launcher_check_legacy_migration(path.c_str(), false,
+		&source, &prompt, &error, alias.c_str(), &same), PUBLISHER_OK);
+	EXPECT_FALSE(prompt);
+	EXPECT_TRUE(same);
+	free(source);
+}
 
 TEST_F(LauncherSettings, RoundTripsOrderNativePathsAndLiteralArguments)
 {
@@ -230,9 +256,12 @@ TEST_F(LauncherRenderer, MenusDispatchOnlyAvailableActions)
 	EXPECT_EQ(click(90, 126), LAUNCHER_NONE);
 	controls.repair = true;
 	EXPECT_EQ(click(90, 126), LAUNCHER_REPAIR);
+	controls.migrate = true;
+	click(86, 18);
+	EXPECT_EQ(click(90, 162), LAUNCHER_MIGRATE);
 	controls.discard = true;
 	click(86, 18);
-	EXPECT_EQ(click(90, 162), LAUNCHER_DISCARD);
+	EXPECT_EQ(click(90, 198), LAUNCHER_DISCARD);
 }
 
 TEST_F(LauncherRenderer, HelpMenuReopensAboutAfterDismissal)

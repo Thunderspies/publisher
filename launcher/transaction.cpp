@@ -321,7 +321,11 @@ static bool valid_operation(const pl_transaction_operation *operation,
 	bool committed)
 {
 	return operation && operation->kind >= PL_TXN_REPLACE &&
-		operation->kind <= PL_TXN_RELOCATE &&
+		operation->kind <= PL_TXN_MIGRATE &&
+		(operation->kind != PL_TXN_MIGRATE ||
+		 (!committed && operation->phase == PL_TXN_READY &&
+		  operation->identity && *operation->identity &&
+		  operation->stamp && *operation->stamp)) &&
 		(operation->kind != PL_TXN_RELOCATE ||
 		 (operation->phase == PL_TXN_READY &&
 		  operation->staged && *operation->staged &&

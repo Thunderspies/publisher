@@ -9,8 +9,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <inttypes.h>
-#ifdef PL_PIGGLE_SESSION
 #include <curl/curl.h>
+#ifdef PL_PIGGLE_SESSION
 #include <mbedtls/entropy.h>
 #ifdef PL_PIGGLE_RETENTION
 #include <mbedtls/sha256.h>
@@ -92,6 +92,7 @@ struct install_context {
 	bool share_channels;
 	bool cached_selection;
 	bool same_placements;
+	bool migrating;
 	publisher_buffer *cached_manifest;
 	int trusted_private;
 	pl_inventory saved;
@@ -741,6 +742,31 @@ static publisher_status check_owned_directory(
 	return check.status == PUBLISHER_OK ? status : check.status;
 }
 
+/* Sweet Tea did not save a file list. Limit in-place adoption to the
+ * loose game files from both legacy manifests, even when the first
+ * channel selected does not use all of them. */
+static bool legacy_game_file(const char *path)
+{
+	const char *names[] = {
+		"cg.dll", "cgGL.dll", "version.ini", "Thunderspy.exe",
+		"Thunderspy.glsl.exe", "Rebirth.exe", "cudart32_30_9.dll",
+		"NxCooking.dll", "PhysXCooking.dll", "PhysXCore.dll",
+		"PhysXLoader.dll"
+	};
+	for (const char *name : names)
+		if (curl_strequal(path, name))
+			return true;
+	return false;
+}
+
+static bool migrating_loose(install_context *context, destination *dest)
+{
+	return !context->saved.release && !dest->archive &&
+		(context->migrating || (dest->retained &&
+		 pl_transaction_committed(context->transaction))) &&
+		legacy_game_file(dest->path);
+}
+
 static publisher_status preflight_destination(
 	install_context *context, destination *dest, publisher_error *error)
 {
@@ -776,7 +802,8 @@ static publisher_status preflight_destination(
 	if (status == PUBLISHER_OK && !blocked)
 		status = pl_fs_stat(context->install, path, &kind, NULL, error);
 	if (status == PUBLISHER_OK && kind == 1 &&
-	    !strings_has(&context->saved.owned, path)) {
+	    !strings_has(&context->saved.owned, path) &&
+	    !migrating_loose(context, dest)) {
 		status = px_fail(error, PUBLISHER_CONFLICT,
 			"Refusing to overwrite an unmanaged file. Choose an "
 			"empty install folder or move this file aside.");
@@ -4339,6 +4366,14 @@ static publisher_status load_checkpoint_destinations(install_context *context,
 	for (size_t i = 0; i < count; ++i) {
 		const auto &op = *pl_transaction_operation_at(
 			context->transaction, i);
+		if (op.kind == PL_TXN_MIGRATE) {
+			if (context->saved.release ||
+			    !pl_transaction_committed(context->transaction))
+				return px_fail(error, PUBLISHER_INTEGRITY,
+					"Unexpected migration record");
+			context->migrating = true;
+			continue;
+		}
 		if (op.kind == PL_TXN_CREATE_DIRECTORY &&
 			op.phase == PL_TXN_APPLIED) {
 			publisher_status status = strings_add(
@@ -4456,7 +4491,10 @@ static publisher_status read_checkpoint_destination(install_context *context,
 		dest->resume_replace = true;
 		return PUBLISHER_OK;
 	}
-	if (strcmp(observed.identity, op.old_identity))
+	/* Activation can stop after backing up the old loose file but
+	 * before moving the staged replacement into place. */
+	if (strcmp(observed.identity, op.old_identity) &&
+	    !(committed && !kind && migrating_loose(context, dest)))
 		return px_fail(error, PUBLISHER_CONFLICT,
 			"Destination changed during pending update");
 	if (op.kind == PL_TXN_RELOCATE) {
@@ -4884,6 +4922,27 @@ static publisher_status stage_destinations(install_context *context,
 	plan.stream_http = plan.stream_long_limit ||
 		(stream_http && !strcmp(stream_http, "1"));
 	publisher_status status = native_collisions(context, error);
+	if (status == PUBLISHER_OK && context->options->adopt_legacy &&
+	    !context->saved.release && context->options->legacy_install &&
+	    !pl_transaction_committed(context->transaction)) {
+		pl_fs *source = NULL;
+		char identity[128];
+		status = pl_fs_open_install(context->options->legacy_install,
+			0, &source, error);
+		if (status == PUBLISHER_OK)
+			status = pl_fs_identity(source, identity, error);
+		context->migrating = status == PUBLISHER_OK &&
+			!strcmp(identity, context->identity);
+		pl_fs_close(&source);
+		if (context->migrating) {
+			int kind = 0;
+			status = pl_fs_stat(context->private_fs, "sweet-tea",
+				&kind, NULL, error);
+			if (status == PUBLISHER_OK && kind)
+				status = px_fail(error, PUBLISHER_CONFLICT,
+					"Sweet Tea backup already exists");
+		}
+	}
 	if (status == PUBLISHER_OK && context->transaction)
 		status = load_checkpoint_destinations(context, error);
 	for (size_t i = 0; status == PUBLISHER_OK && i < context->count; ++i) {
@@ -5638,6 +5697,151 @@ static publisher_status verify_pending_view(install_context *context,
 }
 #endif
 
+/* The client opens every PIGG alongside assets.hogg. Retire those
+ * archives and superseded loose files only once staging has succeeded.
+ * Journal the moves in the commit frame so discard never touches them. */
+static bool legacy_pigg(const char *path)
+{
+	const char *ext = strrchr(path, '.');
+	return !strncmp(path, "piggs/", 6) && !strchr(path + 6, '/') &&
+		ext && curl_strequal(ext, ".pigg");
+}
+
+static publisher_status plan_legacy_move(install_context *context,
+	const char *path, publisher_error *error)
+{
+	archive_observation file = {};
+	auto status = observe_archive(context->install, path, &file, error);
+	if (status != PUBLISHER_OK)
+		return status;
+	if (!legacy_pigg(path)) {
+		for (size_t i = 0; i < context->count; ++i) {
+			const auto &dest = context->destinations[i];
+#ifdef _WIN32
+			if (!curl_strequal(dest.path, path))
+#else
+			if (strcmp(dest.path, path))
+#endif
+				continue;
+			if (strcmp(file.identity, dest.checkpoint.old_identity))
+				return px_fail(error, PUBLISHER_CONFLICT,
+					"Game file changed during migration");
+			/* Matching files become owned after verification. */
+			if (dest.retained)
+				return PUBLISHER_OK;
+			break;
+		}
+	}
+	char stamp[160];
+	format_observation(file, stamp);
+	pl_transaction_operation op = {};
+	op.kind = PL_TXN_MIGRATE;
+	op.phase = PL_TXN_READY;
+	op.path = path;
+	op.identity = file.identity;
+	op.stamp = stamp;
+	return pl_transaction_add(context->transaction, &op, error);
+}
+
+static publisher_status plan_migration(install_context *context,
+	publisher_error *error)
+{
+	struct migration {
+		install_context *context;
+		publisher_error *error;
+		publisher_status status;
+		bool piggs;
+	} plan = {context, error, PUBLISHER_OK, false};
+	auto visit = [](const char *name, int kind, void *state) -> int {
+		auto *plan = (migration *)state;
+		if (kind != 1)
+			return 1;
+		if (!plan->piggs && !legacy_game_file(name))
+			return 1;
+		char *path = plan->piggs ? px_join("piggs", name) :
+			px_strdup(name);
+		if (!path)
+			plan->status = plan_memory(plan->error);
+		else if (!plan->piggs || legacy_pigg(path))
+			plan->status = plan_legacy_move(plan->context, path,
+				plan->error);
+		free(path);
+		return plan->status == PUBLISHER_OK;
+	};
+	publisher_error listed = {};
+	auto status = pl_fs_list(context->install, "", visit, &plan, &listed);
+	int kind = 0;
+	if (status == PUBLISHER_OK)
+		status = pl_fs_stat(context->install, "piggs", &kind, NULL,
+			&listed);
+	if (status == PUBLISHER_OK && kind == 2) {
+		plan.piggs = true;
+		status = pl_fs_list(context->install, "piggs", visit, &plan,
+			&listed);
+	}
+	if (plan.status != PUBLISHER_OK)
+		return plan.status;
+	if (status != PUBLISHER_OK && error)
+		*error = listed;
+	return status;
+}
+
+static publisher_status migrate_file(install_context *context,
+	const pl_transaction_operation &op, const char *backup,
+	publisher_error *error)
+{
+	int kind = 0;
+	auto status = pl_fs_stat(context->private_fs, backup, &kind, NULL,
+		error);
+	archive_observation file = {};
+	if (status == PUBLISHER_OK)
+		status = observe_archive(kind ? context->private_fs :
+			context->install, kind ? backup : op.path, &file,
+			error);
+	if (status != PUBLISHER_OK)
+		return status;
+	char stamp[160];
+	format_observation(file, stamp);
+	if (strcmp(file.identity, op.identity) ||
+	    (!kind && strcmp(stamp, op.stamp)))
+		return px_fail(error, PUBLISHER_CONFLICT,
+			"Original game file or backup changed");
+	if (kind)
+		return PUBLISHER_OK;
+	return pl_fs_move(context->install, op.path, context->private_fs,
+		backup, error);
+}
+
+static publisher_status apply_migration(install_context *context,
+	publisher_error *error)
+{
+	auto status = pl_fs_mkdirs(context->private_fs, "sweet-tea/piggs",
+		error);
+	size_t count = pl_transaction_precommit_count(context->transaction);
+	for (size_t i = 0; status == PUBLISHER_OK && i < count; ++i) {
+		const auto &op = *pl_transaction_operation_at(
+			context->transaction, i);
+		if (op.kind != PL_TXN_MIGRATE)
+			continue;
+		if (!legacy_game_file(op.path) && !legacy_pigg(op.path))
+			return px_fail(error, PUBLISHER_INTEGRITY,
+				"Invalid legacy game file");
+		status = px_progress(context->options->progress,
+			context->options->state, "migrate", op.path, i, count,
+			error);
+		if (status != PUBLISHER_OK)
+			break;
+		char *backup = px_join("sweet-tea", op.path);
+		if (!backup)
+			return plan_memory(error);
+		status = migrate_file(context, op, backup, error);
+		free(backup);
+		if (status != PUBLISHER_OK)
+			px_error_context(error, "Back up game file", op.path);
+	}
+	return status;
+}
+
 static publisher_status activate(
 	install_context *context, publisher_error *error)
 {
@@ -5651,6 +5855,12 @@ static publisher_status activate(
 			if (replaces_archive(dest))
 				status = validate_archive_original(context,
 					dest, error);
+			/* A legacy updater may still be writing files while
+			 * we build the first archive. Verify before commit. */
+			if (status == PUBLISHER_OK && context->migrating &&
+			    dest->retained)
+				status = verify_destination(context, dest,
+					error);
 #ifdef PL_PIGGLE_RETENTION
 			if (status == PUBLISHER_OK && dest->check_prepared_view)
 				status = verify_pending_view(context, dest,
@@ -5659,6 +5869,8 @@ static publisher_status activate(
 		}
 		if (status == PUBLISHER_OK)
 			status = save_transaction_target(context, error);
+		if (status == PUBLISHER_OK && context->migrating)
+			status = plan_migration(context, error);
 		if (status == PUBLISHER_OK)
 			status = pl_transaction_commit(context->transaction,
 				error);
@@ -5671,6 +5883,8 @@ static publisher_status activate(
 		status = check_target_bindings(context, error);
 	if (status == PUBLISHER_OK)
 		status = prepare_relocations(context, true, error);
+	if (status == PUBLISHER_OK && context->migrating)
+		status = apply_migration(context, error);
 	if (status == PUBLISHER_OK)
 		status = remove_obsolete(context, error);
 	uint64_t activation_start = context->work_completed;

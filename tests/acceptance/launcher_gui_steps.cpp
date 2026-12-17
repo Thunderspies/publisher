@@ -54,11 +54,22 @@ struct LauncherGuiScenario {
 	std::wstring registry_path;
 	HKEY registry_root = nullptr;
 	bool registry_overridden = false;
+	fs::path legacy;
 	fs::path legacy_pigg;
+	std::string pigg_bytes;
 	std::string legacy_object;
+	bool in_place = false;
 	size_t legacy_requests = 0;
 	std::string migration_path =
 		(fixture.temporary.path / "sweet-tea-migration").u8string();
+
+	publisher_status check_migration(bool manual, char **source,
+		bool *prompt)
+	{
+		return launcher_check_legacy_migration(migration_path.c_str(),
+			manual, source, prompt, &error, settings.install_path,
+			&in_place);
+	}
 #endif
 
 	~LauncherGuiScenario()
@@ -580,22 +591,24 @@ WHEN("^I update the same desktop launcher channel$")
 }
 
 #ifdef _WIN32
-GIVEN("^Sweet Tea's configured game folder is (separate from|shared with) "
-	"the new installation$")
+GIVEN("^Sweet Tea uses (a separate folder|the selected folder) with "
+	"(datadir|oldDir|no path) in the registry$")
 {
 	REGEX_PARAM(std::string, location);
+	REGEX_PARAM(std::string, setting);
 	ScenarioScope<LauncherGuiScenario> scenario;
 	auto &fixture = scenario->fixture;
-	const auto legacy = location == "shared with" ? fixture.install :
+	scenario->legacy = location == "the selected folder" ? fixture.install :
 		fixture.temporary.path / L"Sweet Tea \u00e9";
 	const char *asset = "data/legacy.bin";
 	const std::string content = "Sweet Tea asset";
 	const auto *info = fixture.add(asset, content, "piggs/assets.hogg");
 	scenario->legacy_object = std::string("/objects/") + info->sha256;
+	fixture.add("cg.dll", "updated DLL");
 	fixture.publish();
 	fixture.channel("stable");
 	ASSERT_TRUE(fs::remove(fixture.repository / "objects" / info->sha256));
-	scenario->legacy_pigg = legacy / "piggs/base.PIGG";
+	scenario->legacy_pigg = scenario->legacy / "piggs/base.PIGG";
 	fs::create_directories(scenario->legacy_pigg.parent_path());
 	const auto path = scenario->legacy_pigg.u8string();
 	pg_context *context = nullptr;
@@ -610,6 +623,7 @@ GIVEN("^Sweet Tea's configured game folder is (separate from|shared with) "
 		<< detail.message;
 	ASSERT_EQ(pg_archive_builder_close(&builder, &detail), PG_OK);
 	ASSERT_EQ(pg_context_close(&context, &detail), PG_OK);
+	scenario->pigg_bytes = publisher_test::read(scenario->legacy_pigg);
 
 	scenario->serve();
 	scenario->set_indexes();
@@ -623,21 +637,33 @@ GIVEN("^Sweet Tea's configured game folder is (separate from|shared with) "
 		REG_OPTION_VOLATILE, KEY_ALL_ACCESS, nullptr,
 		&scenario->registry_root, nullptr),
 		ERROR_SUCCESS);
+	ASSERT_EQ(RegOverridePredefKey(HKEY_CURRENT_USER,
+		scenario->registry_root), ERROR_SUCCESS);
+	scenario->registry_overridden = true;
+	if (setting == "no path")
+		return;
 	HKEY settings = nullptr;
 	ASSERT_EQ(RegCreateKeyExW(scenario->registry_root,
 		L"Software\\Thunderspy Gaming\\Sweet Tea", 0, nullptr,
 		REG_OPTION_VOLATILE, KEY_SET_VALUE, nullptr, &settings,
 		nullptr),
 		ERROR_SUCCESS);
-	const auto value = legacy.wstring();
-	auto written = RegSetValueExW(settings, L"datadir", 0, REG_SZ,
+	const auto value = scenario->legacy.wstring();
+	const auto *key = setting == "datadir" ? L"datadir" : L"oldDir";
+	auto written = RegSetValueExW(settings, key, 0, REG_SZ,
 		(const BYTE *)value.c_str(),
 		(DWORD)((value.size() + 1) * sizeof(wchar_t)));
 	RegCloseKey(settings);
 	ASSERT_EQ(written, ERROR_SUCCESS);
-	ASSERT_EQ(RegOverridePredefKey(HKEY_CURRENT_USER,
-		scenario->registry_root), ERROR_SUCCESS);
-	scenario->registry_overridden = true;
+}
+
+GIVEN("^the Sweet Tea folder contains old game files and a screenshot$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	const auto &legacy = scenario->legacy;
+	publisher_test::write(legacy / "cg.dll", "original DLL");
+	publisher_test::write(legacy / "Thunderspy.exe", "original game");
+	publisher_test::write(legacy / "screenshots/photo.jpg", "photo");
 }
 
 WHEN("^I (accept the Sweet Tea migration offer|manually check for Sweet Tea "
@@ -648,15 +674,14 @@ WHEN("^I (accept the Sweet Tea migration offer|manually check for Sweet Tea "
 	char *source = nullptr;
 	bool prompt = false;
 	const char *preferences = scenario->migration_path.c_str();
-	ASSERT_EQ(launcher_check_legacy_migration(preferences,
-		choice.front() == 'm', &source, &prompt, &scenario->error),
-		PUBLISHER_OK) << scenario->error.message;
+	ASSERT_EQ(scenario->check_migration(choice.front() == 'm', &source,
+		&prompt), PUBLISHER_OK) << scenario->error.message;
 	ASSERT_TRUE(prompt);
 	ASSERT_NE(source, nullptr);
-	EXPECT_EQ(fs::u8path(source), scenario->legacy_pigg.parent_path()
-		.parent_path());
+	EXPECT_TRUE(launcher_same_install(source,
+		scenario->legacy.u8string().c_str()));
 	auto saved = launcher_save_legacy_migration(preferences, source,
-		&scenario->error);
+		&scenario->error, scenario->in_place);
 	free(source);
 	ASSERT_EQ(saved, PUBLISHER_OK) << scenario->error.message;
 }
@@ -675,12 +700,12 @@ WHEN("^the selected channel changes before migration can start$")
 	char *source = nullptr;
 	bool prompt = true;
 	const char *preferences = scenario->migration_path.c_str();
-	ASSERT_EQ(launcher_check_legacy_migration(preferences, false, &source,
-		&prompt, &scenario->error), PUBLISHER_OK)
-		<< scenario->error.message;
+	ASSERT_EQ(scenario->check_migration(false, &source, &prompt),
+		PUBLISHER_OK) << scenario->error.message;
 	ASSERT_NE(source, nullptr);
 	EXPECT_FALSE(prompt);
-	const launcher_legacy_migration migration = {preferences, source};
+	const launcher_legacy_migration migration = {preferences, source,
+		scenario->in_place};
 	EXPECT_EQ(launcher_update_channel(&scenario->settings, "stable",
 		scenario->other_source.c_str(), "Stable client", nullptr,
 		nullptr, &scenario->error, false, nullptr, false, nullptr,
@@ -695,9 +720,8 @@ WHEN("^I manually check and skip without suppressing the Sweet Tea offer$")
 	const char *preferences = scenario->migration_path.c_str();
 	char *source = nullptr;
 	bool prompt = false;
-	ASSERT_EQ(launcher_check_legacy_migration(preferences, true, &source,
-		&prompt, &scenario->error), PUBLISHER_OK)
-		<< scenario->error.message;
+	ASSERT_EQ(scenario->check_migration(true, &source, &prompt),
+		PUBLISHER_OK) << scenario->error.message;
 	EXPECT_TRUE(prompt);
 	EXPECT_NE(source, nullptr);
 	free(source);
@@ -708,12 +732,10 @@ WHEN("^I manually check and skip without suppressing the Sweet Tea offer$")
 THEN("^the launcher offers Sweet Tea migration automatically again$")
 {
 	ScenarioScope<LauncherGuiScenario> scenario;
-	const char *preferences = scenario->migration_path.c_str();
 	char *source = nullptr;
 	bool prompt = false;
-	ASSERT_EQ(launcher_check_legacy_migration(preferences, false, &source,
-		&prompt, &scenario->error), PUBLISHER_OK)
-		<< scenario->error.message;
+	ASSERT_EQ(scenario->check_migration(false, &source, &prompt),
+		PUBLISHER_OK) << scenario->error.message;
 	EXPECT_TRUE(prompt);
 	EXPECT_NE(source, nullptr);
 	free(source);
@@ -725,12 +747,12 @@ WHEN("^I update the channel with the saved migration choice$")
 	char *source = nullptr;
 	bool prompt = true;
 	const char *preferences = scenario->migration_path.c_str();
-	ASSERT_EQ(launcher_check_legacy_migration(preferences, false, &source,
-		&prompt, &scenario->error), PUBLISHER_OK)
-		<< scenario->error.message;
+	ASSERT_EQ(scenario->check_migration(false, &source, &prompt),
+		PUBLISHER_OK) << scenario->error.message;
 	ASSERT_NE(source, nullptr);
 	EXPECT_FALSE(prompt);
-	const launcher_legacy_migration migration = {preferences, source};
+	const launcher_legacy_migration migration = {preferences, source,
+		scenario->in_place};
 	scenario->legacy_requests = scenario->files->requests(
 		scenario->legacy_object);
 	auto status = launcher_update_channel(&scenario->settings, "stable",
@@ -747,10 +769,8 @@ THEN("^the launcher no longer offers or uses Sweet Tea migration "
 	ScenarioScope<LauncherGuiScenario> scenario;
 	char *source = nullptr;
 	bool prompt = true;
-	const char *preferences = scenario->migration_path.c_str();
-	ASSERT_EQ(launcher_check_legacy_migration(preferences, false,
-		&source, &prompt, &scenario->error), PUBLISHER_OK)
-		<< scenario->error.message;
+	ASSERT_EQ(scenario->check_migration(false, &source, &prompt),
+		PUBLISHER_OK) << scenario->error.message;
 	EXPECT_FALSE(prompt);
 	EXPECT_EQ(source, nullptr);
 	free(source);
@@ -765,15 +785,58 @@ THEN("^the desktop update cannot use the Sweet Tea PIGG without consent$")
 		<< scenario->error.message;
 }
 
+THEN("^the desktop update refuses to replace the old game files$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	EXPECT_EQ(launcher_update_channel(&scenario->settings, "stable",
+		scenario->first_source.c_str(), "Stable client", nullptr,
+		nullptr, &scenario->error), PUBLISHER_CONFLICT)
+		<< scenario->error.message;
+	EXPECT_NE(strstr(scenario->error.message, "cg.dll"), nullptr);
+	const auto &legacy = scenario->legacy;
+	EXPECT_EQ(publisher_test::read(legacy / "cg.dll"), "original DLL");
+	EXPECT_EQ(publisher_test::read(legacy / "Thunderspy.exe"),
+		"original game");
+	EXPECT_EQ(publisher_test::read(scenario->legacy_pigg),
+		scenario->pigg_bytes);
+	EXPECT_FALSE(fs::exists(legacy / ".launcher/sweet-tea"));
+}
+
 THEN("^the desktop launcher has installed the asset from the PIGG$")
 {
 	ScenarioScope<LauncherGuiScenario> scenario;
 	publisher_launcher_test::Archive archive(
 		scenario->fixture.install / "piggs/assets.hogg");
 	EXPECT_EQ(archive.read("data/legacy.bin"), "Sweet Tea asset");
-	EXPECT_TRUE(fs::is_regular_file(scenario->legacy_pigg));
+	auto pigg = scenario->legacy_pigg;
+	if (scenario->legacy == scenario->fixture.install) {
+		EXPECT_FALSE(fs::exists(pigg));
+		pigg = scenario->legacy / ".launcher/sweet-tea/piggs" /
+			pigg.filename();
+	}
+	EXPECT_EQ(publisher_test::read(pigg), scenario->pigg_bytes);
 	EXPECT_EQ(scenario->files->requests(scenario->legacy_object),
 		scenario->legacy_requests);
+}
+
+THEN("^the launcher has installed the new DLL and preserved the originals$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	const auto &install = scenario->fixture.install;
+	const auto &legacy = scenario->legacy;
+	EXPECT_EQ(publisher_test::read(install / "cg.dll"), "updated DLL");
+	EXPECT_EQ(publisher_test::read(legacy / "screenshots/photo.jpg"),
+		"photo");
+	EXPECT_FALSE(fs::exists(install / "Thunderspy.exe"));
+	const auto backup = install / ".launcher/sweet-tea";
+	const auto &originals = legacy == install ? backup : legacy;
+	EXPECT_EQ(publisher_test::read(originals / "cg.dll"), "original DLL");
+	EXPECT_EQ(publisher_test::read(originals / "Thunderspy.exe"),
+		"original game");
+	if (legacy != install) {
+		EXPECT_FALSE(fs::exists(backup));
+		EXPECT_FALSE(fs::exists(legacy / ".launcher"));
+	}
 }
 #endif
 
