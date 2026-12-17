@@ -776,9 +776,12 @@ static publisher_status preflight_destination(
 	if (status == PUBLISHER_OK && !blocked)
 		status = pl_fs_stat(context->install, path, &kind, NULL, error);
 	if (status == PUBLISHER_OK && kind == 1 &&
-		!strings_has(&context->saved.owned, path))
+	    !strings_has(&context->saved.owned, path)) {
 		status = px_fail(error, PUBLISHER_CONFLICT,
-			"Refusing to overwrite an unmanaged destination");
+			"Refusing to overwrite an unmanaged file. Choose an "
+			"empty install folder or move this file aside.");
+		px_error_context(error, "Install", path);
+	}
 	if (status == PUBLISHER_OK && kind == 2)
 		status = check_owned_directory(context, path, error);
 	free(path);
@@ -4881,7 +4884,7 @@ static publisher_status stage_destinations(install_context *context,
 	plan.stream_http = plan.stream_long_limit ||
 		(stream_http && !strcmp(stream_http, "1"));
 	publisher_status status = native_collisions(context, error);
-	if (status == PUBLISHER_OK)
+	if (status == PUBLISHER_OK && context->transaction)
 		status = load_checkpoint_destinations(context, error);
 	for (size_t i = 0; status == PUBLISHER_OK && i < context->count; ++i) {
 		auto *dest = &context->destinations[i];
@@ -4894,6 +4897,13 @@ static publisher_status stage_destinations(install_context *context,
 	for (size_t i = 0; status == PUBLISHER_OK && i < context->count; ++i)
 		status = preflight_destination(context,
 			&context->destinations[i], error);
+	/* A rejected destination must not pin this release for the next
+	 * channel. Preserve existing transactions throughout recovery. */
+	if (status == PUBLISHER_OK && !context->transaction)
+		status = pl_transaction_begin(context->private_fs,
+			context->identity, context->target.release,
+			&context->transaction, error, context->options->repair,
+			false);
 	if (status == PUBLISHER_OK && !context->target_resolved)
 		status = save_transaction_target(context, error);
 #ifdef PL_PIGGLE_SESSION
@@ -6147,11 +6157,6 @@ static publisher_status install_target(install_context *context,
 		status = pl_retain_departing(context->retention,
 			context->install, &context->saved, &context->target,
 			context->options, error);
-	if (status == PUBLISHER_OK && !context->transaction)
-		status = pl_transaction_begin(context->private_fs,
-			context->identity, context->target.release,
-			&context->transaction, error, context->options->repair,
-			false);
 	if (status == PUBLISHER_OK)
 		status = stage_destinations(context, error);
 	pl_packed_free(&context->packed);
@@ -6219,6 +6224,14 @@ static publisher_status install_release(const pl_options *options,
 	if (status == PUBLISHER_OK && !unchanged) {
 		publisher_buffer_free(&context.cached_manifest);
 		status = install_target(&context, error);
+		if (resumed && status == PUBLISHER_NOT_FOUND &&
+		    context.transaction &&
+		    !pl_transaction_committed(context.transaction))
+			px_error_context(error,
+				"Resume the original channel or discard the "
+				"pending update for",
+				publisher_release_info_get(
+					context.target.release)->name);
 	}
 	if (context.trusted_private && !context.transaction) {
 		publisher_error cleanup{};

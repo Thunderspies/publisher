@@ -27,6 +27,13 @@ Feature: Install complete releases through the CLI launcher
     When I install the launcher channel over HTTP
     Then the launcher installs the selected loose and archived bytes
 
+  Scenario: Switch channels after an existing file blocks installation
+    Given an unmanaged game executable in the installation folder
+    When I install the launcher channel over HTTP
+    Then the launcher identifies the blocking file and leaves it intact
+    When I install another channel with its own file repository
+    Then the other channel is installed alongside the unmanaged executable
+
   @retained_hogg
   Scenario: Switch back to an installed channel while disconnected
     Given I have installed two indexed channels using the default options

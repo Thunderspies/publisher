@@ -2223,6 +2223,52 @@ TEST_F(LauncherInstall, RejectsUnmanagedDestinationWithoutOverwrite)
 	publisher_test::write(install / "game.exe", "unmanaged");
 	EXPECT_EQ(pl_install(&options, &result, &error), PUBLISHER_CONFLICT);
 	EXPECT_EQ(publisher_test::read(install / "game.exe"), "unmanaged");
+	EXPECT_FALSE(fs::exists(sidecar() / "transaction"));
+}
+
+TEST_F(LauncherInstall, IdentifiesPendingReleaseWithMissingVersions)
+{
+	publish("empty", {});
+	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_OK)
+		<< error.message;
+
+	/* Older launchers pinned the snapshot before checking for files
+	 * left by a previous installer, without saving a target inventory. */
+	const auto first = capture("first.exe", "first game");
+	publish("first", {{nullptr, first.c_str(), PUBLISHER_LOOSE, nullptr}});
+	publisher_release *target = nullptr;
+	ASSERT_EQ(pl_read_source(&options, &target, &error), PUBLISHER_OK)
+		<< error.message;
+	pl_fs *game = nullptr, *saved = nullptr;
+	char identity[128]{};
+	ASSERT_EQ(pl_fs_open(destination.c_str(), 0, &game, &error),
+		PUBLISHER_OK) << error.message;
+	ASSERT_EQ(pl_fs_identity(game, identity, &error), PUBLISHER_OK);
+	pl_fs_close(&game);
+	ASSERT_EQ(pl_fs_open(sidecar().u8string().c_str(), 0, &saved,
+		&error), PUBLISHER_OK) << error.message;
+	ASSERT_EQ(pl_fs_lock(saved, &error), PUBLISHER_OK);
+	pl_transaction *pending = nullptr;
+	ASSERT_EQ(pl_transaction_begin(saved, identity, target, &pending,
+		&error), PUBLISHER_OK) << error.message;
+	pl_transaction_close(&pending);
+	pl_fs_close(&saved);
+	publisher_release_free(&target);
+
+	root = (temporary.path / "other-files").u8string();
+	roots[0] = root.c_str();
+	const auto other = capture("other.exe", "other game");
+	publish("second", {{nullptr, other.c_str(), PUBLISHER_LOOSE, nullptr}});
+	channel("preview", "second");
+	EXPECT_EQ(pl_update(&options, "preview", nullptr, &result, &error),
+		PUBLISHER_NOT_FOUND) << error.message;
+	EXPECT_NE(strstr(error.message, "pending update for 'first'"), nullptr);
+	EXPECT_NE(strstr(error.message, first.c_str()), nullptr);
+	expect_pending("first", false);
+	ASSERT_EQ(pl_discard_pending(&options, &error), PUBLISHER_OK);
+	ASSERT_EQ(pl_update(&options, "preview", nullptr, &result, &error),
+		PUBLISHER_OK) << error.message;
+	EXPECT_EQ(publisher_test::read(install / "other.exe"), "other game");
 }
 
 TEST_F(LauncherInstall, RejectsUnknownSidecarWithoutCleaningItsContents)
