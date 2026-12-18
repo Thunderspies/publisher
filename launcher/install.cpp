@@ -801,14 +801,6 @@ static publisher_status preflight_destination(
 	int kind = 0;
 	if (status == PUBLISHER_OK && !blocked)
 		status = pl_fs_stat(context->install, path, &kind, NULL, error);
-	if (status == PUBLISHER_OK && kind == 1 &&
-	    !strings_has(&context->saved.owned, path) &&
-	    !migrating_loose(context, dest)) {
-		status = px_fail(error, PUBLISHER_CONFLICT,
-			"Refusing to overwrite an unmanaged file. Choose an "
-			"empty install folder or move this file aside.");
-		px_error_context(error, "Install", path);
-	}
 	if (status == PUBLISHER_OK && kind == 2)
 		status = check_owned_directory(context, path, error);
 	free(path);
@@ -4223,8 +4215,7 @@ static publisher_status plan_archive_update(install_context *context,
 	destination *dest, publisher_error *error)
 {
 	if (!strings_has(&context->saved.owned, dest->path))
-		return px_fail(error, PUBLISHER_CONFLICT,
-			"An unmanaged archive appeared during planning");
+		return verify_destination(context, dest, error);
 	archive_observation old = {};
 	publisher_status status = observe_archive(context->install, dest->path,
 		&old, error);
@@ -5907,10 +5898,20 @@ static publisher_status activate(
 			status = px_fail(error, PUBLISHER_CONFLICT,
 				"A nonempty directory blocks activation");
 		if (status == PUBLISHER_OK && kind == 1 &&
-			!strings_has(&context->saved.owned, dest->path))
-			status = px_fail(error, PUBLISHER_CONFLICT,
-				"An unmanaged destination appeared during "
-				"staging");
+		    !strings_has(&context->saved.owned, dest->path)) {
+			archive_observation current = {};
+			status = observe_archive(context->install, dest->path,
+				&current, error);
+			char stamp[160];
+			format_observation(current, stamp);
+			if (status == PUBLISHER_OK &&
+			    (strcmp(current.identity,
+				    dest->checkpoint.old_identity) ||
+			     strcmp(stamp, dest->checkpoint.old_stamp)))
+				status = px_fail(error, PUBLISHER_CONFLICT,
+					"Unmanaged destination changed during "
+					"staging");
+		}
 		archive_edit_guard guard = {context->install, dest};
 		const bool in_place = dest->edit && !dest->edit->rebuild;
 		archive_observation activation_source = {};

@@ -72,12 +72,14 @@ Feature: Play a channel from the desktop launcher
       | the selected folder | no path  |
 
   @windows_registry
-  Scenario: Decline migration when old game files would be replaced
+  Scenario: Decline migration when repository content is unavailable
     Given Sweet Tea uses the selected folder with datadir in the registry
     And the Sweet Tea folder contains old game files and a screenshot
     When I skip Sweet Tea migration and choose not to be asked again
     Then the launcher no longer offers or uses Sweet Tea migration automatically
-    And the desktop update refuses to replace the old game files
+    And the desktop update preserves old game files when content is missing
+    When the repository supplies the missing game content
+    Then the desktop update replaces the conflicting game files
 
   @windows_registry
   Scenario: Recheck for Sweet Tea files after dismissing the offer

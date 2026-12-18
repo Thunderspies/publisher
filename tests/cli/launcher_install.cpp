@@ -2215,37 +2215,81 @@ TEST_F(LauncherInstall, InstallsUpdatesAndRemovesOwnedLooseFiles)
 	EXPECT_EQ(publisher_test::read(install / "unmanaged"), "preserved");
 }
 
-TEST_F(LauncherInstall, RejectsUnmanagedDestinationWithoutOverwrite)
+TEST_F(LauncherInstall, ReplacesUnmanagedDestinationsAndResumes)
 {
-	std::string version = capture("game.exe", "target");
-	publish("first", {{nullptr, version.c_str(),
-		PUBLISHER_LOOSE, nullptr}});
+	const auto loose = capture("game.exe", "target");
+	const auto asset = capture("data/example.bin", "asset",
+		PUBLISHER_ASSET);
+	publish("first", {{nullptr, loose.c_str(), PUBLISHER_LOOSE},
+		{nullptr, asset.c_str(), PUBLISHER_ASSET,
+		 "piggs/assets.hogg"}});
 	publisher_test::write(install / "game.exe", "unmanaged");
-	EXPECT_EQ(pl_install(&options, &result, &error), PUBLISHER_CONFLICT);
+	publisher_test::write(install / "piggs/assets.hogg", "old archive");
+	publisher_test::write(install / "notes.txt", "preserved");
+	InstallInterruption stop{"install", "game.exe"};
+	options.progress = interrupt_install;
+	options.state = &stop;
+	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_CANCELLED)
+		<< error.message;
 	EXPECT_EQ(publisher_test::read(install / "game.exe"), "unmanaged");
-	EXPECT_FALSE(fs::exists(sidecar() / "transaction"));
+	options.progress = nullptr;
+	options.state = nullptr;
+	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_OK)
+		<< error.message;
+	EXPECT_EQ(publisher_test::read(install / "game.exe"), "target");
+	EXPECT_EQ(publisher_test::read(install / "notes.txt"), "preserved");
+	pl_fs *installed = nullptr;
+	ASSERT_EQ(pl_fs_open(destination.c_str(), 0, &installed, &error),
+		PUBLISHER_OK) << error.message;
+	const pl_archive_file files[] = {
+		{publisher_version_info(versions.back())}
+	};
+	EXPECT_EQ(pl_archive_verify(installed, "piggs/assets.hogg", files, 1,
+		nullptr, nullptr, &error), PUBLISHER_OK) << error.message;
+	pl_fs_close(&installed);
 }
 
-TEST_F(LauncherInstall, MigrationRequiresConsentForThisFolderAndGameFiles)
+TEST_F(LauncherInstall, AdoptsMatchingUnmanagedFilesWithoutDownloading)
+{
+	const auto loose = capture("game.exe", "target");
+	const auto asset = capture("data/example.bin", "asset",
+		PUBLISHER_ASSET);
+	publish("first", {{nullptr, loose.c_str(), PUBLISHER_LOOSE},
+		{nullptr, asset.c_str(), PUBLISHER_ASSET,
+		 "piggs/assets.hogg"}});
+	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_OK)
+		<< error.message;
+	fs::remove_all(sidecar());
+	for (const auto *version : versions)
+		ASSERT_TRUE(fs::remove(repository / "objects" /
+			publisher_version_info(version)->sha256));
+	const auto loose_time = fs::last_write_time(install / "game.exe");
+	const auto archive_time = fs::last_write_time(install /
+		"piggs/assets.hogg");
+	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_OK)
+		<< error.message;
+	EXPECT_EQ(fs::last_write_time(install / "game.exe"), loose_time);
+	EXPECT_EQ(fs::last_write_time(install / "piggs/assets.hogg"),
+		archive_time);
+	publish("empty", {});
+	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_OK)
+		<< error.message;
+	EXPECT_FALSE(fs::exists(install / "game.exe"));
+	EXPECT_FALSE(fs::exists(install / "piggs/assets.hogg"));
+}
+
+TEST_F(LauncherInstall, NormalInstallOverwritesWithoutLegacyMigration)
 {
 	const auto cg = capture("cg.dll", "current DLL");
 	publish("game", {{nullptr, cg.c_str(), PUBLISHER_LOOSE}});
 	publisher_test::write(install / "cg.dll", "old DLL");
+	publisher_test::write(install / "Thunderspy.exe", "legacy client");
 	options.legacy_install = options.install;
-	EXPECT_EQ(pl_install(&options, &result, &error), PUBLISHER_CONFLICT);
-	options.adopt_legacy = true;
-	auto separate = temporary.path.u8string();
-	options.legacy_install = separate.c_str();
-	EXPECT_EQ(pl_install(&options, &result, &error), PUBLISHER_CONFLICT);
-
-	const auto other = capture("notes.txt", "unwanted replacement");
-	publish("other", {{nullptr, other.c_str(), PUBLISHER_LOOSE}});
-	publisher_test::write(install / "notes.txt", "my notes");
-	options.legacy_install = options.install;
-	EXPECT_EQ(pl_install(&options, &result, &error), PUBLISHER_CONFLICT);
-	EXPECT_EQ(publisher_test::read(install / "notes.txt"), "my notes");
-	EXPECT_EQ(publisher_test::read(install / "cg.dll"), "old DLL");
-	EXPECT_FALSE(fs::exists(sidecar() / "transaction"));
+	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_OK)
+		<< error.message;
+	EXPECT_EQ(publisher_test::read(install / "cg.dll"), "current DLL");
+	EXPECT_EQ(publisher_test::read(install / "Thunderspy.exe"),
+		"legacy client");
 	EXPECT_FALSE(fs::exists(sidecar() / "sweet-tea"));
 }
 
@@ -2991,7 +3035,7 @@ TEST_F(LauncherInstall, PreflightsEveryTargetBeforeChangingReadyInstallation)
 	publish("first", {{nullptr, first.c_str(), PUBLISHER_LOOSE, nullptr}});
 	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_OK)
 		<< error.message;
-	publisher_test::write(install / "z.exe", "user file");
+	publisher_test::write(install / "z.exe/user.txt", "user file");
 	std::string prior = publisher_test::read(sidecar() / "state.json");
 	std::string a = capture("a.exe", "new first executable");
 	std::string z = capture("z.exe", "new last executable");
@@ -3000,7 +3044,8 @@ TEST_F(LauncherInstall, PreflightsEveryTargetBeforeChangingReadyInstallation)
 	EXPECT_EQ(pl_install(&options, &result, &error), PUBLISHER_CONFLICT);
 	EXPECT_EQ(publisher_test::read(install / "old.exe"),
 		"ready executable");
-	EXPECT_EQ(publisher_test::read(install / "z.exe"), "user file");
+	EXPECT_EQ(publisher_test::read(install / "z.exe/user.txt"),
+		"user file");
 	EXPECT_FALSE(fs::exists(install / "a.exe"));
 	EXPECT_EQ(publisher_test::read(accepted_state_path()), prior);
 }
@@ -3563,10 +3608,11 @@ TEST_F(LauncherInstall, ConfinedLinkPreservesPhysicalOwnership)
 	ASSERT_TRUE(fs::remove(install / "bin"));
 	publisher_test::write(install / "other/game.exe", "unmanaged");
 	fs::create_directory_symlink(install / "other", install / "bin");
-	EXPECT_EQ(pl_install(&options, &result, &error), PUBLISHER_CONFLICT);
-	EXPECT_EQ(publisher_test::read(install / "other/game.exe"), "unmanaged");
-	EXPECT_EQ(publisher_test::read(install / "physical/game.exe"),
+	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_OK)
+		<< error.message;
+	EXPECT_EQ(publisher_test::read(install / "other/game.exe"),
 		"new executable");
+	EXPECT_FALSE(fs::exists(install / "physical/game.exe"));
 }
 
 TEST_F(LauncherInstall, ConfinedFileLinkCannotDuplicateAPhysicalDestination)

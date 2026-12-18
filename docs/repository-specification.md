@@ -676,9 +676,11 @@ exact resource.
 A launcher MUST distinguish its owned physical destinations from unmanaged
 files. Physical destinations are loose file names and whole archive paths.
 An asset name inside an archive is not a loose physical path to delete.
-Before overwriting a destination, require that it is already owned or absent;
-refuse an unmanaged collision. An explicit ownership/adoption workflow, if
-provided, is outside the repository protocol.
+An existing regular file at a required destination may be adopted after
+verification against the selected release, or replaced with verified target
+content. Installation may proceed with this behavior automatically. Record
+ownership of adopted and replaced destinations after successful installation.
+Preserve unrelated unmanaged files.
 
 Resolve the installation root from the local path selected by the user. Resolve
 every manifest destination beneath that directory. A symlink or reparse point
@@ -708,10 +710,11 @@ archive bookkeeping records are not game resources.
 Remove obsolete, previously owned loose files and whole archive destinations
 that are absent from the target's physical destination set. Do not recursively
 remove unowned files or directories. File/directory transitions may remove
-obsolete owned files and empty launcher-created directories; an unmanaged
-blocker is an error. Launcher inventory serialization and its storage location
-are implementation choices. Keep control files outside target destinations,
-or reject a collision during preflight. A valid loose name must never cause
+obsolete owned files and empty launcher-created directories. An unmanaged
+file blocking a required parent directory or an unmanaged directory blocking
+a required file is an error. Launcher inventory serialization and its storage
+location are implementation choices. Keep control files outside target
+destinations, or reject a collision during preflight. A valid loose name must never cause
 an implementation to overwrite its own control state.
 
 Incremental archive editing and rebuilding an archive are both allowed when

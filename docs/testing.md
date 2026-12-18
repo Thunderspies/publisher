@@ -160,8 +160,9 @@ Exercise these workflows and safeguards:
   payloads, opaque cached headers, content verification, and local object reuse
   across archive moves and header-only metadata changes.
 - Complete installation updates, corruption repair, file/directory transitions,
-  unmanaged-file preservation, installation locks, directory identity and link
-  checks, interrupted-apply recovery, and final verification before readiness.
+  adoption and replacement of unmanaged destinations, preservation of unrelated
+  files, installation locks, directory identity and link checks, interrupted-apply
+  recovery, and final verification before readiness.
 - Workspace verification of every connected native root independently, counting
   references once and rejecting corrupt copies or missing objects even when a
   healthy duplicate exists elsewhere.

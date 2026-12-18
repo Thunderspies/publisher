@@ -58,6 +58,7 @@ struct LauncherGuiScenario {
 	fs::path legacy_pigg;
 	std::string pigg_bytes;
 	std::string legacy_object;
+	std::string legacy_payload;
 	bool in_place = false;
 	size_t legacy_requests = 0;
 	std::string migration_path =
@@ -607,7 +608,9 @@ GIVEN("^Sweet Tea uses (a separate folder|the selected folder) with "
 	fixture.add("cg.dll", "updated DLL");
 	fixture.publish();
 	fixture.channel("stable");
-	ASSERT_TRUE(fs::remove(fixture.repository / "objects" / info->sha256));
+	const auto object = fixture.repository / "objects" / info->sha256;
+	scenario->legacy_payload = publisher_test::read(object);
+	ASSERT_TRUE(fs::remove(object));
 	scenario->legacy_pigg = scenario->legacy / "piggs/base.PIGG";
 	fs::create_directories(scenario->legacy_pigg.parent_path());
 	const auto path = scenario->legacy_pigg.u8string();
@@ -785,20 +788,42 @@ THEN("^the desktop update cannot use the Sweet Tea PIGG without consent$")
 		<< scenario->error.message;
 }
 
-THEN("^the desktop update refuses to replace the old game files$")
+THEN("^the desktop update preserves old game files when content is missing$")
 {
 	ScenarioScope<LauncherGuiScenario> scenario;
 	EXPECT_EQ(launcher_update_channel(&scenario->settings, "stable",
 		scenario->first_source.c_str(), "Stable client", nullptr,
-		nullptr, &scenario->error), PUBLISHER_CONFLICT)
+		nullptr, &scenario->error), PUBLISHER_NOT_FOUND)
 		<< scenario->error.message;
-	EXPECT_NE(strstr(scenario->error.message, "cg.dll"), nullptr);
 	const auto &legacy = scenario->legacy;
 	EXPECT_EQ(publisher_test::read(legacy / "cg.dll"), "original DLL");
 	EXPECT_EQ(publisher_test::read(legacy / "Thunderspy.exe"),
 		"original game");
 	EXPECT_EQ(publisher_test::read(scenario->legacy_pigg),
 		scenario->pigg_bytes);
+	EXPECT_FALSE(fs::exists(legacy / ".launcher/sweet-tea"));
+}
+
+WHEN("^the repository supplies the missing game content$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	scenario->files->respond(scenario->legacy_object, 200,
+		scenario->legacy_payload);
+}
+
+THEN("^the desktop update replaces the conflicting game files$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	ASSERT_EQ(launcher_update_channel(&scenario->settings, "stable",
+		scenario->first_source.c_str(), "Stable client", nullptr,
+		nullptr, &scenario->error), PUBLISHER_OK)
+		<< scenario->error.message;
+	const auto &legacy = scenario->legacy;
+	EXPECT_EQ(publisher_test::read(legacy / "cg.dll"), "updated DLL");
+	EXPECT_EQ(publisher_test::read(legacy / "Thunderspy.exe"),
+		"original game");
+	EXPECT_EQ(publisher_test::read(legacy / "screenshots/photo.jpg"),
+		"photo");
 	EXPECT_FALSE(fs::exists(legacy / ".launcher/sweet-tea"));
 }
 

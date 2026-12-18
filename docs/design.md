@@ -10,7 +10,7 @@ The [repository specification](repository-specification.md) and
 [wire format](repository-format.md) define required behavior. This document
 separates product intent from implementation choices and their costs. Hosting
 independence, separate file and release lifecycles, meaningful version metadata,
-archive-ready precompression, and preservation of unmanaged installation files
+archive-ready precompression, and preservation of unrelated installation files
 are product requirements. Private indexing, header storage, and launcher
 inventory are design choices serving those requirements. The
 [launcher guide](launcher.md) covers command usage; the installation architecture
@@ -488,23 +488,27 @@ discard pending work.
 ### Ownership and recovery are private installation state
 
 Physical ownership covers loose paths and whole archive destinations. An asset
-name inside a HOGG is never a loose filesystem path to remove. Unmanaged files
-at required destinations are rejected even if their bytes happen to match.
-Only obsolete owned files and empty launcher-created directories are removed.
+name inside a HOGG is never a loose filesystem path to remove. Existing
+unmanaged files at required destinations are verified. Matching loose files and
+whole HOGGs are adopted with their existing contents. Conflicting files and
+archives are replaced with verified staged content. Removal of obsolete
+destinations is limited to owned files and empty launcher-created directories.
 
-The sibling `<installation>.publisher-launcher` directory holds a versioned
-JSON inventory, accepted metadata and snapshot, transaction journal and staging,
-and an exclusive OS process lock. Its identity is bound to the native
-installation directory. Keeping control state outside the installation avoids
-collisions with otherwise valid target names. The installation and sidecar
-must share a filesystem for atomic activation. Local Windows drive paths are
-supported; UNC installation roots are outside the current implementation.
+The `<installation>/.launcher` directory holds a versioned JSON inventory,
+accepted metadata and snapshot, transaction journal and staging, and an
+exclusive OS process lock. Its identity is bound to the native installation
+directory. The top-level `.launcher` path is reserved for this control state.
+The installation and private state must share a filesystem for atomic
+activation. Local Windows drive paths are supported. UNC installation roots
+are outside the current implementation.
 
 The pending transaction retains the prior inventory and the selected target.
-Newly planned paths are not automatically owned. Before activation, record
-the staged file's native identity. Recovery claims a newly published path
-only when this identity matches. Directory ownership records distinguish
-directories created by the launcher from pre-existing directories.
+Newly planned paths become owned upon successful installation. Before
+activation, record the observed destination and staged file identities.
+Recovery claims a newly published path only when the staged identity matches.
+Unexpected changes to unmanaged destinations during staging cause a conflict.
+Directory ownership records distinguish directories created by the launcher
+from pre-existing directories.
 
 Retained directory handles anchor native operations, reject link/reparse
 traversal, and support identity checks. Parent handles remain live around
@@ -612,6 +616,6 @@ source-free status and preview, and a separate channel operation. Remote
 retention coordination and cross-host publication recovery would impose
 additional state and operational duties outside that publishing workflow.
 The launcher's local ownership inventory serves the distinct requirement of
-reconciling interrupted installations while preserving unmanaged files.
+reconciling interrupted installations while preserving unrelated files.
 
 [hogg]: https://github.com/Thunderspies/Piggle/blob/503e3cec60e7445e3d3a2218bd4e70da04cb6977/docs/hogg-v10-format.md

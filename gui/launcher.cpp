@@ -660,11 +660,11 @@ static void answer_legacy_migration(launcher_window *app, bool reuse)
 {
 	auto prompt = app->migration;
 	app->migration = {};
-	if (prompt.in_place && !reuse) {
+	if (prompt.in_place && !reuse && prompt.action == LAUNCHER_MIGRATE) {
 		free(prompt.source);
 		return;
 	}
-	if (reuse && app->suggested_install) {
+	if (app->suggested_install && (reuse || prompt.in_place)) {
 		if (launcher_settings_save(app->preferences, &app->settings,
 		    &app->install_error) != PUBLISHER_OK) {
 			free(prompt.source);
@@ -1283,7 +1283,9 @@ static void draw_legacy_migration(launcher_window *app)
 			&app->migration.dont_ask);
 	}
 	nk_layout_row_dynamic(ctx, 34 * scale, same ? 3 : 2);
-	bool skip = nk_button_label(ctx, same ? "Cancel" : "Skip");
+	bool skip = nk_button_label(ctx, same ?
+		(app->migration.action == LAUNCHER_MIGRATE ? "Cancel" :
+		 "Install normally") : "Skip");
 	bool change = same && nk_button_label(ctx, "Change folder");
 	bool reuse = nk_button_label(ctx, same ? "Migrate" : "Reuse files");
 	bool dismiss = app->migration.dismiss;

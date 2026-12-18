@@ -17,8 +17,8 @@ The CLI does not fetch presentation URLs.
 
 ## Install a release
 
-Run the command from the directory where you want to create `game`. Replace
-these example URLs with your maintainer's locations:
+Run the command from the parent of your existing or new `game` directory.
+Use your maintainer's URLs in place of the example URLs below:
 
 ```sh
 publisher-launcher install \
@@ -28,10 +28,10 @@ publisher-launcher install \
   --file-repository https://example.org/i24/files
 ```
 
-The command creates the installation directory and a sibling
-`game.publisher-launcher` directory for its private state. Success reports the
-selected release name, file count, and archive count. A channel is resolved once
-for the entire operation. The selected snapshot supplies the complete layout:
+The command creates the installation directory as needed and keeps its private
+state in `game/.launcher`. Success reports the selected release name, file
+count, and archive count. A channel is resolved once for the entire operation.
+The selected snapshot supplies the complete layout:
 loose names are relative to `game`, and asset names are entries inside their
 declared archives beneath `game`. Declared empty archives are created too.
 
@@ -109,7 +109,7 @@ repository root.
 ```
 
 From the repository root, list the available entries and install the `test`
-channel into an unused directory.
+channel into a game directory.
 
 ```sh
 publisher-launcher list launcher-index.json
@@ -206,6 +206,13 @@ and add your locations before saving. If the build has no default, add an
 index URL or local path supplied by your maintainer. The CLI always uses
 the sources you specify on the command line.
 
+You can select an existing game folder. The launcher verifies and adopts
+matching files and automatically replaces conflicting loose files and HOGGs
+required by the selected release. When the launcher offers to migrate an
+existing Sweet Tea folder, choose **Install normally** to proceed with the
+standard installation workflow, or **Migrate** to reuse legacy PIGG data and
+back up retired archives and replaced game files.
+
 On Windows x64, the desktop launcher checks GitHub for a newer stable
 release. Choose **Update launcher** to download `launcher.exe`, verify its
 size and SHA-256 digest, and restart at the same path, even if you renamed
@@ -258,13 +265,14 @@ To abandon a pending update before activation starts, run
 `publisher-launcher discard-pending --install ./game`. After the activation
 decision, resume the update to completion.
 
-The sibling `game.publisher-launcher` directory holds accepted metadata,
-ownership, incomplete-operation records, and an exclusive process lock. Retain
-it for future updates. Its state is bound to the native installation directory;
-copying both directories to a different location does not adopt the new copy.
-Use a fresh installation directory for a new installation. Removing the state
-leaves existing game files unmanaged, so subsequent installs will refuse to
-overwrite them.
+The `game/.launcher` directory holds accepted metadata, ownership,
+incomplete-operation records, and an exclusive process lock. Retain it for
+future updates. Its state is bound to the native installation directory, so
+copying the game directory with its state results in an identity mismatch.
+Removing the state leaves existing game files unmanaged. A subsequent install
+can verify and adopt matching files and replace conflicting files required by
+the release. Previously owned files absent from the new release may remain
+because their ownership records have been lost.
 
 ## Repair installed content
 
@@ -286,16 +294,25 @@ while repairing so the launcher can reuse healthy content.
 
 Use local filesystem storage. Windows installation roots must use a local drive
 path; UNC installation roots are unsupported. The selected path may use a drive
-mapping or directory link. The launcher keeps its state beside the resolved
-installation directory on the same volume. Choose a named directory within that
-volume so both can be created beside each other.
+mapping or directory link. Choose a named directory within the volume. The
+launcher keeps its state in `.launcher` inside the resolved installation
+directory on the same filesystem.
 
 Links inside the installation can redirect a release destination to another
-location within the installation. The launcher refuses links that escape it,
-unmanaged files at required destinations, and conflicting physical layouts.
-Unrelated files are preserved. File/directory transitions can remove obsolete
-owned files and empty launcher-created directories; unmanaged blockers cause
-an error. There is no adoption or force-overwrite option.
+location within the installation. The launcher refuses links that escape it
+and conflicting physical layouts.
+
+Existing regular files at required destinations are eligible for adoption.
+The launcher verifies matching files and HOGGs and records their ownership
+without downloading their payloads again. Conflicting files and archives are
+replaced automatically when the update is ready to activate. Unrelated files
+are preserved, including screenshots and configuration files outside the
+selected release's destinations. Future updates can remove adopted files that
+become obsolete.
+
+File/directory transitions can remove obsolete owned files and empty
+launcher-created directories. An unmanaged file blocking a required parent
+directory, or an unmanaged directory blocking a required file, causes an error.
 
 The release snapshot determines which HOGGs the launcher installs. A
 maintainer can group frequently changed assets into small HOGGs. Routine
@@ -345,7 +362,7 @@ for the JSON fields returned by `list`.
 | Channel needs `--release-root` | Supply the collection root containing its `snapshots/` directory. |
 | Missing version or object | Check every required file-repository subscription and its root URL or path. |
 | Integrity failure | Correct the corrupt provider copy; fallback does not skip corruption. Retry after correction. |
-| Unmanaged destination or directory blocker | Choose a fresh installation directory or deliberately move the conflicting contents aside. |
+| File or directory blocks a required directory or file | Move the conflicting contents aside or choose another installation directory. |
 | Installation is busy | Wait for the other installer to finish, then retry. |
 | Invalid state or directory identity mismatch | Preserve the state and use its original installation directory, or start in a fresh directory. |
 
@@ -369,6 +386,5 @@ Expected stdout:
 
 The [conformance fixture](examples/README.md) installs three assets in
 `example-game/piggs/assets.hogg` and an empty loose `example-game/game.exe`.
-It is test data. After inspecting it, remove the disposable `example-game` and
-`example-game.publisher-launcher` directories together if you no longer need
-them.
+It is test data. After inspecting it, remove the disposable `example-game`
+directory if you no longer need it.

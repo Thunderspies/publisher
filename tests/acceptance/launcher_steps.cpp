@@ -141,16 +141,6 @@ GIVEN("^an unmanaged game executable in the installation folder$")
 		"legacy game");
 }
 
-THEN("^the launcher identifies the blocking file and leaves it intact$")
-{
-	ScenarioScope<LauncherScenario> scenario;
-	EXPECT_NE(scenario->result.exit_code, 0);
-	EXPECT_NE(scenario->result.error.find("bin/game.exe"),
-		std::string::npos) << scenario->result.error;
-	EXPECT_EQ(publisher_test::read(scenario->fixture.install /
-		"bin/game.exe"), "legacy game");
-}
-
 WHEN("^I install another channel with its own file repository$")
 {
 	ScenarioScope<LauncherScenario> scenario;
@@ -162,15 +152,14 @@ WHEN("^I install another channel with its own file repository$")
 		other.channel("other", "second").u8string());
 }
 
-THEN("^the other channel is installed alongside the unmanaged executable$")
+THEN("^the other channel replaces the adopted installation$")
 {
 	ScenarioScope<LauncherScenario> scenario;
 	ASSERT_EQ(scenario->result.exit_code, 0) << scenario->result.error;
 	const auto &install = scenario->fixture.install;
 	EXPECT_EQ(publisher_test::read(install / "bin/other.exe"),
 		"other game");
-	EXPECT_EQ(publisher_test::read(install / "bin/game.exe"),
-		"legacy game");
+	EXPECT_FALSE(std::filesystem::exists(install / "bin/game.exe"));
 }
 
 WHEN("^I install the launcher channel over HTTP$")
