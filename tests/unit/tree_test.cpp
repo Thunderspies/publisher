@@ -302,8 +302,17 @@ TEST_F(TreeTest, NoCacheBypassesUnreadableMemoizationAndPreservesIt)
 	ASSERT_EQ(publisher_tree_open(root.string().c_str(), &tree, &error),
 		PUBLISHER_OK) << error.message;
 	publisher_tree_request request{"file", nullptr, 0};
+	publisher_diagnostic event{};
+	auto old = publisher_set_thread_logger({
+		[](const publisher_diagnostic *e, void *state) {
+			if (!strcmp(e->domain, "sqlite"))
+				*(publisher_diagnostic *)state = *e;
+		}, &event});
 	EXPECT_EQ(publisher_tree_add(tree, &request, 1, 0, nullptr, nullptr,
 		&result, &error), PUBLISHER_INTEGRITY);
+	publisher_set_thread_logger(old);
+	EXPECT_STREQ(event.reason, "invalid_database");
+	EXPECT_EQ(event.native_code, SQLITE_NOTADB);
 	EXPECT_EQ(read(cache), original);
 	EXPECT_EQ(result, nullptr);
 	EXPECT_EQ(error.native_code, SQLITE_NOTADB);

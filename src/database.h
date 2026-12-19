@@ -18,6 +18,29 @@ static inline publisher_status px_db_error(sqlite3 *db,
 		status = PUBLISHER_BUSY;
 	else if (code == SQLITE_NOMEM)
 		status = PUBLISHER_MEMORY;
+	const char *reason = "database_failed";
+	switch (code & 255) {
+	case SQLITE_READONLY:
+		reason = "read_only";
+		break;
+	case SQLITE_PERM:
+	case SQLITE_AUTH:
+		reason = "permission_denied";
+		break;
+	case SQLITE_FULL:
+		reason = "disk_full";
+		break;
+	case SQLITE_CORRUPT:
+	case SQLITE_NOTADB:
+		reason = "invalid_database";
+		break;
+	case SQLITE_BUSY:
+	case SQLITE_LOCKED:
+		reason = "busy";
+		break;
+	}
+	px_log("error", "database", reason, status, NULL, "sqlite",
+		sqlite3_extended_errcode(db));
 	px_fail(error, status, sqlite3_errmsg(db));
 	if (error)
 		error->native_code = code;
