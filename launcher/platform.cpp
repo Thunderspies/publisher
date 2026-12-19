@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "../src/internal.h"
 
 #include <curl/curl.h>
 #include <stdarg.h>
@@ -70,6 +71,11 @@ static publisher_status pl_native(publisher_error *error, int code,
 	if (code == EEXIST || code == ELOOP || code == ENOTDIR)
 #endif
 		status = PUBLISHER_CONFLICT;
+#ifdef _WIN32
+	px_log_file(status, operation, path, code, true);
+#else
+	px_log_file(status, operation, path, code);
+#endif
 	pl_fail(error, status, "%s '%s' failed (%d)", operation,
 		path ? path : "", code);
 	if (error)

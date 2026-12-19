@@ -1,4 +1,15 @@
 /* Included by platform.cpp; all native paths stay beneath retained parents. */
+static publisher_status pl_stream_error(publisher_error *error, int code,
+	const char *operation, const char *path)
+{
+	px_log_file(PUBLISHER_IO, operation, path, code);
+	pl_fail(error, PUBLISHER_IO, "%s '%s' failed (%d)", operation,
+		path, code);
+	if (error)
+		error->native_code = code;
+	return PUBLISHER_IO;
+}
+
 static wchar_t *pl_wide(const char *text)
 {
 	int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1,
@@ -634,13 +645,13 @@ static publisher_status pl_stream(pl_fs *fs, const char *path,
 	int descriptor = _open_osfhandle((intptr_t)handle, flags | _O_BINARY);
 	if (descriptor < 0) {
 		CloseHandle(handle);
-		return pl_native(error, errno, "Open descriptor", path);
+		return pl_stream_error(error, errno, "Open descriptor", path);
 	}
 	FILE *stream = _fdopen(descriptor, expected ? "r+b" :
 		write ? "wb" : "rb");
 	if (!stream) {
 		_close(descriptor);
-		return pl_native(error, errno, "Open stream", path);
+		return pl_stream_error(error, errno, "Open stream", path);
 	}
 	if (size)
 		*size = ((uint64_t)info.nFileSizeHigh << 32) |
@@ -772,7 +783,7 @@ publisher_status pl_file_flush(FILE *file, publisher_error *error)
 	if (!file)
 		return pl_fail(error, PUBLISHER_INVALID, "Missing stream");
 	if (fflush(file))
-		return pl_native(error, errno, "Flush stream", "");
+		return pl_stream_error(error, errno, "Flush stream", "");
 	HANDLE handle = (HANDLE)_get_osfhandle(_fileno(file));
 	if (!FlushFileBuffers(handle))
 		return pl_native(error, (int)GetLastError(), "Flush file", "");
