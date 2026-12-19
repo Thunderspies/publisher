@@ -1,4 +1,4 @@
-#include "../cli/log.h"
+#include "log.h"
 #include "../launcher/internal.h"
 #ifdef PUBLISHER_BUILD_GUI
 #include "../gui/launcher.h"

@@ -1,4 +1,4 @@
-#include "../cli/log.h"
+#include "log.h"
 #include <publisher/publisher.h>
 #include <yyjson.h>
 #include "progress.h"

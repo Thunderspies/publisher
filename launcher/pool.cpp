@@ -124,8 +124,8 @@ static const char *copy_progress_path(progress_path *slot, const char *path)
 }
 
 /* Keep one outstanding event per worker. Only the caller invokes the
- * application callback. Pool shutdown releases blocked producers.
- */
+	* application callback. Pool shutdown releases blocked producers.
+	*/
 static void worker_log(const publisher_diagnostic *event, void *state)
 {
 	pl_worker *worker = (pl_worker *)state;

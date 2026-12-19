@@ -52,9 +52,9 @@ typedef struct publisher_error {
 } publisher_error;
 
 /* Diagnostic identifiers are static ASCII strings. Locations are bounded
- * UTF-8 display text with URL credentials, queries and fragments removed.
- * The event is borrowed for the duration of the callback.
- */
+	* UTF-8 display text with URL credentials, queries and fragments removed.
+	* The event is borrowed for the duration of the callback.
+	*/
 typedef struct publisher_diagnostic {
 	const char *level;
 	const char *operation;
@@ -79,8 +79,8 @@ typedef struct publisher_logger {
 } publisher_logger;
 
 /* Install on this calling thread and return the previous logger. Restore
- * it before releasing state. A zero-initialized logger disables delivery.
- */
+	* it before releasing state. A zero-initialized logger disables delivery.
+	*/
 PUBLISHER_API publisher_logger publisher_set_thread_logger(
 	publisher_logger logger);
 
