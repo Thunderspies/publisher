@@ -2052,8 +2052,36 @@ static inline void configure_http(CURL *curl, const char *path,
 	}
 }
 
+static const char *http_reason(publisher_status status, CURLcode code,
+	long response)
+{
+	if (status == PUBLISHER_CANCELLED)
+		return "cancelled";
+	if (response && response / 100 != 2)
+		return "http_status";
+	if (status == PUBLISHER_INTEGRITY)
+		return "invalid_response";
+	if (status != PUBLISHER_NETWORK)
+		return "transfer_failed";
+	switch (code) {
+	case CURLE_COULDNT_RESOLVE_PROXY:
+	case CURLE_COULDNT_RESOLVE_HOST:
+		return "dns_failed";
+	case CURLE_OPERATION_TIMEDOUT:
+		return "timeout";
+	case CURLE_COULDNT_CONNECT:
+		return "connection_failed";
+	case CURLE_SSL_CONNECT_ERROR:
+	case CURLE_PEER_FAILED_VERIFICATION:
+	case CURLE_SSL_CACERT_BADFILE:
+		return "tls_failed";
+	default:
+		return "transport_failed";
+	}
+}
+
 static inline publisher_status http_result(transfer *transfer_state,
-	CURLcode result, long response, publisher_error *error)
+	CURLcode result, long response, const char *path, publisher_error *error)
 {
 	publisher_status status = PUBLISHER_OK;
 	char message[128];
@@ -2090,6 +2118,12 @@ static inline publisher_status http_result(transfer *transfer_state,
 		status = px_fail(error, PUBLISHER_INTEGRITY,
 			"Truncated or unsupported HTTP content "
 			"encoding");
+	}
+	if (status != PUBLISHER_OK) {
+		const char *level = status == PUBLISHER_NOT_FOUND ||
+			status == PUBLISHER_CANCELLED ? "debug" : "error";
+		px_log(level, "http", http_reason(status, result, response),
+			status, path, "curl", (int)result, response);
 	}
 	if (error && status != PUBLISHER_OK) {
 		error->native_code = (int)result;
@@ -2173,6 +2207,8 @@ static inline publisher_status fetch_http(const char *path,
 	if (!curl) {
 		publisher_status status = px_fail(error, PUBLISHER_NETWORK,
 			"Cannot initialize HTTP transport");
+		px_log("error", "http", "initialization_failed", status,
+			path, "curl", (int)initialized);
 		if (error)
 			error->native_code = (int)initialized;
 		return status;
@@ -2186,7 +2222,7 @@ static inline publisher_status fetch_http(const char *path,
 	long response = 0;
 	curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &response);
 	publisher_status status = http_result(transfer_state, result, response,
-		error);
+		path, error);
 	if (status == PUBLISHER_OK && transfer_state->range &&
 	    transfer_state->range->timing) {
 		curl_off_t first = 0, total = 0;
@@ -2477,7 +2513,8 @@ static publisher_status pump_http_range(px_http_range_reader *reader,
 	if (reader->done && (reader->result != CURLE_OK ||
 	    body->count != reader->target || reader->target == body->limit ||
 	    reader->pending != body->limit - body->count))
-		return http_result(body, reader->result, reader->response, error);
+		return http_result(body, reader->result, reader->response,
+			reader->path, error);
 	return PUBLISHER_OK;
 }
 

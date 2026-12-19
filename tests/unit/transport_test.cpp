@@ -290,6 +290,34 @@ TEST_F(Transport, PackedNativeProviderReadsAndVerifiesExactVersion)
 	publisher_version_free(&captured);
 }
 
+TEST_F(Transport, LogsRedactedHttpFailuresWithoutAnErrorOutput)
+{
+	for (int code : {403, 404, 501}) {
+		publisher_test::HttpServer server(temporary.path);
+		server.respond("/snapshots/empty.bin", code, "failed");
+		std::string root = server.url;
+		root.insert(root.find("://") + 3, "login:password@");
+		publisher_diagnostic event{};
+		auto old = publisher_set_thread_logger({
+			[](const publisher_diagnostic *e, void *state) {
+				if (!strcmp(e->operation, "http"))
+					*(publisher_diagnostic *)state = *e;
+			}, &event});
+		publisher_release *release = nullptr;
+		auto status = publisher_read_release(root.c_str(), "empty",
+			nullptr, nullptr, &release, nullptr);
+		publisher_set_thread_logger(old);
+		EXPECT_EQ(status, code == 404 ? PUBLISHER_NOT_FOUND :
+			PUBLISHER_NETWORK);
+		EXPECT_STREQ(event.reason, "http_status");
+		EXPECT_STREQ(event.domain, "curl");
+		EXPECT_EQ(event.http_status, code);
+		EXPECT_EQ(event.location, server.url + "/snapshots/empty.bin");
+		EXPECT_STREQ(event.level, code == 404 ? "debug" : "error");
+		publisher_release_free(&release);
+	}
+}
+
 TEST_F(Transport, HttpFailureIdentifiesEndpointAndResponseStatus)
 {
 	publisher_test::HttpServer server(temporary.path);

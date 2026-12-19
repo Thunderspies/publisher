@@ -1,5 +1,6 @@
 #include "../launcher_support.hpp"
 #include <chrono>
+#include <sstream>
 #include <gtest/gtest.h>
 #include <cucumber-cpp/autodetect.hpp>
 #include <piggle/piggle.h>
@@ -507,17 +508,39 @@ THEN("^the launcher reports one ignored range error in (text|JSON) output$")
 	EXPECT_EQ(result.exit_code, 1);
 	EXPECT_TRUE(result.output.empty());
 	ASSERT_FALSE(result.error.empty());
-	EXPECT_EQ(result.error.find('\n'), result.error.size() - 1);
-	EXPECT_NE(result.error.find("/packs/"), std::string::npos);
-	EXPECT_NE(result.error.find("Host ignored the HTTP byte-range request "
+	std::istringstream lines(result.error);
+	std::string line;
+	std::string terminal;
+	size_t terminal_count = 0;
+	bool range_failure = false;
+	while (std::getline(lines, line)) {
+		if (line.rfind("{\"error\":", 0) == 0 ||
+		    line.rfind("publisher-launcher: ", 0) == 0) {
+			++terminal_count;
+			terminal = line;
+			continue;
+		}
+		EXPECT_NE(line.find("\"level\":\"error\""), std::string::npos)
+			<< line;
+		if (line.find("\"reason\":\"invalid_response\"") !=
+		    std::string::npos) {
+			EXPECT_NE(line.find("\"http_status\":200"), std::string::npos);
+			EXPECT_NE(line.find("/packs/"), std::string::npos);
+			range_failure = true;
+		}
+	}
+	EXPECT_TRUE(range_failure);
+	EXPECT_EQ(terminal_count, 1u);
+	EXPECT_NE(terminal.find("/packs/"), std::string::npos);
+	EXPECT_NE(terminal.find("Host ignored the HTTP byte-range request "
 		"(expected 206 Partial Content, got 200 OK)."),
-		std::string::npos) << result.error;
+		std::string::npos) << terminal;
 	if (format == "JSON") {
-		EXPECT_EQ(result.error.front(), '{');
-		EXPECT_NE(result.error.find("\"http_status\":200"),
+		EXPECT_EQ(terminal.rfind("{\"error\":", 0), 0u);
+		EXPECT_NE(terminal.find("\"http_status\":200"),
 			std::string::npos);
 	} else {
-		EXPECT_EQ(result.error.find("publisher-launcher: "), 0u);
+		EXPECT_EQ(terminal.find("publisher-launcher: "), 0u);
 	}
 }
 
