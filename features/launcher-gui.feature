@@ -7,6 +7,11 @@ Feature: Play a channel from the desktop launcher
     Then About is skipped on reopening version "1.0.0"
     And About is due for launcher version "1.1.0"
 
+  Scenario: View the current launcher log
+    Given the launcher has written a diagnostic log
+    When I choose View Log in the desktop launcher
+    Then the launcher requests opening that log file
+
   Scenario: Restore the default index when no subscriptions remain
     Given a desktop launcher with a default index and no saved options
     When I open the desktop launcher

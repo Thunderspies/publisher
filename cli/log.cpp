@@ -111,22 +111,46 @@ void cli_enable_logging(cli_log_output *output)
 	publisher_set_thread_logger({write_event, output});
 }
 
-static char *data_directory()
-{
 #ifdef _WIN32
-	const wchar_t *base = _wgetenv(L"APPDATA");
-	if (!base || !*base)
+static char *utf8_environment(const wchar_t *name)
+{
+	const wchar_t *value = _wgetenv(name);
+	if (!value || !*value)
 		return NULL;
 	int count = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
-		base, -1, NULL, 0, NULL, NULL);
+		value, -1, NULL, 0, NULL, NULL);
 	char *utf8 = count ? (char *)malloc((size_t)count) : NULL;
 	if (!utf8 || !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
-		base, -1, utf8, count, NULL, NULL)) {
+		value, -1, utf8, count, NULL, NULL)) {
 		free(utf8);
 		return NULL;
 	}
-	char *directory = px_join(utf8, "Publisher");
-	free(utf8);
+	return utf8;
+}
+#endif
+
+char *cli_log_path()
+{
+	if (launcher_log_path)
+		return px_strdup(launcher_log_path);
+#ifdef _WIN32
+	char *configured = utf8_environment(L"PUBLISHER_LOG");
+#else
+	char *configured = px_strdup(getenv("PUBLISHER_LOG"));
+#endif
+	char *absolute = NULL;
+	if (configured && *configured)
+		px_absolute(configured, &absolute, NULL);
+	free(configured);
+	return absolute;
+}
+
+static char *data_directory()
+{
+#ifdef _WIN32
+	char *base = utf8_environment(L"APPDATA");
+	char *directory = base ? px_join(base, "Publisher") : NULL;
+	free(base);
 	return directory;
 #else
 	const char *base = getenv("XDG_DATA_HOME");
@@ -149,7 +173,16 @@ void cli_start_launcher_log()
 	cli_enable_logging();
 	const char *override = getenv("PUBLISHER_LOG");
 	if (override && *override) {
-		/* Preserve the explicitly selected append-only destination. */
+		/* Open the configured file even before the first event. */
+		char *path = cli_log_path();
+		FILE *file = open_log(path);
+		if (file) {
+			fclose(file);
+			launcher_log_path = path;
+			atexit(clear_launcher_log);
+		} else {
+			free(path);
+		}
 		return;
 	}
 	char *directory = data_directory();

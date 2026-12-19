@@ -264,6 +264,27 @@ TEST_F(LauncherRenderer, MenusDispatchOnlyAvailableActions)
 	EXPECT_EQ(click(90, 198), LAUNCHER_DISCARD);
 }
 
+TEST(LauncherPresentation, ViewLogRequiresARegularFile)
+{
+	publisher_test::TemporaryDirectory directory;
+	auto open = [](const char *) {
+		ADD_FAILURE() << "Unexpected file opening request";
+		return true;
+	};
+	auto folder = directory.path.u8string();
+	auto missing = (directory.path / "missing.log").u8string();
+	EXPECT_FALSE(launcher_open_log(nullptr, open));
+	EXPECT_FALSE(launcher_open_log(folder.c_str(), open));
+	EXPECT_FALSE(launcher_open_log(missing.c_str(), open));
+}
+
+TEST_F(LauncherRenderer, HelpMenuDispatchesViewLog)
+{
+	frame(0, 0, false);
+	click(230, 18);
+	EXPECT_EQ(click(230, 162), LAUNCHER_VIEW_LOG);
+}
+
 TEST_F(LauncherRenderer, HelpMenuReopensAboutAfterDismissal)
 {
 	about = true;
@@ -272,7 +293,7 @@ TEST_F(LauncherRenderer, HelpMenuReopensAboutAfterDismissal)
 	EXPECT_FALSE(about);
 	click(230, 18);
 	EXPECT_FALSE(about);
-	click(230, 234);
+	click(230, 270);
 	EXPECT_TRUE(about);
 	click(430, 334);
 	EXPECT_FALSE(about);

@@ -1490,6 +1490,16 @@ static void dispatch(launcher_window *app, launcher_command action, size_t row)
 		SDL_free(path);
 		break;
 	}
+	case LAUNCHER_VIEW_LOG: {
+		char *path = cli_log_path();
+		if (!launcher_open_log(path, SDL_OpenURL))
+			SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,
+				"Cannot open log", path ? path :
+				"The launcher log is unavailable.",
+				app->render.window);
+		free(path);
+		break;
+	}
 	case LAUNCHER_EXIT:
 		request_close(app);
 		break;

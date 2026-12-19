@@ -57,6 +57,7 @@ launcher_command launcher_menu(publisher_gui_renderer *render, float row,
 		{"Launcher documentation", LAUNCHER_DOCUMENTATION},
 		{"Release notes", LAUNCHER_NOTES},
 		{"Report an issue", LAUNCHER_ISSUES},
+		{"View Log", LAUNCHER_VIEW_LOG},
 		{"View source on GitHub", LAUNCHER_SOURCE},
 		{"Check for updates...", LAUNCHER_CHECK, controls.check},
 		{"About Sweet Tea", LAUNCHER_ABOUT}
@@ -116,4 +117,11 @@ void launcher_open_folder(publisher_gui_renderer *render, const char *path)
 		SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,
 			"Cannot open folder", path ? path : SDL_GetError(),
 			render->window);
+}
+
+bool launcher_open_log(const char *path, bool (*open)(const char *))
+{
+	SDL_PathInfo info = {};
+	return path && SDL_GetPathInfo(path, &info) &&
+		info.type == SDL_PATHTYPE_FILE && open(path);
 }

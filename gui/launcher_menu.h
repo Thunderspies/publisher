@@ -20,6 +20,7 @@ enum launcher_command {
 	LAUNCHER_DOCUMENTATION,
 	LAUNCHER_NOTES,
 	LAUNCHER_ISSUES,
+	LAUNCHER_VIEW_LOG,
 	LAUNCHER_SOURCE,
 	LAUNCHER_CHECK,
 	LAUNCHER_ABOUT
@@ -43,6 +44,7 @@ launcher_command launcher_menu(publisher_gui_renderer *render, float row,
 	const launcher_controls &controls);
 void launcher_open_link(publisher_gui_renderer *render,
 	launcher_command action);
+bool launcher_open_log(const char *path, bool (*open)(const char *));
 void launcher_open_folder(publisher_gui_renderer *render, const char *path);
 
 #endif

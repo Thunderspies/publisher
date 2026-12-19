@@ -1,6 +1,8 @@
 #include "../launcher_support.hpp"
 #include "../../gui/arguments.h"
 #include "../../gui/launcher.h"
+#include "../../gui/launcher_menu.h"
+#include "../../cli/log.h"
 #include "../../gui/launcher_actions.h"
 #include "../../launcher/catalog.h"
 #include <nuklear.h>
@@ -18,6 +20,12 @@ namespace fs = std::filesystem;
 
 namespace launcher_gui_acceptance {
 namespace {
+
+struct LogScenario {
+	publisher_test::TemporaryDirectory directory;
+	fs::path path = directory.path / "launcher diagnostics.log";
+	bool requested = false;
+};
 
 struct AboutScenario {
 	publisher_test::TemporaryDirectory directory;
@@ -196,6 +204,46 @@ std::string read_value(std::istream &stream)
 	return value;
 }
 
+}
+
+GIVEN("^the launcher has written a diagnostic log$")
+{
+	ScenarioScope<LogScenario> scenario;
+	publisher_test::write(scenario->path, "{\"reason\":\"failed\"}\n");
+}
+
+WHEN("^I choose View Log in the desktop launcher$")
+{
+	ScenarioScope<LogScenario> scenario;
+	const char *previous = getenv("PUBLISHER_LOG");
+	std::string saved = previous ? previous : "";
+#ifdef _WIN32
+	_putenv_s("PUBLISHER_LOG", scenario->path.string().c_str());
+#else
+	setenv("PUBLISHER_LOG", scenario->path.c_str(), 1);
+#endif
+	char *path = cli_log_path();
+#ifdef _WIN32
+	_putenv_s("PUBLISHER_LOG", saved.c_str());
+#else
+	if (saved.empty())
+		unsetenv("PUBLISHER_LOG");
+	else
+		setenv("PUBLISHER_LOG", saved.c_str(), 1);
+#endif
+	ASSERT_NE(path, nullptr);
+	EXPECT_EQ(fs::u8path(path), scenario->path);
+	scenario->requested = launcher_open_log(path, [](const char *file) {
+		return publisher_test::read(fs::u8path(file)) ==
+			"{\"reason\":\"failed\"}\n";
+	});
+	free(path);
+}
+
+THEN("^the launcher requests opening that log file$")
+{
+	ScenarioScope<LogScenario> scenario;
+	EXPECT_TRUE(scenario->requested);
 }
 
 GIVEN("^I have not opened the desktop launcher before$")
