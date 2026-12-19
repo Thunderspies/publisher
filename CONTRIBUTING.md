@@ -32,6 +32,35 @@ Follow the [Linux kernel coding style][style] with these extra restrictions.
 
 [style]: https://docs.kernel.org/process/coding-style.html
 
+# Error reporting and logging
+
+New features and changes to existing operations must report actionable
+failures through the status and error contract and the structured diagnostic
+framework described in [the API contract](docs/api.md#structured-logging).
+Use the framework for error reporting in library, CLI, and GUI code. Do not
+introduce independent error logging sinks in operations.
+
+- Capture native error codes immediately when a filesystem, network, database,
+  or other subsystem call fails. Record the domain, operation, reason, status,
+  and available HTTP status. Use the shared diagnostic and classification
+  helpers (`px_log` and `px_log_file` for internal producers) and extend
+  them for new failure reasons when necessary.
+- Include the context needed to diagnose the failure, such as the affected
+  file, repository, exact version, or required and available space. Redact URL
+  credentials, queries, and fragments before delivery. Keep secrets out of log
+  records.
+- Use error severity for failed operations, warning severity for recoverable
+  conditions that need attention, and debug severity for expected probes or
+  alternate-provider misses. Report exhausted searches as failures only after
+  all eligible sources have been checked. Preserve the documented fallback,
+  cancellation, and transaction semantics.
+- Emit diagnostics even if the caller does not provide a `publisher_error`
+  output. Keep logging optional for library callers and route application
+  diagnostics through the common sink. Logging failures must never replace
+  the original operation result.
+- Add or revise tests to verify the classification and context of meaningful
+  failure cases, including expected fallback behavior where applicable.
+
 # Commits
 
 Keep changes in commits as complete and concise as possible. Do not attempt to

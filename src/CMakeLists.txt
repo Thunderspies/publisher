@@ -20,7 +20,7 @@ endif()
 
 # The executable has its own core without Windows DLL import/export flags.
 # Keep the installed shared SDK and its dependency boundary unchanged.
-add_library(publisher_read STATIC ${publisher_read_sources})
+add_library(publisher_read STATIC ${publisher_read_sources} ../cli/log.cpp)
 target_link_libraries(publisher_read PRIVATE yyjson CURL::libcurl
 	mbedcrypto zlib-ng)
 add_library(publisher_static STATIC ${publisher_authoring_sources})

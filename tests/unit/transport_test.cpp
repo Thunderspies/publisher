@@ -8,6 +8,18 @@
 
 namespace {
 
+TEST(Diagnostics, RestoresPreviousThreadLogger)
+{
+	int calls = 0;
+	publisher_logger logger = {
+		[](const publisher_diagnostic *, void *) {}, &calls};
+	auto previous = publisher_set_thread_logger(logger);
+	auto active = publisher_set_thread_logger(previous);
+	EXPECT_EQ(active.write, logger.write);
+	EXPECT_EQ(active.state, &calls);
+	EXPECT_EQ(previous.write, nullptr);
+}
+
 struct ProgressEvent {
 	std::string phase;
 	std::string path;

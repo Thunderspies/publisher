@@ -1,3 +1,4 @@
+#include "../cli/log.h"
 #include <publisher/publisher.h>
 #include <yyjson.h>
 #include "progress.h"
@@ -2078,6 +2079,7 @@ static int dispatch_tree(options *o)
 
 static int run(int argc, char **argv)
 {
+	cli_enable_logging();
 	if (argc > 1 && !strcmp(argv[1], "pack"))
 		return publisher_pack_command(argc - 2, argv + 2);
 	if (argc > 1 && !strcmp(argv[1], "--gui")) {
@@ -2094,6 +2096,10 @@ static int run(int argc, char **argv)
 	}
 	options o{};
 	cli_progress_state display{};
+	cli_log_output log_output = {[](void *state) {
+		cli_progress_finish((cli_progress_state *)state);
+	}, &display};
+	cli_enable_logging(&log_output);
 	o.progress_display = &display;
 	int result = parse(argc, argv, &o);
 	if (!result && !o.count)
@@ -2143,6 +2149,7 @@ static int run(int argc, char **argv)
 	}
 	finish_progress(&o);
 	cli_progress_clear(&display);
+	cli_enable_logging();
 	free(o.positional);
 	free(o.arguments);
 	return result < 0 ? 0 : result;

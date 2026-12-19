@@ -129,6 +129,61 @@ static void diagnostic_location(const char *location, char out[193])
 	diagnostic_append(out, 193, used, host, (size_t)(end - host));
 }
 
+static thread_local publisher_logger logger;
+
+publisher_logger publisher_set_thread_logger(publisher_logger next)
+{
+	publisher_logger previous = logger;
+	logger = next;
+	return previous;
+}
+
+bool px_logging()
+{
+	return logger.write != NULL;
+}
+
+void px_deliver(const publisher_diagnostic *event)
+{
+	if (!px_logging())
+		return;
+	int saved = errno;
+#ifdef _WIN32
+	DWORD last = GetLastError();
+#endif
+	publisher_logger active = publisher_set_thread_logger({});
+	active.write(event, active.state);
+	publisher_set_thread_logger(active);
+	errno = saved;
+#ifdef _WIN32
+	SetLastError(last);
+#endif
+}
+
+void px_log(const char *level, const char *operation, const char *reason,
+	publisher_status status, const char *location, const char *domain,
+	int code, long http, const char *resource, const char *version,
+	size_t repositories)
+{
+	if (!px_logging())
+		return;
+	publisher_diagnostic event = {};
+	event.level = level;
+	event.operation = operation;
+	event.reason = reason;
+	event.domain = domain;
+	event.status = status;
+	event.native_code = code;
+	event.http_status = http;
+	event.repositories = repositories;
+	diagnostic_location(location, event.location);
+	diagnostic_location(resource, event.resource);
+	if (version)
+		memcpy(event.version, version,
+			px_utf8_prefix(version, sizeof(event.version) - 1));
+	px_deliver(&event);
+}
+
 void px_error_context(publisher_error *error, const char *operation,
 	const char *location)
 {

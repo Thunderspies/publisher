@@ -1,3 +1,4 @@
+#include "../cli/log.h"
 #include "controller.h"
 #include "files.h"
 #include "defaults.h"
@@ -1379,6 +1380,7 @@ static void resolve_draft_names(publisher_workspace *workspace,
 
 static int worker(void *state)
 {
+	cli_enable_logging();
 	gui_controller *controller = (gui_controller *)state;
 	gui_snapshot *snapshot = controller->completion;
 	publisher_workspace *workspace = nullptr;

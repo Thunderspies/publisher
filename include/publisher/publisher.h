@@ -51,6 +51,39 @@ typedef struct publisher_error {
 	char message[512];
 } publisher_error;
 
+/* Diagnostic identifiers are static ASCII strings. Locations are bounded
+ * UTF-8 display text with URL credentials, queries and fragments removed.
+ * The event is borrowed for the duration of the callback.
+ */
+typedef struct publisher_diagnostic {
+	const char *level;
+	const char *operation;
+	const char *reason;
+	const char *domain;
+	publisher_status status;
+	int native_code;
+	long http_status;
+	char location[193];
+	char resource[193];
+	char version[129];
+	size_t repositories;
+	uint64_t required_bytes;
+	uint64_t available_bytes;
+} publisher_diagnostic;
+
+typedef void (*publisher_log_fn)(const publisher_diagnostic *, void *);
+
+typedef struct publisher_logger {
+	publisher_log_fn write;
+	void *state;
+} publisher_logger;
+
+/* Install on this calling thread and return the previous logger. Restore
+ * it before releasing state. A zero-initialized logger disables delivery.
+ */
+PUBLISHER_API publisher_logger publisher_set_thread_logger(
+	publisher_logger logger);
+
 /* File placement belongs to a release, not to its version metadata.
 	* AUTO lets selection infer a placement. */
 typedef enum publisher_file_kind {

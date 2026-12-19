@@ -1,4 +1,5 @@
 #include "../support.hpp"
+#include "../../cli/log.h"
 #include "../../launcher/catalog.h"
 #include "../../launcher/internal.h"
 #include "../../launcher/pool.h"
@@ -6,12 +7,50 @@
 #include "../../src/low_level.hpp"
 #include <gtest/gtest.h>
 #include <chrono>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <future>
 
 namespace {
+
+TEST(LauncherLogging, EmitsOnlyErrorsToStderrWithoutAFile)
+{
+	const char *configured = getenv("PUBLISHER_LOG");
+	std::string saved = configured ? configured : "";
+#ifdef _WIN32
+	_putenv_s("PUBLISHER_LOG", "");
+#else
+	unsetenv("PUBLISHER_LOG");
+#endif
+	auto previous = publisher_set_thread_logger({});
+	int boundaries = 0;
+	cli_log_output output = {[](void *state) {
+		++*(int *)state;
+	}, &boundaries};
+	testing::internal::CaptureStderr();
+	cli_enable_logging(&output);
+	px_log("debug", "example", "expected_miss", PUBLISHER_NOT_FOUND);
+	px_log("error", "example", "permission_denied", PUBLISHER_IO,
+		"test-path", "errno", EACCES);
+	cli_enable_logging();
+	px_log("error", "example", "timeout", PUBLISHER_NETWORK,
+		"https://example.invalid", "curl", 28);
+	auto captured = testing::internal::GetCapturedStderr();
+	publisher_set_thread_logger(previous);
+#ifdef _WIN32
+	_putenv_s("PUBLISHER_LOG", saved.c_str());
+#else
+	if (!saved.empty())
+		setenv("PUBLISHER_LOG", saved.c_str(), 1);
+#endif
+	EXPECT_EQ(boundaries, 1);
+	EXPECT_NE(captured.find("\"reason\":\"permission_denied\""),
+		std::string::npos);
+	EXPECT_NE(captured.find("\"reason\":\"timeout\""), std::string::npos);
+	EXPECT_EQ(captured.find("expected_miss"), std::string::npos);
+}
 
 TEST(LauncherPool, KeepsBorrowedProgressPathStableDuringCallback)
 {

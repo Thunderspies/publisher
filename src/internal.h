@@ -72,6 +72,14 @@ struct publisher_workspace {
 	* reads append an uncounted NUL. Existing unsafe paths are errors. */
 publisher_status px_native_repository(const char *repository, char **out,
 	publisher_error *error);
+bool px_logging();
+void px_deliver(const publisher_diagnostic *event);
+void px_log(const char *level, const char *operation, const char *reason,
+	publisher_status status, const char *location = NULL,
+	const char *domain = "publisher", int code = 0, long http = 0,
+	const char *resource = NULL, const char *version = NULL,
+	size_t repositories = 0);
+
 publisher_status px_fail(
 	publisher_error *error, publisher_status status, const char *message);
 void px_clear(publisher_error *error);

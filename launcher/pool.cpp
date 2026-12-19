@@ -31,6 +31,8 @@ struct pl_worker {
 	publisher_status status;
 	publisher_error error;
 	bool changed;
+	bool pending;
+	publisher_diagnostic diagnostic;
 	publisher_progress event;
 	progress_path paths[2];
 	bool path_slot;
@@ -47,6 +49,7 @@ struct pl_pool {
 #endif
 	size_t count;
 	bool stop;
+	bool logging;
 	pl_worker *workers;
 };
 
@@ -120,6 +123,24 @@ static const char *copy_progress_path(progress_path *slot, const char *path)
 	return slot->text;
 }
 
+/* Keep one outstanding event per worker. Only the caller invokes the
+ * application callback. Pool shutdown releases blocked producers.
+ */
+static void worker_log(const publisher_diagnostic *event, void *state)
+{
+	pl_worker *worker = (pl_worker *)state;
+	pl_pool *pool = worker->pool;
+	lock(pool);
+	while (worker->pending && !pool->stop)
+		wait_change(pool, false);
+	if (!pool->stop) {
+		worker->diagnostic = *event;
+		worker->pending = true;
+		wake(pool);
+	}
+	unlock(pool);
+}
+
 static int worker_progress(const publisher_progress *event, void *state)
 {
 	pl_worker *worker = (pl_worker *)state;
@@ -150,6 +171,8 @@ static void *worker_main(void *state)
 {
 	pl_worker *worker = (pl_worker *)state;
 	pl_pool *pool = worker->pool;
+	if (pool->logging)
+		publisher_set_thread_logger({worker_log, worker});
 	lock(pool);
 	while (!pool->stop) {
 		if (!worker->ready) {
@@ -232,6 +255,7 @@ publisher_status pl_pool_open(size_t count, pl_pool **out,
 		free(pool);
 		return px_fail(error, PUBLISHER_IO, "Cannot initialize pool");
 	}
+	pool->logging = px_logging();
 	for (; pool->count < count; ++pool->count) {
 		pl_worker *worker = &pool->workers[pool->count];
 		worker->pool = pool;
@@ -272,6 +296,15 @@ publisher_status pl_pool_wait(pl_pool *pool, publisher_progress_fn progress,
 		bool reported = false;
 		for (size_t i = 0; i < pool->count; ++i) {
 			pl_worker *worker = &pool->workers[i];
+			if (worker->pending) {
+				auto event = worker->diagnostic;
+				worker->pending = false;
+				wake(pool);
+				unlock(pool);
+				px_deliver(&event);
+				lock(pool);
+				reported = true;
+			}
 			if (worker->changed) {
 				reported = true;
 				char phase[sizeof(worker->phase)];
@@ -288,7 +321,8 @@ publisher_status pl_pool_wait(pl_pool *pool, publisher_progress_fn progress,
 					return status;
 				lock(pool);
 			}
-			if (worker->complete && !worker->changed) {
+			if (worker->complete && !worker->changed &&
+			    !worker->pending) {
 				*out = {i, worker->status, worker->error};
 				worker->complete = false;
 				unlock(pool);

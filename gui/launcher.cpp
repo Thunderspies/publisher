@@ -1,3 +1,4 @@
+#include "../cli/log.h"
 #include "launcher.h"
 #include "defaults.h"
 #include "launcher_actions.h"
@@ -202,6 +203,7 @@ static int track_launcher_download(const publisher_progress *event, void *state)
 
 static int SDLCALL update_launcher(void *state)
 {
+	cli_enable_logging();
 	auto *work = (self_update_work *)state;
 	launcher_task *task = &work->task;
 	if (work->stage == SELF_UPDATE_CHECK) {
@@ -237,6 +239,7 @@ static void clear_self_update(self_update_work *work)
 
 static int SDLCALL fetch_data(void *state)
 {
+	cli_enable_logging();
 	auto *work = (catalog_work *)state;
 	launcher_task *task = &work->task;
 	switch (work->kind) {
@@ -260,6 +263,7 @@ static int SDLCALL fetch_data(void *state)
 
 static int SDLCALL use_installation(void *state)
 {
+	cli_enable_logging();
 	auto *work = (install_work *)state;
 	launcher_task *task = &work->task;
 	if (work->kind == INSTALL_UPDATE || work->kind == INSTALL_REPAIR) {

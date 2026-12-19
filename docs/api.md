@@ -37,6 +37,75 @@ boundary, it finishes the private baseline update and preserves success. A late
 database failure can leave a published release occupying its name; diagnostics
 identify that outcome. These rules do not promise cross-resource crash recovery.
 
+## Structured logging
+
+The optional diagnostic callback exposes events from instrumented operations,
+including expected repository lookup misses and the causes of failures.
+Continue to use the returned `publisher_status` and optional `publisher_error`
+as the operation result. Events can be emitted even when the error output is
+NULL, and an operation may emit several events or none.
+
+Register a `publisher_logger` with `publisher_set_thread_logger(logger)` on
+the thread performing the operation. The logger contains a `publisher_log_fn`
+callback and an opaque caller-owned `state` pointer. Registration returns the
+previous logger, which can be restored after the operation. A logger with a
+NULL callback disables delivery. The library does not open a log file itself.
+
+The following C11 example writes a subset of each event to a stream.
+
+```c
+#include <publisher/publisher.h>
+#include <stdio.h>
+
+static void log_event(const publisher_diagnostic *event, void *state)
+{
+	FILE *stream = state;
+	fprintf(stream, "%s %s %s %s\n", event->level,
+		event->operation, event->reason, event->location);
+}
+
+void run_operations(void)
+{
+	publisher_logger previous = publisher_set_thread_logger(
+		(publisher_logger){log_event, stderr});
+	/* Invoke Publisher operations here. */
+	publisher_set_thread_logger(previous);
+}
+```
+
+Callbacks run on the calling thread. The launcher relays diagnostic events
+from its download/staging workers to the thread running the operation.
+Keep the callback state valid until the previous logger is restored.
+Events are borrowed for the duration of the callback. Copy any data needed
+after it returns. Callbacks must not reenter the operation or its context.
+Their return type is void. Cancellation remains part of the progress callback
+contract. Multiple independent calling threads may register separate loggers.
+
+A `publisher_diagnostic` contains the following fields.
+
+| Field | Meaning |
+| --- | --- |
+| `level` | `debug`, `info`, `warning`, or `error` |
+| `operation` | Operation identifier, such as `http`, `filesystem`, or `read_version` |
+| `reason` | Specific diagnostic identifier, such as `permission_denied` or `dns_failed` |
+| `domain` | Origin of `native_code` (`errno`, `win32`, `curl`, `sqlite`, or `publisher`) |
+| `status` | The associated `publisher_status` |
+| `native_code` | Native subsystem code, when available |
+| `http_status` | HTTP response code, or zero when unavailable |
+| `location`, `resource` | Contextual display text, such as a repository URL, file path, logical name, or object digest |
+| `version` | Exact file-version identity, when available |
+| `repositories` | Number of configured repositories, when supplied by the operation |
+| `required_bytes`, `available_bytes` | Byte counts supplied by the archive space check |
+
+The level, operation, reason, and domain identifiers are static ASCII strings.
+Display fields are bounded UTF-8 strings. URL credentials, query strings, and
+fragments are removed from logged URL locations and resources. Unused context
+fields are empty or zero. Consumers should allow additional identifiers and
+interpret the fields together. For example, an HTTP 404 may be a debug event
+during an ordered repository search, while `version_not_found` reports an
+exhausted version search. An authorization failure or corrupt metadata stops
+resolution according to the existing provider contract.
+
 ## Root-bound asset ingestion
 
 `publisher_tree_init(root, repository, out, error)` requires an existing native
@@ -321,6 +390,20 @@ and change results are arrays. Verification reports `versions_checked` and
 were checked. Syntax errors exit 2, operational errors 1, accepted cancellation
 130, and success 0. Successful irreversible publication is not reclassified by
 a later signal.
+
+Both the publisher and launcher CLI and GUI modes write error-level diagnostic
+events to stderr as newline-delimited JSON, even without a log file. These
+records carry the diagnostic fields above, a Unix timestamp, and a status
+name. They supplement the existing operation-result errors. Consumers of
+`--json` stderr must read records line by line and distinguish structured
+events by their `level` field, progress by `progress`, and terminal errors
+by `error`. Human mode also emits structured error events.
+
+Set `PUBLISHER_LOG` to a writable file path to enable persistent event logging
+in the publisher CLI and GUI or to select a custom launcher log destination.
+See the [launcher guide](launcher.md) for launcher log locations and retention.
+File logging includes all event levels and is independent of the `--json`
+and `--progress` options.
 
 `--progress auto|always|never` controls stderr progress. Auto detects a terminal.
 Human frames use readable activity names and byte units without exposing internal

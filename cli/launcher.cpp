@@ -1,3 +1,4 @@
+#include "../cli/log.h"
 #include "../launcher/internal.h"
 #ifdef PUBLISHER_BUILD_GUI
 #include "../gui/launcher.h"
@@ -590,6 +591,7 @@ static publisher_status read_index_selection(launcher_options *options,
 
 static int run(int argc, char **argv)
 {
+	cli_enable_logging();
 	if (argc == 1) {
 #ifdef PUBLISHER_BUILD_GUI
 #ifdef _WIN32
@@ -604,6 +606,10 @@ static int run(int argc, char **argv)
 #endif
 	}
 	launcher_options options{};
+	cli_log_output log_output = {[](void *state) {
+		cli_progress_finish((cli_progress_state *)state);
+	}, &options.display};
+	cli_enable_logging(&log_output);
 	int result = parse(argc, argv, &options);
 	if (!result) {
 		size_t width = 0;
@@ -621,6 +627,7 @@ static int run(int argc, char **argv)
 					"Cannot allocate progress display");
 				free(options.indexes);
 				free(options.repositories);
+				cli_enable_logging();
 				return diagnostic(&options, PUBLISHER_MEMORY,
 					&error, 0);
 			}
@@ -691,6 +698,7 @@ static int run(int argc, char **argv)
 	}
 	cli_progress_finish(&options.display);
 	cli_progress_clear(&options.display);
+	cli_enable_logging();
 	free(options.indexes);
 	free(options.repositories);
 	free(options.selected_repositories);
