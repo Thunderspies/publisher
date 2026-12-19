@@ -1,5 +1,6 @@
 #include "loose_resume.h"
 #include "../src/util.h"
+#include <errno.h>
 #include <string.h>
 
 #ifdef _WIN32
@@ -85,9 +86,12 @@ static publisher_status record_offset(loose_resume *resume, uint64_t offset,
 		unsigned char bytes[8];
 		for (size_t i = 0; i < sizeof(bytes); ++i)
 			bytes[i] = (unsigned char)(offset >> (8 * i));
-		if (fwrite(bytes, 1, sizeof(bytes), receipt) != sizeof(bytes))
+		if (fwrite(bytes, 1, sizeof(bytes), receipt) != sizeof(bytes)) {
+			px_log_file(PUBLISHER_IO, "Write checkpoint", next,
+				errno);
 			status = px_fail(error, PUBLISHER_IO,
 				"Cannot write loose checkpoint");
+		}
 	}
 	if (status == PUBLISHER_OK)
 		status = pl_file_flush(receipt, error);
@@ -127,9 +131,12 @@ static publisher_status read_resumable_loose(void *opaque,
 		bytes, capacity, length, error);
 	if (status != PUBLISHER_OK || !*length)
 		return status;
-	if (fwrite(bytes, 1, *length, resume->output) != *length)
+	if (fwrite(bytes, 1, *length, resume->output) != *length) {
+		px_log_file(PUBLISHER_IO, "Append payload", resume->stage,
+			errno);
 		return px_fail(error, PUBLISHER_IO,
 			"Cannot append staged loose payload");
+	}
 	resume->written += *length;
 	if (resume->written - resume->durable >= checkpoint_bytes)
 		return record_offset(resume, resume->written, error);
