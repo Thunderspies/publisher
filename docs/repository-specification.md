@@ -30,13 +30,16 @@ SHA256 of those raw bytes. Different names or metadata can share one object.
 A **release** is a complete desired selection of file names and exact versions,
 with archive placement and optional launch settings. A **channel** is a mutable
 name selecting one release in its release collection. Releases have no parent,
-overlay, implicit additions, or runtime inheritance.
+overlay, implicit additions, or runtime inheritance. A launcher can explicitly
+select additional independent releases as overlays under section 4.1.
 
 A **workspace** holds a private exact release draft and a writable release
 collection, with zero or more named native file repositories. A nonempty
 connection list has exactly one active connection; an empty list has none.
 An **asset tree** holds
-source-relative ingestion settings and disposable memoization independently. A **launcher installation** is a materialization of one complete release.
+source-relative ingestion settings and disposable memoization independently.
+A **launcher installation** materializes one complete target derived from
+the selected base release and any consumer-selected overlays.
 Private state formats are implementation choices; public repository bytes are
 specified here and in the wire format.
 
@@ -86,8 +89,8 @@ Neither the release nor metadata needs to share an object's host.
 The distribution model is **federated**: independently operated release
 collections and file repositories interoperate through common formats and
 repository-independent file and object identities. Consumers assemble their
-subscriptions through configuration. One release collection supplies the chosen
-snapshot; the ordered file repositories supply exact metadata, payloads, and
+subscriptions through configuration. Each snapshot comes from its selected
+release collection. Ordered file repositories supply exact metadata, payloads and
 cached headers using the lookup rules in section 2.
 
 Release and channel names are scoped to their release collection. The same
@@ -99,8 +102,7 @@ without changing the selected release.
 A mod can publish new file versions in its own repository and retain exact
 references to unchanged i24 versions in a complete release manifest. Consumers
 subscribe to the relevant file repositories. Importing a base copies its
-selection once; installation uses the resulting complete snapshot without a
-runtime merge with the base release.
+selection once. Installation never follows that authoring relationship.
 
 Federation defines no automatic provider discovery, server membership,
 synchronization, replication, or cross-host publication transaction. It
@@ -656,16 +658,42 @@ Independent consumer APIs retain ordered-provider verification from section 2.4.
 
 ### 4.1 Planning and verification
 
-Resolve one target release as in section 2. Validate manifest structure,
+Resolve the base release and each explicitly enabled overlay as in section 2.
+For each snapshot independently, validate manifest structure,
 individual names and archive paths, unique canonical selections, fingerprint
 bindings, and arguments before modifying the installation.
-Resolve authenticated file metadata and objects required for installation using
-the exact identity checks above. Materialization must never use a same-name replacement
-or a more recent version.
 
-The target is the full snapshot. Provider order does not establish precedence
-between same-name entries: the manifest has already selected exactly one version
-per name. There is no runtime merge with the i24 release or another mod.
+Without overlays the full base snapshot is the target. A launcher supporting
+overlays MUST apply these rules when constructing the target.
+
+1. Process the base first, then overlays in the user's load order. Group
+   selections across snapshots by the name SHA256 half of each fingerprint.
+   Keep the first placement and the last complete fingerprint for each name.
+   Omission from an overlay leaves earlier selections intact.
+2. Include every archive used by a resulting placement and every explicitly
+   empty archive from any input. A nonempty group supplying only replacement
+   versions creates no additional destination. An empty group cannot clear
+   an existing archive.
+3. Keep the base release name, entrypoint and literal arguments. Ignore
+   validated overlay launch settings. Reject any overlay selecting the base
+   entrypoint with a different fingerprint or archive placement, even if
+   a later selection would undo that change.
+4. Validate the resulting complete selection under the release format limits.
+   Only the winning versions require metadata and object acquisition. Apply
+   all installation, repair, removal and launch rules to that single target.
+
+Overlay indexes have independent alias namespaces. A qualified alias selects
+one subscription. An unqualified overlay alias must resolve uniquely for
+its kind. An enabled overlay that fails resolution MUST fail the operation.
+For live updates, read all subscribed indexes. Search explicit file roots,
+then selected channel roots, then shared roots. Within each group use base
+indexes first, then all overlay indexes in subscription order, preserving
+repeated roots. Within one overlay index, use selected channel roots in
+load order. Provider order never decides which version wins.
+
+Resolve the target's metadata and objects using the exact identity checks
+above. If a winning version is unavailable, fail acquisition. Never substitute
+an earlier layer's version or a newer version with the same logical name.
 
 A cold installation needs file metadata and the required uncached objects. A warm
 installation can retain accepted metadata and verified installed
@@ -775,6 +803,10 @@ logical payload verification. Verifying repository objects over the network
 alone does not establish installation readiness. Restoring a known good
 installation or starting over is acceptable. No rollback or automatic resume
 is required by the distribution protocol.
+
+After a change to the enabled overlays or their order, require a successful
+update or repair matching that selection before launching. Restoring the
+installed selection also restores eligibility for offline play.
 
 If `entrypoint` is null, this release supplies no game launch command. Otherwise
 it names one selected loose file. Launch that physical file with the installation

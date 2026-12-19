@@ -56,6 +56,22 @@ Feature: Play a channel from the desktop launcher
     And I damage the installed game and repair the first channel
     Then the original game is restored without starting it
 
+  Scenario: Apply one overlay order across game channels and play offline
+    Given two desktop launcher channels with playable releases
+    And two enabled overlay channels from separate indexes
+    Then matching overlay display names show their distinct index paths
+    When I save the desktop launcher options and update the first channel
+    Then the first channel is installed and the game has not started
+    And the second overlay supplies the shared file
+    When I reverse the saved overlay order
+    Then the launcher requires an update before playing
+    When I update the other desktop launcher channel
+    Then the other channel is installed at the same path
+    And the first overlay supplies the shared file
+    When I reopen the desktop launcher while both indexes are unreachable
+    And I play the installed desktop launcher channel
+    Then the game starts in the installation with the saved literal arguments
+
   @windows_registry
   Scenario Outline: Migrate Sweet Tea files once when installing a channel
     Given Sweet Tea uses <location> with <setting> in the registry

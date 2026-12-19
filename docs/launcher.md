@@ -31,8 +31,8 @@ publisher-launcher install \
 The command creates the installation directory as needed and keeps its private
 state in `game/.launcher`. Success reports the selected release name, file
 count, and archive count. A channel is resolved once for the entire operation.
-The selected snapshot supplies the complete layout:
-loose names are relative to `game`, and asset names are entries inside their
+The selected snapshot and any [enabled overlays](#apply-overlays) supply
+the complete layout. Loose names are relative to `game`. Assets go inside
 declared archives beneath `game`. Declared empty archives are created too.
 
 Unpacked file repositories contain `versions/` and `objects/`; packed ones
@@ -189,7 +189,100 @@ For install and repair, the launcher searches these lists in order.
 
 Repeated roots retain their positions. The first definition of each channel
 or snapshot name wins, including its repository list. A channel and a
-snapshot can share a name. A direct install uses only the explicit roots.
+snapshot can share a name. A direct install without overlay indexes uses
+only the explicit roots.
+
+## Apply overlays
+
+An overlay is an ordinary release selected in addition to the base game.
+Authors can publish a snapshot with just the files they want to add or
+replace. Only subscribe to sources you trust. Overlays can supply programs,
+DLLs and scripts even though the base entrypoint is protected.
+
+**The first occurrence of a file determines its placement. The last one
+determines its contents.** If the game puts `bin/costume.bin` in `data.hogg`
+and two overlays supply it in `patch.hogg`, the last overlay's version goes
+into `data.hogg`. The launcher skips `patch.hogg` if it has no new files.
+An explicitly empty archive is still created. New files get the placement
+chosen by the first overlay that supplies them.
+
+Overlays cannot remove files by leaving them out. The base supplies the
+entrypoint and literal arguments. The launcher ignores overlay launch
+settings and rejects any overlay that changes the base entrypoint file or
+puts it in an archive. A base without a launch command stays unplayable.
+
+### Desktop subscriptions and load order
+
+1. Open **Options > Overlays > Subscriptions**. Add index URLs or local
+   paths. Use the up and down arrows to change repository search order.
+2. Choose **Load order**. Select a channel from the dropdown and press
+   **Add**. The dropdown lists channels that are not enabled. Both lists
+   use the channel display name when available and its alias otherwise.
+   Matching names within one index include the aliases in brackets.
+   Matching names across indexes show the host and enough of the path
+   to distinguish the sources.
+   Local indexes show the filename and any needed parent folders. Hover
+   over an enabled channel to see its source. If the visible sources are
+   identical, the subscription number distinguishes them.
+3. Move enabled channels up or down. The bottom channel wins conflicts.
+   The cross button drops a channel from the order. Removing an index also
+   drops its channels. **Cancel** abandons the edits.
+4. Choose **Save**. This order applies to every game channel. Run **Update**
+   or **Repair installation** to apply it. Play requires the installed order
+   to match the saved selection, even after restarting the launcher.
+
+If an index reassigns an enabled alias to a different source, review the
+change and remove and add that channel again. Moving a channel to a new
+release at the same URL works normally.
+
+### Command line
+
+Both `install` and `repair` accept repeated overlay options. To search the
+textures index first and give its channel the last word on file versions, run
+
+```sh
+publisher-launcher install --index game.json --channel live \
+  --overlay-index textures.json --overlay-index costumes.json \
+  --overlay-channel 2:live --overlay-channel 1:live \
+  --install ./game
+```
+
+Number only the `--overlay-index` arguments, starting at 1. Omit the number
+and colon for a unique alias. Use `--overlay-snapshot [N:]NAME` for a fixed
+snapshot. Use `list INDEX` to inspect an individual index. The desktop
+picker lists channels only.
+
+Mix these selections with `--overlay SOURCE` for a direct snapshot,
+release JSON or channel. For a relocated channel, follow its selection
+with `--overlay-release-root ROOT`. The usual `--release-root` applies to
+the base. Repeat the selections in the desired order on each invocation.
+
+```sh
+publisher-launcher repair game/releases/channels/live.json \
+  --overlay mods/releases/channels/night.json \
+  --overlay patches/releases/snapshots/fix.bin \
+  --file-repository game/files --file-repository mods/files \
+  --file-repository patches/files --install ./game
+```
+
+Each exact lookup searches explicit `--file-repository` roots first, then
+the selected channels' own roots, then all shared roots. Within each group
+the base comes first, followed by overlay indexes in subscription order.
+Selected channels from the same overlay index contribute their own roots
+in load order. Every subscribed index contributes its shared roots, even
+if none of its channels are enabled. Repeated roots keep their positions.
+
+All supplied indexes must load for a live update. With enabled overlays,
+new installations, updates, repairs and switches require live resolution of
+the base and every overlay. Cached switching and `--offline` are unavailable.
+Play still works offline for a completed, matching desktop installation.
+Removing overlays and updating restores underlying files and removes
+obsolete owned destinations. The result reports the base release name and
+the combined file and archive counts.
+
+An overlay install never replaces a cached base channel with a combined
+snapshot. To switch back to a previously cached base offline, remove all
+enabled overlays first.
 
 ## Use the desktop launcher
 
@@ -238,9 +331,9 @@ for troubleshooting.
 
 Repeat `install` with the desired source and repository options, or the ordered
 index locations and entry name, along with the installation directory. An
-interrupted update resumes the exact selected snapshot before reading the
-channel again. Run the command again after it completes to select any newer
-release.
+interrupted update resumes the exact combined target, including its
+overlay versions, before reading channels again. Run the command again after
+it completes to select any newer release or changed overlays.
 
 The launcher saves verification records for installed destinations. Routine
 updates reuse verification for a retained version in the same location while
@@ -318,7 +411,7 @@ File/directory transitions can remove obsolete owned files and empty
 launcher-created directories. An unmanaged file blocking a required parent
 directory, or an unmanaged directory blocking a required file, causes an error.
 
-The release snapshot determines which HOGGs the launcher installs. A
+The combined target determines which HOGGs the launcher installs. A
 maintainer can group frequently changed assets into small HOGGs. Routine
 HOGG updates edit the existing archive in place. A legacy archive that
 outgrows its file tables can require moving existing data or writing a
@@ -415,6 +508,8 @@ These are representative reasons you may see in the log.
 | `provider_miss`, `version_not_found` | A provider lacks the exact version, or the search across all configured file repositories was exhausted. |
 | `object_not_found` | A required stored object could not be located. A debug-level event may be followed by a successful fallback or reuse of local data. |
 | `invalid_metadata`, `invalid_response`, `checksum_mismatch`, `sha256_mismatch`, `md5_mismatch`, `validation_failed` | Metadata, transport validation, or file verification encountered a problem. |
+| `selection_failed` | An overlay alias could not be resolved uniquely or its source changed. |
+| `protected_entrypoint` | An overlay attempted to replace or move the base executable. |
 
 Debug-level misses, including HTTP 404 responses from one repository, can
 occur during a successful installation. Check the final installation result

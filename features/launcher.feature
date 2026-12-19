@@ -11,6 +11,15 @@ Feature: Install complete releases through the CLI launcher
     And the launcher creates the declared empty archive
     And the launcher keeps its state in .launcher inside the installation
 
+  Scenario: Override, repair and restore files in their original locations
+    When I install two overlays replacing the same archived asset
+    Then the last overlay wins inside the original archive
+    When I damage the overlay addition and repair with both overlays
+    Then the last overlay wins inside the original archive
+    When I install the launcher snapshot from a local file
+    Then the launcher installs the selected loose and archived bytes
+    And the overlay addition is removed
+
   Scenario: Trace a missing exact version across file repositories
     When I install with logging and two empty file repositories
     Then the launcher log identifies the missing version after both probes

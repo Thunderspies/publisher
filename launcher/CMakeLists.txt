@@ -1,7 +1,7 @@
 find_package(Threads REQUIRED)
 add_library(launcher_core STATIC install.cpp state.cpp source.cpp archive.cpp
 	platform.cpp packed.cpp pool.cpp transaction.cpp loose_resume.cpp
-	index.cpp catalog.cpp process.cpp retention.cpp)
+	index.cpp catalog.cpp process.cpp retention.cpp overlay.cpp)
 target_include_directories(launcher_core PUBLIC
 	"${PROJECT_SOURCE_DIR}/include")
 target_link_libraries(launcher_core PUBLIC publisher_read yyjson

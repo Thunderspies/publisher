@@ -7,6 +7,178 @@ namespace fs = std::filesystem;
 using publisher_launcher_test::Archive;
 using publisher_launcher_test::Fixture;
 
+TEST(LauncherOverlay, UsesFirstPlacementAndDownloadsOnlyTheLastVersion)
+{
+	Fixture base, first, last;
+	base.add("art.bin", "base", "data.hogg");
+	auto source = base.publish("game", {"base.hogg"});
+	first.add("art.bin", "first");
+	first.add("new.bin", "new");
+	auto one = first.publish("one");
+	last.add("art.bin", "last", "patch.hogg");
+	last.add("new.bin", "updated", "patch.hogg");
+	auto two = last.publish("two", {"empty.hogg"});
+	auto result = base.launch(source.u8string(), {
+		"--overlay", one.u8string(), "--overlay=" + two.u8string(),
+		"--file-repository", last.repository.u8string()}, false);
+	ASSERT_EQ(result.exit_code, 0) << result.error;
+	EXPECT_EQ(result.output,
+		"{\"ok\":true,\"release\":\"game\",\"files\":2,"
+		"\"archives\":3}\n");
+	EXPECT_EQ(Archive(base.install / "data.hogg").read("art.bin"), "last");
+	EXPECT_EQ(publisher_test::read(base.install / "new.bin"), "updated");
+	EXPECT_FALSE(fs::exists(base.install / "patch.hogg"));
+	EXPECT_EQ(Archive(base.install / "empty.hogg").count(), 0u);
+	EXPECT_EQ(Archive(base.install / "base.hogg").count(), 0u);
+}
+
+TEST(LauncherOverlay, ProtectsTheBaseCommandEvenFromIntermediateChanges)
+{
+	Fixture base, patch;
+	base.add("game.exe", "good");
+	auto source = base.publish("game", {}, "game.exe");
+	patch.add("game.exe", "other");
+	auto overlay = patch.publish();
+	auto result = base.launch(source.u8string(), {"--overlay",
+		overlay.u8string(), "--overlay", source.u8string()});
+	EXPECT_EQ(result.exit_code, 1);
+	EXPECT_NE(result.error.find("entrypoint"), std::string::npos);
+	EXPECT_FALSE(fs::exists(base.install));
+}
+
+TEST(LauncherOverlay, SeparatesAliasNamespacesAndUsesEverySubscription)
+{
+	Fixture base, a, b;
+	auto source = base.publish();
+	a.add("item", "A");
+	a.publish();
+	a.channel();
+	b.add("item", "B");
+	b.publish();
+	b.channel();
+	auto first = a.temporary.path / "a.json";
+	auto second = b.temporary.path / "b.json";
+	auto third = a.temporary.path / "files.json";
+	const std::string schema = R"({"schema":"publisher.launcher-index/2",)";
+	for (auto &index : {first, second})
+		publisher_test::write(index, schema +
+			R"("channels":{"live":)"
+			R"("Release Repository/channels/live.json"}})");
+	publisher_test::write(third, schema +
+		R"("file_repositories":["File Repository"]})");
+	auto run = [&](const char *name) {
+		return base.launch(source.u8string(), {
+			"--overlay-index", first.u8string(),
+			"--overlay-index", second.u8string(),
+			"--overlay-index", third.u8string(),
+			"--overlay-channel", "2:live",
+			"--overlay-channel", name}, false);
+	};
+	EXPECT_EQ(run("live").exit_code, 1);
+	EXPECT_EQ(run("3:live").exit_code, 1);
+	EXPECT_EQ(run("4:live").exit_code, 2);
+	EXPECT_FALSE(fs::exists(base.install));
+	auto result = run("1:live");
+	ASSERT_EQ(result.exit_code, 0) << result.error;
+	EXPECT_EQ(publisher_test::read(base.install / "item"), "A");
+}
+
+TEST(LauncherOverlay, SearchesScopedThenSharedInSubscriptionOrder)
+{
+	Fixture fixture;
+	fixture.add("item", "installed");
+	fixture.publish();
+	fixture.channel();
+	publisher_test::HttpServer server(fixture.releases);
+	publisher_test::HttpServer files(fixture.repository);
+	const std::string schema = R"({"schema":"publisher.launcher-index/2",)";
+	const std::string channel = R"("channels":{"live":{)"
+		R"("source":"channels/live.json","file_repositories":[")";
+	auto index = [&](const char *path, std::string scoped,
+		std::string shared) {
+		server.respond(path, 200, schema + channel + scoped +
+			R"("]}},"file_repositories":[")" + shared + "\"]}");
+		return server.url + path;
+	};
+	auto base = index("/base", "absent", "bad");
+	auto a = index("/a", files.url, "bad");
+	auto b = index("/b", "bad", "bad");
+	server.respond("/bad/catalog.bin", 403, "");
+	auto run = [&]() {
+		return fixture.install_index(base, "--channel", "live",
+			{"--overlay-index", a, "--overlay-index", b,
+			 "--overlay-channel", "2:live", "--overlay-channel",
+			 "1:live"});
+	};
+	auto result = run();
+	ASSERT_EQ(result.exit_code, 0) << result.error;
+	EXPECT_EQ(server.requests("/channels/live.json"), 1u);
+	EXPECT_EQ(server.requests("/snapshots/first.bin"), 1u);
+	EXPECT_EQ(server.requests("/bad/catalog.bin"), 0u);
+	fixture.install = fixture.temporary.path / "second";
+	index("/base", "absent", "absent");
+	index("/a", "absent", files.url);
+	index("/b", "absent", "bad");
+	result = run();
+	ASSERT_EQ(result.exit_code, 0) << result.error;
+	EXPECT_EQ(server.requests("/bad/catalog.bin"), 0u);
+	fixture.install = fixture.temporary.path / "third";
+	index("/base", "absent", "bad");
+	EXPECT_EQ(run().exit_code, 1);
+	EXPECT_GT(server.requests("/bad/catalog.bin"), 0u);
+}
+
+TEST(LauncherOverlay, RejectsInvalidSyntaxAndReportsUnavailableSources)
+{
+	Fixture base;
+	auto source = base.publish().u8string();
+	for (const auto &args : std::vector<std::vector<std::string>>{
+		{"--overlay-channel", "live"},
+		{"--overlay-index", "a", "--overlay-channel", "0:live"},
+		{"--overlay-release-root", "a"},
+		{"--overlay-index", "a", "--overlay-snapshot", "1:fixed",
+		 "--overlay-release-root", "a"},
+		{"--overlay", "--json"}})
+		EXPECT_EQ(base.launch(source, args).exit_code, 2);
+	auto index = base.temporary.path / "index.json";
+	publisher_test::write(index,
+		R"({"schema":"publisher.launcher-index/2",)"
+		R"("snapshots":{"fixed":"bad.json"}})");
+	auto bad = base.temporary.path / "bad.json";
+	publisher_test::write(bad, "{}");
+	auto result = base.launch(source, {"--overlay-index", index.u8string(),
+		"--overlay-snapshot", "fixed"});
+	EXPECT_EQ(result.exit_code, 1);
+	EXPECT_NE(result.error.find("bad.json"), std::string::npos);
+	EXPECT_NE(result.error.find("\"operation\":\"overlay\""),
+		std::string::npos);
+	EXPECT_NE(result.error.find("\"reason\":\"invalid_metadata\""),
+		std::string::npos);
+	EXPECT_FALSE(fs::exists(base.install));
+}
+
+TEST(LauncherOverlay, SupportsRelocatedChannelsAndIndexedFixedSnapshots)
+{
+	Fixture base, patch;
+	auto source = base.publish();
+	patch.add("item", "only");
+	patch.publish();
+	auto copy = patch.temporary.path / "copied.json";
+	fs::copy_file(patch.channel(), copy);
+	auto index = patch.temporary.path / "index.json";
+	publisher_test::write(index,
+		R"({"schema":"publisher.launcher-index/2",)"
+		R"("file_repositories":["File Repository"],)"
+		R"("snapshots":{"fixed":)"
+		R"("Release Repository/snapshots/first.bin"}})");
+	auto result = base.launch(source.u8string(), {
+		"--overlay-index", index.u8string(),
+		"--overlay", copy.u8string(), "--overlay-release-root",
+		patch.releases.u8string(), "--overlay-snapshot", "fixed"});
+	ASSERT_EQ(result.exit_code, 0) << result.error;
+	EXPECT_EQ(publisher_test::read(base.install / "item"), "only");
+}
+
 TEST(LauncherWorkflow, InstallsLocalSnapshotIntoManifestDestinations)
 {
 	Fixture fixture;
@@ -290,6 +462,9 @@ TEST(LauncherWorkflow, HelpDescribesInstallOptions)
 	EXPECT_TRUE(help.error.empty());
 	for (const char *text : {"install SOURCE --install DIR",
 		"--file-repository ROOT", "--release-root ROOT",
+		"--overlay SOURCE", "--overlay-index INDEX",
+		"--overlay-channel [N:]NAME", "--overlay-snapshot [N:]NAME",
+		"--overlay-release-root ROOT",
 		"ROOT/channels/NAME.json", "--jobs N", "1 to 16 (default 4)",
 		"--progress MODE", "--json", "-h, --help", "--version",
 		"Exit status"}) {
@@ -434,6 +609,45 @@ static void publish_channel_version(Fixture &fixture, const std::string &alias,
 	fixture.add("asset.bin", release + " asset", "assets.hogg");
 	fixture.publish(release);
 	fixture.channel(alias, release);
+}
+
+TEST(LauncherOverlay, LiveOverlaysLeaveTheOfflineBaseIntact)
+{
+	Fixture base, patch;
+	base.add("item", "base");
+	base.add("asset", "original", "art.hogg");
+	base.publish();
+	base.channel();
+	patch.add("item", "patched");
+	patch.add("asset", "new", "art.hogg");
+	auto overlay = patch.publish();
+	auto index = base.temporary.path / "index.json";
+	publisher_test::write(index,
+		R"({"schema":"publisher.launcher-index/2",)"
+		R"("file_repositories":["File Repository"],)"
+		R"("channels":{"live":)"
+		R"("Release Repository/channels/live.json"}})");
+	auto run = [&](std::vector<std::string> args) {
+		return base.install_index(index.u8string(), "--channel",
+			"live", args);
+	};
+	ASSERT_EQ(run({}).exit_code, 0);
+	std::vector<std::string> args = {"--overlay", overlay.u8string(),
+		"--file-repository", patch.repository.u8string()};
+	auto result = run(args);
+	ASSERT_EQ(result.exit_code, 0) << result.error;
+	EXPECT_EQ(publisher_test::read(base.install / "item"), "patched");
+	EXPECT_EQ(Archive(base.install / "art.hogg").read("asset"), "new");
+	fs::remove(overlay);
+	EXPECT_EQ(run(args).exit_code, 1);
+	args.push_back("--offline");
+	EXPECT_EQ(run(args).exit_code, 2);
+	EXPECT_EQ(publisher_test::read(base.install / "item"), "patched");
+	fs::remove(index);
+	result = run({"--offline"});
+	ASSERT_EQ(result.exit_code, 0) << result.error;
+	EXPECT_EQ(publisher_test::read(base.install / "item"), "base");
+	EXPECT_EQ(Archive(base.install / "art.hogg").read("asset"), "original");
 }
 
 TEST(LauncherIndex, ExplicitOfflineSkipsIndexAndOnlineHonorsItsResponse)

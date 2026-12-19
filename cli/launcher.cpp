@@ -1,5 +1,6 @@
 #include "log.h"
 #include "../launcher/internal.h"
+#include "../src/internal.h"
 #ifdef PUBLISHER_BUILD_GUI
 #include "../gui/launcher.h"
 #endif
@@ -18,6 +19,7 @@
 
 struct launcher_options {
 	pl_options install;
+	pl_overlay_set overlays;
 	const char **repositories;
 	const char **selected_repositories;
 	const char **indexes;
@@ -73,6 +75,20 @@ static void usage(void)
 		"  --channel NAME          Select a channel from the indexes.\n"
 		"  --snapshot NAME         Select a snapshot from the "
 		"indexes.\n"
+		"  --overlay-index INDEX   Subscribe to an overlay index "
+		"(repeatable).\n"
+		"  --overlay SOURCE        Append a channel or snapshot "
+		"document.\n"
+		"  --overlay-channel [N:]NAME   Append an indexed channel.\n"
+		"  --overlay-snapshot [N:]NAME  Append an indexed snapshot.\n"
+		"  --overlay-release-root ROOT  Set the preceding overlay's "
+		"channel root.\n"
+		"                          N counts overlay indexes from 1.\n"
+		"                          Omit N: for unique aliases.\n"
+		"                          Later overlays win. The first "
+		"placement stays.\n"
+		"                          Enabled overlays require live "
+		"sources.\n"
 		"  --file-repository ROOT  Root for file versions, payloads, "
 		"and headers.\n"
 		"                          Repeat in lookup order before "
@@ -99,11 +115,13 @@ static void usage(void)
 		"  -h, --help              Show this help.\n"
 		"  --version               Show the launcher version.\n"
 		"\n"
-		"Indexes contribute file repositories in command-line order.\n"
-		"The first index with a matching channel or snapshot name "
-		"supplies its location.\n"
+		"Search selected channel roots before shared roots. Each "
+		"group uses base\n"
+		"then overlay indexes in subscription order. The first "
+		"definition of a base\n"
+		"alias wins. Qualify ambiguous overlay names using N:NAME.\n"
 #ifdef PL_PIGGLE_RETENTION
-		"Indexed channel installs retain assets for offline "
+		"Indexed channels without overlays support offline "
 		"switching by default.\n"
 #endif
 		"The snapshot controls loose-file and HOGG placement. "
@@ -309,6 +327,56 @@ static int selector_option(const char *argument)
 		matches(argument, "--snapshot");
 }
 
+static bool overlay_option(const char *argument)
+{
+	return matches(argument, "--overlay") ||
+		matches(argument, "--overlay-index") ||
+		matches(argument, "--overlay-channel") ||
+		matches(argument, "--overlay-snapshot") ||
+		matches(argument, "--overlay-release-root");
+}
+
+static bool add_overlay(pl_overlay_set *set, const char *argument,
+	const char *value)
+{
+	if (matches(argument, "--overlay-index")) {
+		set->indexes[set->index_count++] = (char *)value;
+		return true;
+	}
+	if (matches(argument, "--overlay-release-root")) {
+		if (!set->count)
+			return false;
+		auto &last = set->items[set->count - 1];
+		if (last.release_root || last.kind == PL_SOURCE_SNAPSHOT)
+			return false;
+		last.release_root = value;
+		return true;
+	}
+	auto &item = set->items[set->count++];
+	if (matches(argument, "--overlay")) {
+		item.source = value;
+		return true;
+	}
+	item.kind = matches(argument, "--overlay-channel") ?
+		PL_SOURCE_CHANNEL : PL_SOURCE_SNAPSHOT;
+	const char *colon = strchr(value, ':');
+	if (colon) {
+		while (value < colon) {
+			unsigned digit = (unsigned)(*value++ - '0');
+			if (digit > 9 || item.index > (SIZE_MAX - digit) / 10)
+				return false;
+			item.index = item.index * 10 + digit;
+		}
+		if (!item.index)
+			return false;
+		value++;
+	}
+	if (!px_identifier(value))
+		return false;
+	strcpy(item.alias, value);
+	return true;
+}
+
 static const char *value(int *index, int argc, char **argv)
 {
 	const char *argument = argv[*index];
@@ -316,7 +384,8 @@ static const char *value(int *index, int argc, char **argv)
 	if (equal)
 		return equal + 1;
 	if (*index + 1 >= argc ||
-	    (selector_option(argument) && argv[*index + 1][0] == '-'))
+	    ((selector_option(argument) || overlay_option(argument)) &&
+	     argv[*index + 1][0] == '-'))
 		return NULL;
 	return argv[++*index];
 }
@@ -328,6 +397,7 @@ static int valued_option(const char *argument)
 		matches(argument, "--release-root") ||
 		matches(argument, "--jobs") ||
 		matches(argument, "--index") ||
+		overlay_option(argument) ||
 		selector_option(argument) ||
 		matches(argument, "--progress");
 }
@@ -353,7 +423,11 @@ static int parse(int argc, char **argv, launcher_options *options)
 		sizeof(*options->repositories));
 	options->indexes = (const char **)calloc((size_t)argc,
 		sizeof(*options->indexes));
-	if (!options->repositories || !options->indexes) {
+	auto &overlays = options->overlays;
+	overlays.indexes = (char **)calloc((size_t)argc, sizeof(char *));
+	overlays.items = (pl_overlay *)calloc((size_t)argc, sizeof(pl_overlay));
+	if (!options->repositories || !options->indexes ||
+	    !overlays.indexes || !overlays.items) {
 		publisher_error error{};
 		snprintf(error.message, sizeof(error.message),
 			"Cannot allocate command arguments");
@@ -392,7 +466,12 @@ static int parse(int argc, char **argv, launcher_options *options)
 			if (!item || !*item)
 				return invalid(options,
 					"Option requires a nonempty value");
-			if (matches(argument, "--file-repository")) {
+			if (overlay_option(argument)) {
+				if (!add_overlay(&overlays, argument, item))
+					return invalid(options,
+						"Invalid overlay selector "
+						"or release root");
+			} else if (matches(argument, "--file-repository")) {
 				size_t count =
 					options->install.repository_count;
 				options->repositories[count] = item;
@@ -457,6 +536,24 @@ static int parse(int argc, char **argv, launcher_options *options)
 		} else {
 			return invalid(options, "Supply one location");
 		}
+	}
+	if (overlays.count || overlays.index_count) {
+		if (!command || (strcmp(command, "install") &&
+		    strcmp(command, "repair")))
+			return invalid(options,
+				"Overlays require install or repair");
+		if (overlays.count && options->install.offline)
+			return invalid(options,
+				"Overlays require live sources");
+		for (size_t i = 0; i < overlays.count; ++i) {
+			const auto &item = overlays.items[i];
+			if (item.kind != PL_SOURCE_AUTO &&
+			    (!overlays.index_count ||
+			     item.index > overlays.index_count))
+				return invalid(options,
+					"Missing --overlay-index");
+		}
+		options->install.overlays = &overlays;
 	}
 	bool indexed_channel = options->index_count && options->selection &&
 		options->install.source_kind == PL_SOURCE_CHANNEL;
@@ -553,6 +650,8 @@ static publisher_status select_source(launcher_options *options,
 		if (strcmp(options->selection, entries[i].name))
 			continue;
 		options->install.source = entries[i].location;
+		options->install.shared_repository_count =
+			index->repository_count;
 		auto status = pl_index_repositories(index, &entries[i],
 			options->repositories,
 			options->install.repository_count,
@@ -580,7 +679,7 @@ static publisher_status read_index_selection(launcher_options *options,
 		if (status == PUBLISHER_OK)
 			return options->list ? status :
 				select_source(options, index, error);
-		if (!disconnected)
+		if (!disconnected || options->overlays.count)
 			return status;
 		*unavailable = *error;
 		options->install.offline = true;
@@ -627,6 +726,8 @@ static int run(int argc, char **argv)
 					"Cannot allocate progress display");
 				free(options.indexes);
 				free(options.repositories);
+				free(options.overlays.indexes);
+				free(options.overlays.items);
 				cli_enable_logging();
 				return diagnostic(&options, PUBLISHER_MEMORY,
 					&error, 0);
@@ -702,6 +803,8 @@ static int run(int argc, char **argv)
 	free(options.indexes);
 	free(options.repositories);
 	free(options.selected_repositories);
+	free(options.overlays.indexes);
+	free(options.overlays.items);
 	return result < 0 ? 0 : result;
 }
 

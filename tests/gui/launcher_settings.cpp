@@ -88,6 +88,150 @@ TEST_F(LauncherSettings, RoundTripsOrderNativePathsAndLiteralArguments)
 	EXPECT_STREQ(saved.indexes[0], loaded.indexes[0]);
 }
 
+TEST_F(LauncherSettings, LoadsLegacySettingsWithNoOverlays)
+{
+	publisher_test::write(directory.path / "launcher settings.json",
+		R"({"schema":1,"indexes":["https://example.org/base"],)"
+		R"("install_path":"","arguments":"","wine_runner":""})");
+	ASSERT_EQ(launcher_settings_load(path.c_str(), &loaded, &error),
+		PUBLISHER_OK) << error.message;
+	EXPECT_EQ(loaded.index_count, 1u);
+	EXPECT_EQ(loaded.overlays.index_count, 0u);
+	EXPECT_EQ(loaded.overlays.count, 0u);
+}
+
+TEST_F(LauncherSettings, DistinguishesOnlyMatchingOverlayNames)
+{
+	auto &set = saved.overlays;
+	for (auto url : {"https://mods.test/packs/red/index.json",
+	     "https://mods.test/packs/blue/index.json",
+	     "https://other.test/index.json?secret=hidden",
+	     "http://other.test/index.json"}) {
+		ASSERT_EQ(launcher_subscribe(&set, url, &error), PUBLISHER_OK);
+	}
+	char name[] = "live";
+	pl_index_entry entry{name, nullptr, 0};
+	pl_channel_card card{};
+	launcher_overlay_index indexes[4]{};
+	char label[OVERLAY_LABEL_SIZE];
+	for (size_t i = 0; i < 4; ++i) {
+		auto &catalog = indexes[i].catalog;
+		catalog.index.channels = &entry;
+		catalog.index.channel_count = 1;
+		catalog.channels = &card;
+		launcher_overlay_label(set, indexes, i, name, label);
+		const char *expected[] = {"live", "live (mods.test/packs/blue)",
+			"live (other.test)", "live (other.test/index.json #4)"};
+		EXPECT_STREQ(label, expected[i]);
+	}
+}
+
+TEST_F(LauncherSettings, DistinguishesLocalIndexesByParentFolder)
+{
+	auto &set = saved.overlays;
+	char name[] = "live";
+	pl_index_entry entry{name, nullptr, 0};
+	pl_channel_card card{};
+	launcher_overlay_index indexes[3]{};
+	for (auto &index : indexes) {
+		index.catalog.index.channels = &entry;
+		index.catalog.index.channel_count = 1;
+		index.catalog.channels = &card;
+	}
+	ASSERT_EQ(launcher_subscribe(&set, "red/index.json", &error),
+		PUBLISHER_OK);
+	ASSERT_EQ(launcher_subscribe(&set, "https://mods.test/index.json",
+		&error), PUBLISHER_OK);
+	char label[OVERLAY_LABEL_SIZE];
+	launcher_overlay_label(set, indexes, 0, name, label);
+	EXPECT_STREQ("live (index.json)", label);
+	ASSERT_EQ(launcher_subscribe(&set, "blue/index.json", &error),
+		PUBLISHER_OK);
+	launcher_overlay_label(set, indexes, 0, name, label);
+	auto suffix = (std::filesystem::path("red") / "index.json").string();
+	EXPECT_EQ("live (" + suffix + ")", label);
+}
+
+TEST_F(LauncherSettings, OverlayTitlesUseAliasesForSameIndexCollisions)
+{
+	auto &set = saved.overlays;
+	ASSERT_EQ(launcher_subscribe(&set, "https://a.test", &error),
+		PUBLISHER_OK);
+	char a[] = "blue", b[] = "red";
+	pl_index_entry entries[] = {{a, nullptr, 0}, {b, nullptr, 0}};
+	publisher_channel_display display{};
+	display.name.text = "Color pack";
+	pl_channel_card cards[] = {{&display, {}}, {&display, {}}};
+	launcher_overlay_index index{};
+	index.catalog.index.channels = entries;
+	index.catalog.index.channel_count = 2;
+	index.catalog.channels = cards;
+	char label[OVERLAY_LABEL_SIZE];
+	launcher_overlay_label(set, &index, 0, b, label);
+	EXPECT_STREQ(label, "Color pack [red]");
+	cards[1].display = nullptr;
+	launcher_overlay_label(set, &index, 0, a, label);
+	EXPECT_STREQ(label, "Color pack");
+	launcher_overlay_label(set, &index, 0, b, label);
+	EXPECT_STREQ(label, "red");
+}
+
+TEST_F(LauncherSettings, OverlayOrderSurvivesSubscriptionChangesAndRestart)
+{
+	auto &set = saved.overlays;
+	const char *a = "https://example.org/a";
+	const char *b = "https://example.org/b";
+	ASSERT_EQ(launcher_subscribe(&set, a, &error), PUBLISHER_OK);
+	ASSERT_EQ(launcher_subscribe(&set, b, &error), PUBLISHER_OK);
+	EXPECT_EQ(launcher_subscribe(&set, b, &error), PUBLISHER_INVALID);
+	char name[] = "live";
+	char source[] = "https://example.org/channel?secret=value";
+	pl_index_entry entry{name, source, 0};
+	ASSERT_EQ(launcher_add_overlay(&set, 1, &entry, &error), PUBLISHER_OK);
+	ASSERT_EQ(launcher_add_overlay(&set, 0, &entry, &error), PUBLISHER_OK);
+	EXPECT_EQ(launcher_add_overlay(&set, 1, &entry, &error),
+		PUBLISHER_INVALID);
+	char before[65], after[65];
+	ASSERT_EQ(pl_overlay_digest(&set, before, &error), PUBLISHER_OK);
+	launcher_swap_subscriptions(&set, 0, 1);
+	ASSERT_EQ(pl_overlay_digest(&set, after, &error), PUBLISHER_OK);
+	EXPECT_STREQ(before, after);
+	ASSERT_EQ(launcher_settings_copy(&saved, &loaded, &error),
+		PUBLISHER_OK);
+	launcher_swap_overlays(&loaded.overlays, 0, 1);
+	ASSERT_EQ(launcher_settings_save(path.c_str(), &loaded, &error),
+		PUBLISHER_OK);
+	EXPECT_EQ(publisher_test::read(directory.path /
+		"launcher settings.json").find("secret"), std::string::npos);
+	ASSERT_EQ(launcher_settings_load(path.c_str(), &loaded, &error),
+		PUBLISHER_OK) << error.message;
+	auto &order = loaded.overlays;
+	ASSERT_EQ(order.count, 2u);
+	EXPECT_EQ(order.items[0].index, 2u);
+	EXPECT_EQ(set.items[0].index, 1u);
+	ASSERT_EQ(pl_overlay_digest(&order, after, &error), PUBLISHER_OK);
+	EXPECT_STRNE(before, after);
+	launcher_unsubscribe(&order, 0);
+	ASSERT_EQ(order.count, 1u);
+	ASSERT_EQ(order.index_count, 1u);
+	EXPECT_EQ(order.items[0].index, 1u);
+	EXPECT_STREQ(order.indexes[0], a);
+	launcher_remove_overlay(&order, 0);
+	EXPECT_EQ(order.count, 0u);
+}
+
+TEST_F(LauncherSettings, RejectsBrokenOverlayReferences)
+{
+	publisher_test::write(directory.path / "launcher settings.json",
+		R"({"schema":2,"indexes":[],"overlay_indexes":[],)"
+		R"("overlays":[{"index":1,"channel":"live",)"
+		R"("source_digest":")" + std::string(64, 'a') + R"("}],)"
+		R"("install_path":"","arguments":"","wine_runner":""})");
+	EXPECT_EQ(launcher_settings_load(path.c_str(), &loaded, &error),
+		PUBLISHER_INTEGRITY);
+	EXPECT_EQ(loaded.overlays.count, 0u);
+}
+
 TEST_F(LauncherSettings, DefaultIndexOnlyFillsAnEmptyList)
 {
 	const char *index = "https://example.org/default.json";
@@ -252,6 +396,8 @@ TEST_F(LauncherRenderer, MenusDispatchOnlyAvailableActions)
 	EXPECT_EQ(click(35, 54), LAUNCHER_REFRESH);
 	click(150, 18);
 	EXPECT_EQ(click(155, 54), LAUNCHER_PREFERENCES);
+	click(150, 18);
+	EXPECT_EQ(click(155, 90), LAUNCHER_OVERLAYS);
 	click(86, 18);
 	EXPECT_EQ(click(90, 126), LAUNCHER_NONE);
 	controls.repair = true;

@@ -22,6 +22,10 @@ publisher_status pl_catalog_read(const char *const *locations, size_t count,
 	publisher_progress_fn progress, void *state, pl_catalog *out,
 	publisher_error *error, bool *unavailable = NULL,
 	pl_work_progress_fn work_progress = NULL);
+/* Populate cards for an already resolved index. */
+publisher_status pl_catalog_read_cards(pl_catalog *out,
+	publisher_progress_fn progress, void *state, publisher_error *error,
+	pl_work_progress_fn work_progress = NULL);
 void pl_catalog_free(pl_catalog *catalog);
 
 /* Fetch presentation data through HTTP(S). Outputs belong to the caller.

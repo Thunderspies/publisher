@@ -267,7 +267,8 @@ publisher_status launcher_read_catalog(const launcher_settings *settings,
 	auto status = pl_catalog_read(indexes, settings->index_count,
 		progress, state, out, &live, has_install ? &unavailable : NULL,
 		work_progress);
-	if (status == PUBLISHER_OK || !unavailable) {
+	if (status == PUBLISHER_OK || !unavailable ||
+	    settings->overlays.count) {
 		if (error)
 			*error = live;
 		return status;
@@ -316,6 +317,11 @@ publisher_status launcher_update_channel(const launcher_settings *settings,
 	options.work_progress = work_progress;
 	options.state = state;
 	options.source_kind = PL_SOURCE_CHANNEL;
+	if (cached && settings->overlays.count)
+		return px_fail(error, PUBLISHER_CONFLICT,
+			"Overlays require live sources. Refresh channels.");
+	if (settings->overlays.index_count)
+		options.overlays = &settings->overlays;
 	const auto *indexes = (const char *const *)settings->indexes;
 	pl_channel_cache cache = {};
 	auto status = pl_select_channel_cache(&options, indexes,
@@ -346,7 +352,8 @@ publisher_status launcher_update_channel(const launcher_settings *settings,
 				status = px_fail(error, PUBLISHER_CONFLICT,
 					"Selected channel changed. "
 					"Refresh channels first.");
-		} else if (options.retain_channels && unavailable) {
+		} else if (options.retain_channels && unavailable &&
+			   !settings->overlays.count) {
 			status = pl_play_source_digest(observed_source, digest,
 				error);
 			observed_source = digest;
@@ -364,6 +371,8 @@ publisher_status launcher_update_channel(const launcher_settings *settings,
 				nullptr, 0, &repositories,
 				&options.repository_count, error);
 			options.repositories = repositories;
+			options.shared_repository_count =
+				index.repository_count;
 		}
 	}
 	if (status == PUBLISHER_OK) {
@@ -402,6 +411,13 @@ publisher_status launcher_play_installed(const launcher_settings *settings,
 		!expected)
 		return px_fail(error, PUBLISHER_INVALID,
 			"An installed channel is required to play.");
+	char digest[65];
+	auto checked = pl_overlay_digest(&settings->overlays, digest, error);
+	if (checked != PUBLISHER_OK)
+		return checked;
+	if (strcmp(digest, expected->overlay_digest))
+		return px_fail(error, PUBLISHER_CONFLICT,
+			"Update to apply overlays before playing.");
 	char **arguments = nullptr;
 	size_t count = 0;
 	size_t offset = 0;

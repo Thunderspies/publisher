@@ -52,8 +52,17 @@ publisher_status pl_catalog_read(const char *const *locations, size_t count,
 		return PUBLISHER_OK;
 	publisher_status status = pl_read_indexes(locations, count, progress,
 		state, &out->index, error, unavailable);
-	if (status != PUBLISHER_OK || !out->index.channel_count)
+	if (status != PUBLISHER_OK)
 		return status;
+	return pl_catalog_read_cards(out, progress, state, error, work_progress);
+}
+
+publisher_status pl_catalog_read_cards(pl_catalog *out,
+	publisher_progress_fn progress, void *state, publisher_error *error,
+	pl_work_progress_fn work_progress)
+{
+	if (!out->index.channel_count)
+		return PUBLISHER_OK;
 	out->channels = (pl_channel_card *)calloc(out->index.channel_count,
 		sizeof(*out->channels));
 	if (!out->channels) {
@@ -65,7 +74,8 @@ publisher_status pl_catalog_read(const char *const *locations, size_t count,
 		work_progress(0, out->index.channel_count, state);
 	for (size_t i = 0; i < out->index.channel_count; ++i) {
 		pl_channel_card *card = &out->channels[i];
-		status = read_channel_card(out->index.channels[i].location,
+		auto status = read_channel_card(
+			out->index.channels[i].location,
 			progress, state, card);
 		if (status == PUBLISHER_CANCELLED ||
 		    status == PUBLISHER_MEMORY) {

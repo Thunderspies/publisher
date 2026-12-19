@@ -5,6 +5,7 @@
 #include "launcher_menu.h"
 #include "renderer.h"
 #include "../launcher/catalog.h"
+#include "../launcher/overlay.h"
 #include "../src/internal.h"
 #ifdef PUBLISHER_LAUNCHER_SELF_UPDATE
 #include "launcher_self_update.h"
@@ -34,6 +35,16 @@ struct catalog_work {
 	pl_catalog result;
 	bool cached;
 	publisher_buffer *asset;
+};
+
+struct overlay_work {
+	launcher_task task;
+	launcher_settings settings;
+	launcher_overlay_index *indexes;
+	size_t channels;
+	launcher_overlay_name *pending;
+	const publisher_channel_display *display;
+	publisher_buffer *result;
 };
 
 struct install_work {
@@ -105,6 +116,11 @@ struct launcher_window {
 	char wine[LAUNCHER_SETTING_CAPACITY];
 	char selected[65];
 	int options;
+	bool editing_overlays;
+	bool load_order;
+	bool load_pending;
+	size_t overlay_choice;
+	bool overlays_changed;
 	int closing;
 	int refresh;
 	bool offline_selected;
@@ -116,6 +132,7 @@ struct launcher_window {
 	pl_play_record installed;
 	size_t installed_row;
 	catalog_work fetch;
+	overlay_work picker;
 	install_work install;
 #ifdef PUBLISHER_LAUNCHER_SELF_UPDATE
 	self_update_work self_update;
@@ -189,7 +206,8 @@ static bool workers_running(const launcher_window *app)
 	if (working(&app->self_update.task))
 		return true;
 #endif
-	return working(&app->fetch.task) || working(&app->install.task);
+	return working(&app->fetch.task) || working(&app->install.task) ||
+		working(&app->picker.task);
 }
 
 #ifdef PUBLISHER_LAUNCHER_SELF_UPDATE
@@ -259,6 +277,158 @@ static int SDLCALL fetch_data(void *state)
 	}
 	SDL_SetAtomicInt(&task->done, 1);
 	return 0;
+}
+
+/* Read each index separately to keep matching aliases selectable. */
+static int SDLCALL fetch_overlays(void *state)
+{
+	cli_enable_logging();
+	auto *work = (overlay_work *)state;
+	auto *task = &work->task;
+	const auto &set = work->settings.overlays;
+	for (size_t i = 0; i < set.index_count && keep_working(nullptr, task);
+	     ++i) {
+		publisher_error detail = {};
+		auto &index = work->indexes[i];
+		auto &catalog = index.catalog;
+		auto status = pl_read_overlay_index(set.indexes[i],
+			keep_working, task, &catalog.index, &detail);
+		if (status == PUBLISHER_OK)
+			status = pl_catalog_read_cards(&catalog, keep_working,
+				task, &detail);
+		size_t count = catalog.index.channel_count;
+		if (count) {
+			index.names = (launcher_overlay_name *)calloc(count,
+				sizeof(*index.names));
+			if (!index.names)
+				status = px_fail(&detail, PUBLISHER_MEMORY,
+					"Cannot allocate overlay names.");
+		}
+		if (status != PUBLISHER_OK && !task->error.status)
+			task->error = detail;
+		work->channels += count;
+		report_work(i + 1, set.index_count, task);
+	}
+	SDL_SetAtomicInt(&task->done, 1);
+	return 0;
+}
+
+static void clear_picker(overlay_work *work)
+{
+	cancel(&work->task);
+	if (work->task.thread)
+		SDL_WaitThread(work->task.thread, nullptr);
+	size_t count = work->settings.overlays.index_count;
+	publisher_buffer_free(&work->result);
+	for (size_t i = 0; work->indexes && i < count; ++i) {
+		auto &index = work->indexes[i];
+		size_t rows = index.catalog.index.channel_count;
+		for (size_t j = 0; index.names && j < rows; ++j)
+			publisher_buffer_free(&index.names[j].fetched);
+		free(index.names);
+		pl_catalog_free(&index.catalog);
+	}
+	free(work->indexes);
+	launcher_settings_clear(&work->settings);
+	*work = {};
+}
+
+static int SDLCALL fetch_overlay_name(void *state)
+{
+	cli_enable_logging();
+	auto *work = (overlay_work *)state;
+	pl_read_display_name(work->display->name.url, keep_working, &work->task,
+		&work->result, &work->task.error);
+	SDL_SetAtomicInt(&work->task.done, 1);
+	return 0;
+}
+
+static void adopt_overlay_name(overlay_work *work)
+{
+	auto *name = work->pending;
+	if (work->result && publisher_buffer_size(work->result)) {
+		publisher_buffer_free(&name->fetched);
+		name->fetched = work->result;
+		work->result = nullptr;
+	}
+	publisher_buffer_free(&work->result);
+	name->due = launcher_display_refresh_due(SDL_GetTicks(),
+		work->display->name.refresh_seconds);
+	work->pending = nullptr;
+	work->display = nullptr;
+}
+
+/* Remote names refresh independently of the usable channel list. */
+static void fetch_due_overlay_name(overlay_work *work)
+{
+	uint64_t earliest = UINT64_MAX;
+	uint64_t now = SDL_GetTicks();
+	for (size_t i = 0; i < work->settings.overlays.index_count; ++i) {
+		auto &index = work->indexes[i];
+		if (!index.names)
+			continue;
+		const auto &catalog = index.catalog;
+		for (size_t j = 0; j < catalog.index.channel_count; ++j) {
+			auto *display = catalog.channels[j].display;
+			auto &name = index.names[j];
+			if (!display || !display->name.url ||
+			    name.due > now || name.due >= earliest)
+				continue;
+			earliest = name.due;
+			work->display = display;
+			work->pending = &name;
+		}
+	}
+	if (!work->pending)
+		return;
+	work->task = {};
+	work->task.thread = SDL_CreateThread(fetch_overlay_name,
+		"overlay name", work);
+	if (!work->task.thread) {
+		px_fail(&work->task.error, PUBLISHER_IO,
+			"Cannot start loading an overlay name.");
+		adopt_overlay_name(work);
+	}
+}
+
+static void poll_picker(launcher_window *app)
+{
+	auto *work = &app->picker;
+	if (completed(&work->task)) {
+		if (SDL_GetAtomicInt(&work->task.cancelled))
+			clear_picker(work);
+		else if (work->pending)
+			adopt_overlay_name(work);
+		else
+			app->options_error = work->task.error;
+	}
+	if (working(&work->task) || app->closing)
+		return;
+	if (!app->load_pending) {
+		if (app->load_order && work->indexes)
+			fetch_due_overlay_name(work);
+		return;
+	}
+	app->load_pending = false;
+	clear_picker(work);
+	size_t count = app->draft.overlays.index_count;
+	if (!count || launcher_settings_copy(&app->draft, &work->settings,
+	    &app->options_error) != PUBLISHER_OK)
+		return;
+	work->indexes = (launcher_overlay_index *)calloc(count,
+		sizeof(*work->indexes));
+	if (!work->indexes)
+		px_fail(&app->options_error, PUBLISHER_MEMORY,
+			"Cannot allocate overlay indexes.");
+	else {
+		work->task.thread = SDL_CreateThread(fetch_overlays,
+			"overlay indexes", work);
+		if (work->task.thread)
+			return;
+		px_fail(&app->options_error, PUBLISHER_IO,
+			"Cannot start loading overlays.");
+	}
+	clear_picker(work);
 }
 
 static int SDLCALL use_installation(void *state)
@@ -389,6 +559,10 @@ static void clear_catalog(launcher_window *app)
 
 static void select_available(launcher_window *app)
 {
+	char digest[65];
+	app->overlays_changed = app->installed.channel &&
+		(pl_overlay_digest(&app->settings.overlays, digest, nullptr) !=
+		 PUBLISHER_OK || strcmp(digest, app->installed.overlay_digest));
 	const pl_index &index = app->catalog.index;
 	app->installed_row = launcher_installed_channel_row(&app->catalog,
 		&app->installed);
@@ -545,6 +719,7 @@ static void refresh_catalog(launcher_window *app)
 
 static void poll_workers(launcher_window *app)
 {
+	poll_picker(app);
 	catalog_work *fetch = &app->fetch;
 	if (completed(&fetch->task)) {
 		if (!SDL_GetAtomicInt(&fetch->task.cancelled)) {
@@ -709,7 +884,7 @@ static bool same_indexes(const launcher_settings *first,
 	return true;
 }
 
-static void open_options(launcher_window *app)
+static void open_options(launcher_window *app, bool overlays = false)
 {
 	if (launcher_settings_copy(&app->settings, &app->draft,
 		&app->options_error) != PUBLISHER_OK) {
@@ -717,6 +892,7 @@ static void open_options(launcher_window *app)
 		return;
 	}
 	app->index[0] = 0;
+	app->editing_overlays = overlays;
 	SDL_strlcpy(app->path, text(app->settings.install_path),
 		sizeof(app->path));
 	SDL_strlcpy(app->arguments, text(app->settings.arguments),
@@ -732,6 +908,14 @@ static void open_options(launcher_window *app)
 
 static void close_options(launcher_window *app)
 {
+	app->editing_overlays = false;
+	app->load_order = false;
+	app->load_pending = false;
+	app->overlay_choice = 0;
+	if (working(&app->picker.task))
+		cancel(&app->picker.task);
+	else
+		clear_picker(&app->picker);
 	launcher_settings_clear(&app->draft);
 	nk_edit_unfocus(&app->render.context);
 	app->options = 0;
@@ -739,6 +923,29 @@ static void close_options(launcher_window *app)
 
 static void save_options(launcher_window *app)
 {
+	if (app->editing_overlays) {
+		if (*app->index && launcher_subscribe(&app->draft.overlays,
+		    app->index, &app->options_error) != PUBLISHER_OK)
+			return;
+		app->index[0] = 0;
+		if (launcher_settings_save(app->preferences, &app->draft,
+		    &app->options_error) != PUBLISHER_OK)
+			return;
+		bool changed = !!app->settings.overlays.count !=
+			!!app->draft.overlays.count;
+		launcher_settings_clear(&app->settings);
+		app->settings = app->draft;
+		app->draft = {};
+		app->install_error = {};
+		close_options(app);
+		if (changed) {
+			if (app->cached_catalog)
+				clear_catalog(app);
+			refresh_catalog(app);
+		}
+		select_available(app);
+		return;
+	}
 	if (*app->index) {
 		if (launcher_settings_add(&app->draft, app->index,
 			&app->options_error) != PUBLISHER_OK)
@@ -935,6 +1142,8 @@ static const publisher_error *current_error(const launcher_window *app)
 {
 	if (app->options && app->options_error.status != PUBLISHER_OK)
 		return &app->options_error;
+	if (app->editing_overlays)
+		return nullptr;
 	if (app->install_error.status != PUBLISHER_OK)
 		return &app->install_error;
 	if (app->catalog_error.status != PUBLISHER_OK)
@@ -960,6 +1169,11 @@ static launcher_operation current_operation(launcher_window *app)
 {
 	if (app->closing)
 		return {"Closing", nullptr};
+	if (app->editing_overlays) {
+		if (working(&app->picker.task) && !app->picker.pending)
+			return {"Loading overlay indexes", &app->picker.task};
+		return {};
+	}
 #ifdef PUBLISHER_LAUNCHER_SELF_UPDATE
 	auto *update = &app->self_update;
 	if (update->manual && !updating_launcher(app) && working(&update->task))
@@ -1069,6 +1283,8 @@ static const char *main_status_hint(const launcher_window *app, bool has_path)
 		return "Sweet Tea found. Select a channel to migrate.";
 	if (!has_path && *app->selected && !app->offline_selected)
 		return "Set an install path in Options > Preferences";
+	if (app->overlays_changed)
+		return "Overlay selection changed. Update before playing.";
 	if (app->installed.channel && !app->installed.has_entrypoint &&
 	    (app->offline_selected || (app->installed_row != SIZE_MAX &&
 	     !strcmp(app->selected, app->installed.channel))))
@@ -1098,11 +1314,13 @@ static launcher_controls controls_for(const launcher_window *app)
 	controls.game_folder = *text(app->settings.install_path);
 	controls.refresh = idle && (!working(&app->fetch.task) ||
 		app->fetch.kind != CATALOG_READ);
-	controls.play = idle && installed && app->installed.has_entrypoint;
+	controls.play = idle && installed && app->installed.has_entrypoint &&
+		!app->overlays_changed;
 	controls.cached = app->cached_catalog;
 	controls.update = idle && controls.game_folder &&
 		controls.selected != SIZE_MAX &&
-		(!controls.cached || !installed);
+		(!controls.cached || ((!installed || app->overlays_changed) &&
+		 !app->settings.overlays.count));
 	controls.repair = controls.update && installed && !controls.cached;
 	controls.discard = idle && app->pending;
 	controls.migrate = idle && app->migration_preferences;
@@ -1196,6 +1414,304 @@ static void draw_index_list(launcher_window *app, float height, float row)
 	launcher_list_end(ctx, scrollbar_height);
 	if (remove != SIZE_MAX)
 		launcher_settings_remove(&app->draft, remove);
+}
+
+static bool overlay_loading(launcher_window *app)
+{
+	return app->load_pending ||
+		(working(&app->picker.task) && !app->picker.pending);
+}
+
+static void overlay_hint(launcher_window *app, size_t row,
+	struct nk_rect bounds)
+{
+	auto *ctx = &app->render.context;
+	if (!nk_input_is_mouse_hovering_rect(&ctx->input, bounds))
+		return;
+	char safe[193];
+	px_diagnostic_location(app->draft.overlays.indexes[row], safe);
+	char *hint = display_text(app, safe);
+	if (hint)
+		nk_tooltip(ctx, hint);
+	SDL_free(hint);
+}
+
+/* Comparing titles requires looking through the catalogs. Skip rows
+ * outside the viewport, including in the scrollable dropdown.
+ */
+static bool overlay_visible(nk_context *ctx)
+{
+	auto bounds = nk_widget_bounds(ctx);
+	auto clip = nk_window_get_content_region(ctx);
+	if (bounds.y + bounds.h > clip.y && bounds.y < clip.y + clip.h)
+		return true;
+	nk_spacing(ctx, 1);
+	return false;
+}
+
+static void overlay_label(launcher_window *app, size_t row,
+	const char *alias)
+{
+	auto *ctx = &app->render.context;
+	if (!overlay_visible(ctx))
+		return;
+	const auto &set = app->draft.overlays;
+	char label[OVERLAY_LABEL_SIZE];
+	size_t length = 0;
+	if (alias) {
+		auto *indexes = overlay_loading(app) ? nullptr :
+			app->picker.indexes;
+		length = launcher_overlay_label(set, indexes, row, alias, label);
+	} else {
+		px_diagnostic_location(set.indexes[row], label);
+	}
+	auto bounds = nk_widget_bounds(ctx);
+	overlay_hint(app, row, bounds);
+	char *suffix = alias && label[length] ?
+		display_text(app, label + length) : nullptr;
+	if (alias)
+		label[length] = 0;
+	char *title = publisher_gui_display_text(&app->render, label);
+	nk_label(ctx, text(title), NK_TEXT_LEFT);
+	if (!suffix) {
+		SDL_free(title);
+		return;
+	}
+	auto *font = ctx->style.font;
+	float offset = ctx->style.text.padding.x + font->width(font->userdata,
+		font->height, text(title), (int)strlen(text(title)));
+	SDL_free(title);
+	if (bounds.w <= offset) {
+		SDL_free(suffix);
+		return;
+	}
+	bounds.x += offset;
+	bounds.w -= offset;
+	bounds.y += (bounds.h - font->height) / 2;
+	bounds.h = font->height;
+	auto color = ctx->style.text.color;
+	color.a = (nk_byte)(color.a * 3 / 4);
+	nk_draw_text(nk_window_get_canvas(ctx), bounds, suffix,
+		(int)strlen(suffix), font, nk_rgba(0, 0, 0, 0), color);
+	SDL_free(suffix);
+}
+
+static bool overlay_button(nk_context *ctx, enum nk_symbol_type symbol,
+	const char *hint, bool enabled)
+{
+	auto bounds = nk_widget_bounds(ctx);
+	if (!enabled)
+		nk_widget_disable_begin(ctx);
+	auto style = ctx->style.button;
+	style.padding = nk_vec2(0, 0);
+	style.border *= 2;
+	bool pressed = nk_button_symbol_styled(ctx, &style, symbol);
+	if (!enabled)
+		nk_widget_disable_end(ctx);
+	if (enabled && nk_input_is_mouse_hovering_rect(&ctx->input, bounds))
+		nk_tooltip(ctx, hint);
+	return enabled && pressed;
+}
+
+static void draw_ordered_list(launcher_window *app, float height, float row)
+{
+	auto *ctx = &app->render.context;
+	auto &set = app->draft.overlays;
+	bool channels = app->load_order;
+	size_t count = channels ? set.count : set.index_count;
+	float scrollbar;
+	if (!launcher_list_begin(ctx, channels ? "Enabled overlays" :
+	    "Overlay indexes", height, row, count ? count : 1, &scrollbar))
+		return;
+	if (!count) {
+		nk_layout_row_dynamic(ctx, row, 1);
+		nk_label(ctx, channels ? "No overlays enabled" :
+			"No overlay subscriptions", NK_TEXT_CENTERED);
+	}
+	size_t remove = SIZE_MAX, from = SIZE_MAX, to = SIZE_MAX;
+	for (size_t i = 0; i < count; ++i) {
+		nk_layout_row_template_begin(ctx, row);
+		nk_layout_row_template_push_static(ctx, row);
+		nk_layout_row_template_push_static(ctx, row);
+		nk_layout_row_template_push_static(ctx, row);
+		nk_layout_row_template_push_dynamic(ctx);
+		nk_layout_row_template_end(ctx);
+		if (overlay_button(ctx, NK_SYMBOL_CHEVRON_UP, "Move up",
+		    i > 0)) {
+			from = i;
+			to = i - 1;
+		}
+		if (overlay_button(ctx, NK_SYMBOL_CHEVRON_DOWN, "Move down",
+		    i + 1 < count)) {
+			from = i;
+			to = i + 1;
+		}
+		if (overlay_button(ctx, NK_SYMBOL_X, "Remove", true))
+			remove = i;
+		if (channels)
+			overlay_label(app, set.items[i].index - 1,
+				set.items[i].alias);
+		else
+			overlay_label(app, i, nullptr);
+	}
+	launcher_list_end(ctx, scrollbar);
+	if (remove != SIZE_MAX) {
+		if (channels)
+			launcher_remove_overlay(&set, remove);
+		else
+			launcher_unsubscribe(&set, remove);
+		app->options_error = {};
+	} else if (from != SIZE_MAX) {
+		if (channels)
+			launcher_swap_overlays(&set, from, to);
+		else
+			launcher_swap_subscriptions(&set, from, to);
+	}
+}
+
+static bool overlay_available(const pl_overlay_set &set, size_t index,
+	const char *alias)
+{
+	for (size_t i = 0; i < set.count; ++i)
+		if (set.items[i].index == index + 1 &&
+		    !strcmp(set.items[i].alias, alias))
+			return false;
+	return true;
+}
+
+static void draw_available(launcher_window *app, float row)
+{
+	auto *ctx = &app->render.context;
+	const auto &picker = app->picker;
+	auto &set = app->draft.overlays;
+	bool ready = !overlay_loading(app);
+	size_t indexes = ready && picker.indexes ? set.index_count : 0;
+	size_t count = 0, choice = 0, selected_index = 0;
+	const pl_index_entry *selected = nullptr;
+	for (size_t i = 0; i < indexes; ++i) {
+		const auto &index = picker.indexes[i].catalog.index;
+		for (size_t j = 0; j < index.channel_count; ++j) {
+			const auto &entry = index.channels[j];
+			++choice;
+			if (!overlay_available(set, i, entry.name))
+				continue;
+			++count;
+			if (choice == app->overlay_choice) {
+				selected = &entry;
+				selected_index = i;
+			}
+		}
+	}
+	if (!selected)
+		app->overlay_choice = 0;
+	char label[OVERLAY_LABEL_SIZE];
+	const char *prompt = !ready ? "Loading channels..." :
+		count ? "Select a channel" : "No available channels";
+	char *caption = nullptr;
+	if (selected) {
+		launcher_overlay_label(set, picker.indexes, selected_index,
+			selected->name, label);
+		caption = publisher_gui_display_text(&app->render, label);
+		prompt = caption ? caption : label;
+	}
+	nk_layout_row_template_begin(ctx, row);
+	nk_layout_row_template_push_dynamic(ctx);
+	nk_layout_row_template_push_static(ctx, 74 * app->render.scale);
+	nk_layout_row_template_end(ctx);
+	struct nk_rect bounds = nk_widget_bounds(ctx);
+	float height = (row + ctx->style.window.spacing.y) *
+		(float)SDL_min(count, (size_t)6) +
+		ctx->style.window.combo_padding.y * 2 +
+		ctx->style.window.combo_border * 2;
+	if (!count)
+		nk_widget_disable_begin(ctx);
+	if (nk_combo_begin_label(ctx, prompt, nk_vec2(bounds.w, height))) {
+		choice = 0;
+		nk_layout_row_dynamic(ctx, row, 1);
+		for (size_t i = 0; i < indexes; ++i) {
+			const auto &index = picker.indexes[i].catalog.index;
+			for (size_t j = 0; j < index.channel_count; ++j) {
+				const auto &entry = index.channels[j];
+				++choice;
+				if (!overlay_available(set, i, entry.name) ||
+				    !overlay_visible(ctx))
+					continue;
+				launcher_overlay_label(set, picker.indexes, i,
+					entry.name, label);
+				char *item = publisher_gui_display_text(
+					&app->render, label);
+				bool chosen = nk_combo_item_label(ctx,
+					item ? item : label, NK_TEXT_LEFT);
+				SDL_free(item);
+				if (chosen) {
+					app->overlay_choice = choice;
+					selected = &entry;
+					selected_index = i;
+				}
+			}
+		}
+		nk_combo_end(ctx);
+	} else if (selected) {
+		overlay_hint(app, selected_index, bounds);
+	}
+	SDL_free(caption);
+	if (!count)
+		nk_widget_disable_end(ctx);
+	if (button(ctx, "Add", selected != nullptr) &&
+	    launcher_add_overlay(&set, selected_index, selected,
+		&app->options_error) == PUBLISHER_OK)
+		app->overlay_choice = 0;
+}
+
+static bool subscribe(launcher_window *app)
+{
+	if (*app->index && launcher_subscribe(&app->draft.overlays,
+	    app->index, &app->options_error) != PUBLISHER_OK)
+		return false;
+	app->index[0] = 0;
+	return true;
+}
+
+static void draw_overlays(launcher_window *app, float height, float row)
+{
+	auto *ctx = &app->render.context;
+	float gap = ctx->style.window.spacing.y;
+	float lists = height - 4 * row - 6 * gap - 36 * app->render.scale;
+	nk_layout_row_dynamic(ctx, row, 2);
+	if (button(ctx, "Subscriptions", app->load_order)) {
+		app->load_order = false;
+		app->load_pending = false;
+		cancel(&app->picker.task);
+		app->options_error = {};
+	}
+	if (button(ctx, "Load order", !app->load_order) && subscribe(app)) {
+		app->load_order = true;
+		app->overlay_choice = 0;
+		app->load_pending = true;
+		app->options_error = {};
+	}
+	if (app->load_order) {
+		draw_available(app, row);
+		draw_ordered_list(app, SDL_max(row, lists), row * 0.85f);
+	} else {
+		static const float widths[] = {0.76f, 0.24f};
+		nk_layout_row(ctx, NK_DYNAMIC, row, 2, widths);
+		nk_flags edit = nk_edit_string_zero_terminated(ctx,
+			NK_EDIT_FIELD | NK_EDIT_SIG_ENTER, app->index,
+			sizeof(app->index), nk_filter_default);
+		if (button(ctx, "Add", *app->index != 0) ||
+		    (edit & NK_EDIT_COMMITED))
+			subscribe(app);
+		draw_ordered_list(app, SDL_max(row, lists), row * 0.85f);
+	}
+	nk_layout_row_dynamic(ctx, row, 2);
+	bool discard = button(ctx, "Cancel", !app->closing);
+	bool save = button(ctx, "Save", !app->closing);
+	draw_status(app, row + 10 * app->render.scale, nullptr);
+	if (discard)
+		close_options(app);
+	else if (save)
+		save_options(app);
 }
 
 static void draw_options(launcher_window *app, float height, float row)
@@ -1318,7 +1834,9 @@ static void draw_window(launcher_window *app)
 	if (nk_begin(ctx, "Launcher", bounds, NK_WINDOW_NO_SCROLLBAR)) {
 		action = launcher_menu(&app->render, row, controls);
 		float remaining = height - row - ctx->style.window.spacing.y;
-		if (app->options)
+		if (app->editing_overlays)
+			draw_overlays(app, remaining, row);
+		else if (app->options)
 			draw_options(app, remaining, row);
 		else {
 			auto button = draw_main(app, remaining, row, controls);
@@ -1347,6 +1865,7 @@ static void request_close(launcher_window *app)
 {
 	app->closing = 1;
 	cancel(&app->fetch.task);
+	cancel(&app->picker.task);
 	cancel(&app->install.task);
 #ifdef PUBLISHER_LAUNCHER_SELF_UPDATE
 	cancel(&app->self_update.task);
@@ -1518,6 +2037,9 @@ static void dispatch(launcher_window *app, launcher_command action, size_t row)
 	case LAUNCHER_PREFERENCES:
 		open_options(app);
 		break;
+	case LAUNCHER_OVERLAYS:
+		open_options(app, true);
+		break;
 	case LAUNCHER_ABOUT:
 		app->about = true;
 		break;
@@ -1564,6 +2086,7 @@ static void clear_window(launcher_window *app)
 	clear_self_update(&app->self_update);
 #endif
 	clear_fetch(&app->fetch);
+	clear_picker(&app->picker);
 	clear_install(&app->install);
 	clear_catalog(app);
 	launcher_settings_clear(&app->settings);

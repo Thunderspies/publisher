@@ -1,7 +1,7 @@
 #ifndef PUBLISHER_LAUNCHER_SETTINGS_H
 #define PUBLISHER_LAUNCHER_SETTINGS_H
 
-#include <publisher/publisher.h>
+#include "../launcher/catalog.h"
 
 enum { LAUNCHER_SETTING_CAPACITY = 65536 };
 
@@ -11,6 +11,7 @@ struct launcher_settings {
 	char *install_path;
 	char *arguments;
 	char *wine_runner;
+	pl_overlay_set overlays;
 };
 
 /* Zero initialization represents default preferences. The record owns all
@@ -39,8 +40,33 @@ publisher_status launcher_settings_copy(const launcher_settings *settings,
 publisher_status launcher_settings_add(launcher_settings *settings,
 	const char *location, publisher_error *error);
 void launcher_settings_remove(launcher_settings *settings, size_t index);
+publisher_status launcher_subscribe(pl_overlay_set *set, const char *location,
+	publisher_error *error);
+void launcher_unsubscribe(pl_overlay_set *set, size_t row);
+void launcher_swap_subscriptions(pl_overlay_set *set, size_t a, size_t b);
+publisher_status launcher_add_overlay(pl_overlay_set *set, size_t row,
+	const pl_index_entry *entry, publisher_error *error);
+void launcher_remove_overlay(pl_overlay_set *set, size_t row);
+void launcher_swap_overlays(pl_overlay_set *set, size_t a, size_t b);
 publisher_status launcher_settings_set_options(launcher_settings *settings,
 	const char *install, const char *arguments, const char *wine_runner,
 	publisher_error *error);
+
+struct launcher_overlay_name {
+	publisher_buffer *fetched;
+	uint64_t due;
+};
+
+struct launcher_overlay_index {
+	pl_catalog catalog;
+	launcher_overlay_name *names;
+};
+
+/* Leave room for a UTF-8 title, an alias and a redacted index source. */
+enum { OVERLAY_LABEL_SIZE = 832 };
+/* Returns the title length in bytes before any distinguishing suffix. */
+size_t launcher_overlay_label(const pl_overlay_set &set,
+	const launcher_overlay_index *indexes, size_t row, const char *alias,
+	char label[OVERLAY_LABEL_SIZE]);
 
 #endif

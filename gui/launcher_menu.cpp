@@ -51,7 +51,8 @@ launcher_command launcher_menu(publisher_gui_renderer *render, float row,
 			controls.discard}
 	};
 	const menu_item options[] = {
-		{"Preferences...", LAUNCHER_PREFERENCES, controls.preferences}
+		{"Preferences...", LAUNCHER_PREFERENCES, controls.preferences},
+		{"Overlays...", LAUNCHER_OVERLAYS, controls.preferences}
 	};
 	const menu_item help[] = {
 		{"Launcher documentation", LAUNCHER_DOCUMENTATION},

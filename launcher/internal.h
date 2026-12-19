@@ -12,6 +12,26 @@ enum pl_source_kind {
 	PL_SOURCE_SNAPSHOT
 };
 
+/* Zero index means an unqualified alias. Direct sources use AUTO. */
+struct pl_overlay {
+	pl_source_kind kind;
+	size_t index;
+	char alias[65];
+	char source_digest[65];
+	const char *source;
+	const char *release_root;
+};
+
+struct pl_overlay_set {
+	char **indexes;
+	size_t index_count;
+	pl_overlay *items;
+	size_t count;
+};
+
+publisher_status pl_overlay_digest(const pl_overlay_set *set, char out[65],
+	publisher_error *error);
+
 struct pl_channel_cache {
 	char key[65];
 	char scope[65];
@@ -44,6 +64,9 @@ struct pl_options {
 	bool skip_install_piggs = false;
 	/* Explicit permission to migrate the initial install in place. */
 	bool adopt_legacy = false;
+	const pl_overlay_set *overlays = NULL;
+	/* Trailing shared roots follow all selected channel roots. */
+	size_t shared_repository_count = 0;
 };
 
 publisher_status pl_select_channel_cache(pl_options *options,
@@ -82,6 +105,7 @@ struct pl_play_record {
 	char source_digest[65];
 	char generation[256];
 	int has_entrypoint;
+	char overlay_digest[65];
 };
 
 /* Record the selected channel only after a successful verified install. */

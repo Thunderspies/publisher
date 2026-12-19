@@ -1,5 +1,6 @@
 #include "state.h"
 #include "retention.h"
+#include "overlay.h"
 #include "packed.h"
 #include "loose_resume.h"
 #include "pool.h"
@@ -86,6 +87,7 @@ struct pigg_entry {
 
 struct install_context {
 	const pl_options *options;
+	pl_overlay_context overlays;
 	pl_fs *install;
 	pl_fs *private_fs;
 	pl_fs *retention;
@@ -6153,7 +6155,7 @@ static publisher_status open_update_installation(install_context *context,
 	if (status == PUBLISHER_NOT_FOUND && !context->options->offline) {
 		pl_fs_close(&context->private_fs);
 		pl_fs_close(&context->install);
-		status = pl_read_source(context->options,
+		status = pl_overlay_target(&context->overlays, context->options,
 			&context->target.release, error);
 		if (status == PUBLISHER_OK)
 			status = open_installation_handles(context, 1, error);
@@ -6167,6 +6169,9 @@ static publisher_status read_selected_release(install_context *context,
 	const pl_options *options, const char *expected_digest,
 	publisher_release **out, publisher_error *error)
 {
+	if (options->overlays && options->overlays->count)
+		return pl_overlay_target(&context->overlays, options, out,
+			error);
 	publisher_error live = {};
 	char required[65] = {}, snapshot[65] = {}, source[65];
 	publisher_status original = PUBLISHER_OK;
@@ -6243,6 +6248,7 @@ static publisher_status read_install_target(install_context *context,
 
 static void context_free(install_context *context)
 {
+	pl_overlay_clear(&context->overlays);
 	for (size_t i = 0; context->destinations && i < context->count; ++i) {
 		auto *dest = &context->destinations[i];
 		if (dest->relocation_guard)
@@ -6442,7 +6448,14 @@ static publisher_status install_release(const pl_options *options,
 	px_log("info", operation, "started", PUBLISHER_OK, options->source,
 		"publisher", 0, 0, options->install, NULL,
 		options->repository_count);
-	publisher_status status = open_update_installation(&context, error);
+	bool layered = options->overlays && options->overlays->count;
+	char overlay_digest[65] = {};
+	auto status = pl_overlay_resolve(&context.overlays, &effective, error);
+	if (status == PUBLISHER_OK && channel)
+		status = pl_overlay_digest(options->overlays, overlay_digest,
+			error);
+	if (status == PUBLISHER_OK)
+		status = open_update_installation(&context, error);
 	if (status == PUBLISHER_OK && options->retain_channels) {
 		char *path = NULL;
 		status = pl_fs_pin(context.private_fs, "retained/pending",
@@ -6461,11 +6474,12 @@ static publisher_status install_release(const pl_options *options,
 	if (status == PUBLISHER_OK && !unchanged && context.retention) {
 		/* A pending transaction pins a release independently of the
 		 * alias used to resume it. Preserve its retained extents. */
-		context.share_channels = resumed || !options->channel_cache;
+		context.share_channels = resumed || !options->channel_cache ||
+			options->offline || context.cached_selection;
 		if (!context.share_channels && context.saved.release)
 			status = pl_other_retained_channel(context.retention,
-				options->retained_key, &context.share_channels,
-				error);
+				layered ? "" : options->retained_key,
+				&context.share_channels, error);
 	}
 	if (status == PUBLISHER_OK && !unchanged) {
 		publisher_buffer_free(&context.cached_manifest);
@@ -6490,7 +6504,7 @@ static publisher_status install_release(const pl_options *options,
 		}
 	}
 	if (status == PUBLISHER_OK && resumed &&
-	    (channel || options->retain_channels)) {
+	    (channel || (options->retain_channels && !layered))) {
 		/* The pinned transaction does not record its channel. */
 		publisher_release *selected = NULL;
 		status = read_selected_release(&context, &effective, digest,
@@ -6522,7 +6536,7 @@ static publisher_status install_release(const pl_options *options,
 	    !context.same_placements && !unchanged)
 		status = pl_release_active_loose(context.retention,
 			&context.target, error);
-	if (status == PUBLISHER_OK && context.retention &&
+	if (status == PUBLISHER_OK && context.retention && !layered &&
 	    !context.cached_selection)
 		status = pl_remember_release(context.retention,
 			options->retained_key, context.target.release, error,
@@ -6533,7 +6547,7 @@ static publisher_status install_release(const pl_options *options,
 			error);
 	if (status == PUBLISHER_OK && channel) {
 		status = pl_play_record_save(context.private_fs, channel,
-			display_name, digest, error, play);
+			display_name, digest, overlay_digest, error, play);
 		if (status != PUBLISHER_OK)
 			px_error_context(error, "Save Play record for",
 				channel);
@@ -6880,6 +6894,7 @@ publisher_status pl_play(const char *install, const pl_play_record *expected,
 	if (status == PUBLISHER_OK &&
 	    (strcmp(expected->channel, actual.channel) ||
 	     strcmp(expected->source_digest, actual.source_digest) ||
+	     strcmp(expected->overlay_digest, actual.overlay_digest) ||
 	     strcmp(expected->generation, actual.generation)))
 		status = px_fail(error, PUBLISHER_CONFLICT,
 			"Installed channel changed. Select it again to play");

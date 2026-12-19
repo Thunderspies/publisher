@@ -25,6 +25,11 @@ struct LauncherScenario {
 	publisher_acceptance::CliResult result;
 };
 
+struct OverlayScenario {
+	publisher_launcher_test::Fixture first, last;
+	std::vector<std::string> arguments;
+};
+
 void link_directory(const std::filesystem::path &target,
 	const std::filesystem::path &link)
 {
@@ -90,6 +95,55 @@ WHEN("^I switch back to the first channel after disconnecting the servers$")
 	auto &fixture = scenario->fixture;
 	scenario->result = fixture.install_index(scenario->index, "--channel",
 		"one");
+}
+
+WHEN("^I install two overlays replacing the same archived asset$")
+{
+	ScenarioScope<LauncherScenario> scenario;
+	ScenarioScope<OverlayScenario> patch;
+	patch->first.add("data/example.bin", "first");
+	patch->last.add("data/example.bin", "last", "patch.hogg");
+	patch->last.add("bonus.txt", "bonus");
+	patch->first.publish();
+	patch->arguments = {"--overlay", patch->first.channel().u8string(),
+		"--overlay", patch->last.publish().u8string(),
+		"--file-repository", patch->last.repository.u8string()};
+	scenario->result = scenario->fixture.launch(
+		scenario->snapshot.u8string(), patch->arguments);
+}
+
+THEN("^the last overlay wins inside the original archive$")
+{
+	ScenarioScope<LauncherScenario> scenario;
+	ASSERT_EQ(scenario->result.exit_code, 0) << scenario->result.error;
+	auto game = scenario->fixture.install;
+	Archive archive(game / "piggs/assets.hogg");
+	EXPECT_EQ(archive.read("data/example.bin"), "last");
+	EXPECT_EQ(archive.count(), 1u);
+	EXPECT_EQ(publisher_test::read(game / "bonus.txt"), "bonus");
+	EXPECT_FALSE(std::filesystem::exists(game / "patch.hogg"));
+}
+
+WHEN("^I damage the overlay addition and repair with both overlays$")
+{
+	ScenarioScope<LauncherScenario> scenario;
+	ScenarioScope<OverlayScenario> patch;
+	auto &base = scenario->fixture;
+	publisher_test::write(base.install / "bonus.txt", "damaged");
+	std::vector<std::string> args = {
+		"repair", scenario->snapshot.u8string(),
+		"--install", base.install.u8string(), "--file-repository",
+		base.repository.u8string()};
+	args.insert(args.end(), patch->arguments.begin(),
+		patch->arguments.end());
+	scenario->result = base.run(args);
+}
+
+THEN("^the overlay addition is removed$")
+{
+	ScenarioScope<LauncherScenario> scenario;
+	EXPECT_FALSE(std::filesystem::exists(scenario->fixture.install /
+		"bonus.txt"));
 }
 
 WHEN("^I install the launcher snapshot from a local file$")

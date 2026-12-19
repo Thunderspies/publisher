@@ -491,6 +491,118 @@ GIVEN("^two desktop launcher channels with playable releases$")
 	scenario->set_indexes();
 }
 
+GIVEN("^two enabled overlay channels from separate indexes$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	auto &fixture = scenario->fixture;
+	auto &settings = scenario->settings;
+	auto &error = scenario->error;
+	for (std::string name : {"red", "blue"}) {
+		for (auto &entry : fixture.entries)
+			publisher_version_free(&entry.version);
+		fixture.entries.clear();
+		fixture.add("theme.txt", name);
+		fixture.publish(name, {}, "theme.txt", {"ignored"});
+		fixture.channel(name, name);
+		auto path = "/" + name + ".json";
+		auto url = scenario->documents->url + path;
+		scenario->documents->respond(path, 200,
+			R"({"schema":"publisher.launcher-index/2",)"
+			R"("channels":{"theme":"channels/)" + name +
+			R"(.json"}})");
+		auto &set = settings.overlays;
+		ASSERT_EQ(launcher_subscribe(&set, url.c_str(), &error),
+			PUBLISHER_OK);
+		auto row = set.index_count - 1;
+		pl_index index{};
+		ASSERT_EQ(pl_read_indexes(set.indexes + row, 1, nullptr,
+			nullptr, &index, &error), PUBLISHER_OK);
+		ASSERT_EQ(index.channel_count, 1u);
+		EXPECT_EQ(launcher_add_overlay(&set, row, index.channels,
+			&error), PUBLISHER_OK);
+		pl_index_free(&index);
+		EXPECT_EQ(scenario->documents->requests("/snapshots/" + name +
+			".bin"), 0u);
+	}
+	bool cached = false;
+	ASSERT_EQ(launcher_read_catalog(&settings, nullptr, nullptr,
+		&scenario->catalog, &cached, &error), PUBLISHER_OK);
+	EXPECT_EQ(scenario->catalog.index.channel_count, 2u);
+}
+
+THEN("^matching overlay display names show their distinct index paths$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	const auto &set = scenario->settings.overlays;
+	auto &server = *scenario->documents;
+	auto host = server.url.substr(server.url.find("://") + 3);
+	server.respond("/channels/red.json", 200,
+		R"({"schema":"publisher.channel/1","release":"red",)"
+		R"("display":{"name":"Theme pack"}})");
+	server.respond("/channels/blue.json", 200,
+		R"({"schema":"publisher.channel/1","release":"blue",)"
+		R"("display":{"name":{"url":")" + server.url +
+		R"(/theme.txt"}}})");
+	server.respond("/theme.txt", 200, "Theme pack\n");
+	launcher_overlay_index indexes[2]{};
+	launcher_overlay_name name{};
+	indexes[1].names = &name;
+	for (size_t i = 0; i < 2; ++i) {
+		auto &catalog = indexes[i].catalog;
+		ASSERT_EQ(pl_catalog_read(set.indexes + i, 1, nullptr, nullptr,
+			&catalog, &scenario->error), PUBLISHER_OK);
+		ASSERT_EQ(catalog.index.channel_count, 1u);
+		ASSERT_NE(catalog.channels[0].display, nullptr);
+	}
+	char label[OVERLAY_LABEL_SIZE];
+	launcher_overlay_label(set, indexes, 0, set.items[0].alias, label);
+	EXPECT_STREQ("Theme pack", label);
+	launcher_overlay_label(set, indexes, 1, set.items[1].alias, label);
+	EXPECT_STREQ("theme", label);
+	auto url = indexes[1].catalog.channels[0].display->name.url;
+	EXPECT_EQ(pl_read_display_name(url, nullptr, nullptr, &name.fetched,
+		&scenario->error), PUBLISHER_OK);
+	launcher_overlay_label(set, indexes, 0, set.items[0].alias, label);
+	EXPECT_EQ("Theme pack (" + host + "/red.json)", label);
+	launcher_overlay_label(set, indexes, 1, set.items[1].alias, label);
+	EXPECT_EQ("Theme pack (" + host + "/blue.json)", label);
+	publisher_buffer_free(&name.fetched);
+	for (auto &index : indexes)
+		pl_catalog_free(&index.catalog);
+}
+
+THEN("^the second overlay supplies the shared file$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	EXPECT_EQ(publisher_test::read(scenario->fixture.install / "theme.txt"),
+		"blue");
+}
+
+WHEN("^I reverse the saved overlay order$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	launcher_swap_overlays(&scenario->settings.overlays, 0, 1);
+	auto path = scenario->preferences.u8string();
+	ASSERT_EQ(launcher_settings_save(path.c_str(),
+		&scenario->settings, &scenario->error), PUBLISHER_OK);
+}
+
+THEN("^the launcher requires an update before playing$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	EXPECT_EQ(launcher_play_installed(&scenario->settings,
+		&scenario->installed, nullptr, nullptr, &scenario->error),
+		PUBLISHER_CONFLICT);
+	EXPECT_FALSE(fs::exists(scenario->game_output));
+}
+
+THEN("^the first overlay supplies the shared file$")
+{
+	ScenarioScope<LauncherGuiScenario> scenario;
+	EXPECT_EQ(publisher_test::read(scenario->fixture.install / "theme.txt"),
+		"red");
+}
+
 WHEN("^I save the desktop launcher options and update the first channel$")
 {
 	ScenarioScope<LauncherGuiScenario> scenario;

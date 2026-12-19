@@ -55,9 +55,9 @@ See [the OSTree repository model](https://ostreedev.github.io/ostree/repo/).
 Publisher uses a complete selection of fingerprints and placement because
 game-resource names and archive placement are the operations authors edit.
 Starting from i24 copies that selection once. An author can replace or remove
-any entry without following a continuing parent relationship. A launcher can
-interpret one manifest without reconstructing authoring history or applying
-mod precedence rules.
+any entry without following a continuing parent relationship. Each manifest
+stands alone. Users can independently choose additional releases to overlay
+on that selection at install time.
 
 Published snapshots group raw 64-byte fingerprints by archive path or loose
 placement. Fingerprints carry name checksums, and placement determines the
@@ -76,8 +76,8 @@ City of Heroes resource content; platform launchability remains a local concern.
 
 Publisher's content distribution is federated through consumer subscriptions.
 Independent maintainers can operate release collections and file repositories
-on unrelated hosts. A consumer chooses one collection for its target release
-and separately chooses file repositories for exact metadata and object lookup.
+on unrelated hosts. A consumer chooses a collection for each release and
+separately chooses file repositories for exact metadata and object lookup.
 File-version fingerprints and object hashes are independent of repository
 location; release and channel names remain scoped to their collection.
 
@@ -394,9 +394,9 @@ separately from release acquisition.
 
 ## CLI launcher and verified installation
 
-`publisher-launcher` materializes one complete release in a separately owned
-installation directory. Its context consists of a source document, installation
-root, and explicit ordered file-repository subscriptions for that invocation.
+`publisher-launcher` materializes one complete target in a separately owned
+installation directory. Its inputs include a base document, optional ordered
+overlays, an installation root and file-repository subscriptions.
 Keeping these inputs separate from authoring workspaces lets a client install
 a release without opening an authoring database or inheriting a publisher's
 repository connections. Indexes are optional consumer configuration that can
@@ -415,13 +415,31 @@ library's exported API. The launcher uses the existing pinned dependencies.
 
 ### Resolve one target and reuse verified content
 
-Source resolution detects channel or snapshot schema from one native file or
+Source resolution detects channel or snapshot schema from each native file or
 HTTP(S) document. Conventional channel paths imply a release collection root;
 relocated channels need an explicit root. A channel is read once, and its exact
 resolved snapshot remains fixed through installation and retries. Resume a
 pending installation before resolving a new channel selection. Source and
 subscription options are supplied on each invocation. The transaction saves
-the selected snapshot and local progress.
+the effective snapshot and local progress.
+
+Consumer overlays use the existing release codec. The launcher orders
+entries by name digest and layer, keeping the first placement and last
+version. An author can supply a replacement without knowing the game's
+HOGG layout. This also avoids requests for superseded metadata and objects.
+The base alone controls launch settings. These rules are independent of
+the publisher's operations for editing a draft.
+
+Overlay indexes keep separate channel lists so two publishers can both
+offer a channel named `live`. Shared file roots follow subscription order
+even when a player changes the channel load order. The desktop saves the
+ordered selection and checks source identities on update. A private Play
+record binds that selection to a verified installation generation.
+
+Composed snapshots are private installation targets. They never replace
+a retained base channel snapshot. A new update with overlays requires live
+sources. Recovery uses the journaled target, then compares the current
+selection against the completed target before granting Play.
 
 Retained canonical metadata permits exact-version reuse without another
 metadata request. A completed inventory records verified destinations by

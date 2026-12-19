@@ -1274,8 +1274,11 @@ publisher_status pl_play_record_load(pl_fs *fs, const char *generation,
 	free(bytes);
 	yyjson_val *root = yyjson_doc_get_root(doc);
 	static const char *const fields[] = {"schema", "generation", "channel",
-		"display_name", "source_digest"};
+		"display_name", "source_digest", "overlay_digest"};
 	const char *schema = state_text(yyjson_obj_get(root, "schema"));
+	bool layered = schema && !strcmp(schema, "publisher.launcher-play/2");
+	const char *overlays = state_text(yyjson_obj_get(root,
+		"overlay_digest"));
 	const char *saved = state_text(yyjson_obj_get(root, "generation"));
 	const char *channel = state_text(yyjson_obj_get(root, "channel"));
 	const char *name = state_text(yyjson_obj_get(root, "display_name"));
@@ -1283,8 +1286,9 @@ publisher_status pl_play_record_load(pl_fs *fs, const char *generation,
 	if (detail.code == YYJSON_READ_ERROR_MEMORY_ALLOCATION)
 		status = px_fail(error, PUBLISHER_MEMORY,
 			"Launcher Play record allocation failed");
-	else if (!state_fields(root, fields, 5) || !schema ||
-		strcmp(schema, "publisher.launcher-play/1") || !saved ||
+	else if (!state_fields(root, fields, layered ? 6 : 5) || !schema ||
+		(layered ? !px_digest_valid(overlays, 64) :
+		 strcmp(schema, "publisher.launcher-play/1")) || !saved ||
 		!*saved || strlen(saved) >= sizeof(out->generation) ||
 		!px_identifier(channel) || !name ||
 		strlen(name) > PLAY_NAME_LIMIT ||
@@ -1302,6 +1306,7 @@ publisher_status pl_play_record_load(pl_fs *fs, const char *generation,
 				"Launcher Play record allocation failed");
 		else {
 			strcpy(out->source_digest, digest);
+			strcpy(out->overlay_digest, layered ? overlays : "");
 			strcpy(out->generation, saved);
 		}
 	}
@@ -1312,8 +1317,8 @@ publisher_status pl_play_record_load(pl_fs *fs, const char *generation,
 }
 
 publisher_status pl_play_record_save(pl_fs *fs, const char *channel,
-	const char *name, const char *digest, publisher_error *error,
-	pl_play_record *out)
+	const char *name, const char *digest, const char *overlays,
+	publisher_error *error, pl_play_record *out)
 {
 	FILE *file = NULL;
 	char generation[256];
@@ -1334,7 +1339,10 @@ publisher_status pl_play_record_save(pl_fs *fs, const char *channel,
 	if (root)
 		yyjson_mut_doc_set_root(doc, root);
 	int ok = root && yyjson_mut_obj_add_str(doc, root, "schema",
-		"publisher.launcher-play/1") &&
+		(*overlays ? "publisher.launcher-play/2" :
+		 "publisher.launcher-play/1")) &&
+		(!*overlays || yyjson_mut_obj_add_str(doc, root,
+			"overlay_digest", overlays)) &&
 		yyjson_mut_obj_add_str(doc, root, "generation", generation) &&
 		yyjson_mut_obj_add_str(doc, root, "channel", channel) &&
 		yyjson_mut_obj_add_strn(doc, root, "display_name", name,

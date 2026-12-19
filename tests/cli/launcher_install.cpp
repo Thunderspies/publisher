@@ -2127,6 +2127,83 @@ TEST_F(LauncherInstall, IncompleteInstallCannotBePlayed)
 	pl_play_record_free(&previous);
 }
 
+TEST_F(LauncherInstall, CancellingOverlayDiscoveryIsNotAnError)
+{
+	publish("base", {});
+	char url[] = "https://example.org/index.json?secret";
+	char *location = url;
+	pl_overlay_set overlays{&location, 1, nullptr, 0};
+	options.overlays = &overlays;
+	InstallInterruption cancel{"metadata", url};
+	options.progress = interrupt_install;
+	options.state = &cancel;
+	bool failed = false;
+	auto old = publisher_set_thread_logger({
+		[](const publisher_diagnostic *event, void *state) {
+			if (!strcmp(event->level, "error"))
+				*(bool *)state = true;
+			EXPECT_EQ(strstr(event->location, "secret"), nullptr);
+		}, &failed});
+	auto status = pl_install(&options, &result, &error);
+	publisher_set_thread_logger(old);
+	EXPECT_EQ(status, PUBLISHER_CANCELLED);
+	EXPECT_TRUE(cancel.triggered);
+	EXPECT_FALSE(failed);
+	EXPECT_FALSE(fs::exists(install));
+}
+
+TEST_F(LauncherInstall, ResumesPinnedOverlayBeforeBindingTheNewSelection)
+{
+	auto game = capture("game", "base game");
+	auto old = capture("art", "old");
+	auto next = capture("art", "new");
+	publish("base", {{nullptr, game.c_str(), PUBLISHER_LOOSE, nullptr}},
+		{}, "game");
+	publish("one", {{nullptr, old.c_str(), PUBLISHER_LOOSE, nullptr}});
+	publish("two", {{nullptr, next.c_str(), PUBLISHER_LOOSE, nullptr}});
+	channel("overlay", "one");
+	pl_overlay item{PL_SOURCE_CHANNEL, 1, "live"};
+	ASSERT_EQ(pl_play_source_digest(options.source, item.source_digest,
+		&error), PUBLISHER_OK);
+	auto index = (releases / "index.json").u8string();
+	publisher_test::write(fs::u8path(index),
+		R"({"schema":"publisher.launcher-index/2",)"
+		R"("channels":{"live":"channels/overlay.json"}})");
+	char *location = index.data();
+	pl_overlay_set overlays{&location, 1, &item, 1};
+	options.overlays = &overlays;
+	channel("live", "base");
+	InstallInterruption cancel{"install", "art"};
+	options.progress = interrupt_install;
+	options.state = &cancel;
+	ASSERT_EQ(pl_update(&options, "live", nullptr, &result, &error),
+		PUBLISHER_CANCELLED) << error.message;
+	ASSERT_TRUE(cancel.triggered);
+	options.progress = nullptr;
+	options.state = nullptr;
+	channel("overlay", "two");
+	channel("live", "base");
+	ASSERT_EQ(pl_update(&options, "live", nullptr, &result, &error),
+		PUBLISHER_CONFLICT) << error.message;
+	EXPECT_EQ(publisher_test::read(install / "art"), "old");
+	pl_play_record playable{};
+	EXPECT_EQ(pl_read_play(destination.c_str(), &playable, &error),
+		PUBLISHER_NOT_FOUND);
+	ASSERT_EQ(pl_update(&options, "live", nullptr, &result, &error),
+		PUBLISHER_OK) << error.message;
+	EXPECT_EQ(publisher_test::read(install / "art"), "new");
+	ASSERT_EQ(pl_read_play(destination.c_str(), &playable, &error),
+		PUBLISHER_OK);
+	EXPECT_NE(*playable.overlay_digest, 0);
+	pl_play_record_free(&playable);
+	publisher_test::write(fs::u8path(index),
+		R"({"schema":"publisher.launcher-index/2",)"
+		R"("channels":{"live":"channels/live.json"}})");
+	EXPECT_EQ(pl_update(&options, "live", nullptr, &result, &error),
+		PUBLISHER_CONFLICT);
+	EXPECT_EQ(publisher_test::read(install / "art"), "new");
+}
+
 TEST_F(LauncherInstall, PinnedUpdateCannotBindAnotherChannelsPlayRecord)
 {
 	const auto first = capture("game", "first game");
