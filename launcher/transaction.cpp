@@ -2,6 +2,7 @@
 #include "../src/internal.h"
 #include "../src/util.h"
 
+#include <errno.h>
 #include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
@@ -91,14 +92,18 @@ static publisher_status write_document(pl_fs *fs, const char *path,
 		status = pl_fs_write(fs, path, 1, &file, error);
 	if (status == PUBLISHER_OK &&
 		(fwrite(digest, 1, 64, file) != 64 ||
-		 fwrite(bytes, 1, size, file) != size))
+		 fwrite(bytes, 1, size, file) != size)) {
+		px_log_file(PUBLISHER_IO, "Write transaction", path, errno);
 		status = px_fail(error, PUBLISHER_IO,
 			"Cannot write launcher transaction");
+	}
 	if (status == PUBLISHER_OK)
 		status = pl_file_flush(file, error);
-	if (file && fclose(file) && status == PUBLISHER_OK)
+	if (file && fclose(file) && status == PUBLISHER_OK) {
+		px_log_file(PUBLISHER_IO, "Close transaction", path, errno);
 		status = px_fail(error, PUBLISHER_IO,
 			"Cannot close launcher transaction");
+	}
 	if (status == PUBLISHER_OK && saved_digest)
 		memcpy(saved_digest, digest, sizeof(digest));
 	return status;
