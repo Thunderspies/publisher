@@ -230,6 +230,10 @@ lookup is necessary for an update. If an interrupted update resumes a pinned
 release and the selected channel has moved, press **Update** again to install
 and associate that channel's current release before using **Play**.
 
+To inspect diagnostics for the current session, choose **Help > View Log**.
+See [Launcher log](#launcher-log) for its location and how to preserve a copy
+for troubleshooting.
+
 ## Update or retry an installation
 
 Repeat `install` with the desired source and repository options, or the ordered
@@ -355,6 +359,75 @@ and repairs return `ok`, `release`, `files`, and `archives` in JSON mode.
 Successful `discard-pending` returns `ok`. See [index listing](#list-and-install-from-indexes)
 for the JSON fields returned by `list`.
 
+## Launcher log
+
+The desktop and command-line launchers automatically create a local
+`launcher.log` in the user's Publisher application data directory. No
+environment variable or logging option is needed.
+
+| Platform | Default log file |
+| --- | --- |
+| Windows | `%APPDATA%\Publisher\launcher.log` (usually under `AppData\Roaming` in your user profile) |
+| Linux | `~/.local/share/Publisher/launcher.log` |
+| Linux with an absolute `XDG_DATA_HOME` | `$XDG_DATA_HOME/Publisher/launcher.log` |
+
+The default log is reset each time the launcher executable starts, including
+command-line invocations. It is shared by operations during that session.
+It is stored in the user data directory independently of the selected
+game installation and its `.launcher` state. Save a copy before restarting
+the launcher if you need to preserve diagnostics from an earlier session.
+
+To open the log in the desktop launcher, choose **Help > View Log**. The
+launcher asks the operating system to open the current file with its
+associated application. The same menu action opens a configured custom log
+file. To locate the default file manually, choose **File > Open launcher
+settings folder**, enter the path above in File Explorer on Windows, or open
+the data directory with your Linux file manager. You can read the file with
+a text editor. If the launcher cannot locate the file or initiate opening it,
+it displays an error dialog.
+
+For automation or troubleshooting, set the optional `PUBLISHER_LOG`
+environment variable to a writable file path before starting the launcher.
+A custom destination is opened in append mode and retains existing records
+across launches. Its parent directory must already exist. Both default and
+custom logs stop adding records when the next record would exceed 8 MiB.
+There is no automatic rotation. Error-level diagnostic events also go to
+stderr as JSON records in both desktop and command-line modes, even if the
+log file cannot be written. The operation still reports its normal result
+and errors.
+
+The file contains newline-delimited JSON. Each line is a diagnostic record
+with `timestamp` (Unix seconds), `level`, `operation`, `reason`, `domain`,
+`status` (the name of the associated Publisher status), `native_code`,
+`http_status`, and available location, resource, version, and repository
+context. Archive capacity failures also include `required_bytes` and
+`available_bytes`. See [structured logging](api.md#structured-logging)
+for the individual fields.
+
+These are representative reasons you may see in the log.
+
+| Reason | Meaning |
+| --- | --- |
+| `permission_denied`, `sharing_violation` | Access to a local file or directory was denied, or another process prevents access. |
+| `disk_full`, `quota_exceeded`, `insufficient_space` | A write failed for lack of space or a quota, or the archive update needs more space than is available. |
+| `dns_failed`, `connection_failed`, `timeout`, `tls_failed` | A repository request encountered a name-resolution, connection, timeout, or TLS problem. |
+| `http_status` | The server returned an unsuccessful HTTP response. Read `http_status` for the exact code, such as 403, 404, or 501. |
+| `provider_miss`, `version_not_found` | A provider lacks the exact version, or the search across all configured file repositories was exhausted. |
+| `object_not_found` | A required stored object could not be located. A debug-level event may be followed by a successful fallback or reuse of local data. |
+| `invalid_metadata`, `invalid_response`, `checksum_mismatch`, `sha256_mismatch`, `md5_mismatch`, `validation_failed` | Metadata, transport validation, or file verification encountered a problem. |
+
+Debug-level misses, including HTTP 404 responses from one repository, can
+occur during a successful installation. Check the final installation result
+and the surrounding log entries to distinguish these from an unsuccessful
+lookup. A `version_not_found` event includes the exact version and number of
+configured repositories. Where available, earlier records identify the
+individual repositories searched.
+
+Logs contain local paths and repository locations. URL credentials, query
+strings, and fragments are omitted from endpoint records. Review the log
+before sharing it with a maintainer, and include the error shown by the
+launcher when reporting an issue. The log is local to your machine.
+
 ## Troubleshooting
 
 | Reported problem | Next step |
@@ -362,6 +435,10 @@ for the JSON fields returned by `list`.
 | Channel needs `--release-root` | Supply the collection root containing its `snapshots/` directory. |
 | Missing version or object | Check every required file-repository subscription and its root URL or path. |
 | Integrity failure | Correct the corrupt provider copy; fallback does not skip corruption. Retry after correction. |
+| Permission denied or sharing violation | Check that the launcher can read its inputs and write to the installation directory. Close programs holding the affected files. |
+| Insufficient disk space or disk full | Free space on the affected volume. Check the log for required and available bytes when the archive space check fails. |
+| DNS, connection, or timeout failure | Check your connection, repository URL, and whether the repository host is reachable. |
+| HTTP 403 or another unsuccessful HTTP response | Check repository access and ask the maintainer to investigate the exact response code if needed. |
 | File or directory blocks a required directory or file | Move the conflicting contents aside or choose another installation directory. |
 | Installation is busy | Wait for the other installer to finish, then retry. |
 | Invalid state or directory identity mismatch | Preserve the state and use its original installation directory, or start in a fresh directory. |

@@ -123,7 +123,8 @@ Ruby and Bundler.
   with no arguments to open the desktop launcher. On Windows, download
   `launcher.exe` to a writable folder and run it directly or add it to Steam
   as a non-Steam game. In **Options**, choose the game folder and add an
-  index if needed, then use **Update** and **Play**.
+  index if needed, then use **Update** and **Play**. Choose **Help > View Log**
+  to open the [current launcher log](docs/launcher.md#launcher-log).
 - **Library** is for embedders building importers, verification tools, or
   release automation. Its C11 API and C++17 aliases cover capture, repository
   reads, verification, and release authoring. In CMake, use
