@@ -936,6 +936,9 @@ publisher_status px_read_version_cached(const char *const *repositories,
 		publisher_buffer_free(&bytes);
 		px_packed_clear(&temporary);
 		if (status == PUBLISHER_NOT_FOUND) {
+			px_log("debug", "read_version", "provider_miss",
+				status, repositories[i], "publisher", 0, 0,
+				name, version);
 			status = px_progress(progress, state, "metadata",
 				relative, 0, 0, error);
 			if (status != PUBLISHER_OK)
@@ -954,6 +957,10 @@ publisher_status px_read_version_cached(const char *const *repositories,
 		if (status == PUBLISHER_OK)
 			status = px_progress(progress, state, "metadata",
 				relative, bytes_read, bytes_read, error);
+		if (status == PUBLISHER_INTEGRITY)
+			px_log("error", "read_version", "invalid_metadata",
+				status, repositories[i], "publisher", 0, 0,
+				name, version);
 		if (status != PUBLISHER_OK)
 			publisher_version_free(out);
 		break;
@@ -979,8 +986,12 @@ publisher_status publisher_read_version(const char *const *repositories,
 	publisher_progress_fn progress, void *state, publisher_version **out,
 	publisher_error *error)
 {
-	return px_read_version_cached(repositories, count, name, version,
-		progress, state, out, error, NULL);
+	auto status = px_read_version_cached(repositories, count, name,
+		version, progress, state, out, error, NULL);
+	if (status == PUBLISHER_NOT_FOUND)
+		px_log("error", "read_version", "version_not_found", status,
+			NULL, "publisher", 0, 0, name, version, count);
+	return status;
 }
 
 static publisher_status fetch_object(const char *const *repositories,

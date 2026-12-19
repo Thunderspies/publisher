@@ -238,6 +238,10 @@ publisher_status pl_packed_versions(pl_packed *packed,
 			auto status = px_fail(error, PUBLISHER_NOT_FOUND,
 				"Exact file version is absent from configured "
 				"repositories");
+			px_log("error", "read_version", "version_not_found",
+				status, NULL, "publisher", 0, 0, NULL,
+				release->entries[i].version,
+				options->repository_count);
 			px_error_context(error, "Find version",
 				release->entries[i].version);
 			return status;

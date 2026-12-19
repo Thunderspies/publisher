@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <vector>
 
 class Storage : public ::testing::Test
 {
@@ -2087,6 +2088,33 @@ TEST_F(Storage, MissingNativeVersionRetainsNativeErrorCode)
 	EXPECT_EQ(PUBLISHER_NOT_FOUND, error.status);
 	EXPECT_EQ(ENOENT, error.native_code);
 	EXPECT_EQ(0, error.http_status);
+}
+
+TEST_F(Storage, LogsVersionAbsenceOnlyAfterAllRootsMiss)
+{
+	std::string first = (root / "missing").string();
+	std::string second = (root / "also-missing").string();
+	const char *providers[] = {first.c_str(), second.c_str()};
+	std::string id = identity_for("bin/test.bin");
+	publisher_version *version = nullptr;
+	std::vector<publisher_diagnostic> events;
+	auto old = publisher_set_thread_logger({
+		[](const publisher_diagnostic *e, void *state) {
+			using Events = std::vector<publisher_diagnostic>;
+			if (!strcmp(e->operation, "read_version"))
+				static_cast<Events *>(state)->push_back(*e);
+		}, &events});
+	auto status = publisher_read_version(providers, 2, "bin/test.bin",
+		id.c_str(), nullptr, nullptr, &version, nullptr);
+	publisher_set_thread_logger(old);
+	EXPECT_EQ(status, PUBLISHER_NOT_FOUND);
+	ASSERT_EQ(events.size(), 3u);
+	EXPECT_STREQ(events[0].level, "debug");
+	EXPECT_STREQ(events[1].level, "debug");
+	EXPECT_STREQ(events[2].reason, "version_not_found");
+	EXPECT_EQ(events[2].repositories, 2u);
+	EXPECT_EQ(events[2].version, id);
+	EXPECT_STREQ(events[2].resource, "bin/test.bin");
 }
 
 TEST_F(Storage, MissingHttpVersionRetainsResponseStatus)
