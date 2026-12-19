@@ -591,7 +591,7 @@ static publisher_status read_index_selection(launcher_options *options,
 
 static int run(int argc, char **argv)
 {
-	cli_enable_logging();
+	cli_start_launcher_log();
 	if (argc == 1) {
 #ifdef PUBLISHER_BUILD_GUI
 #ifdef _WIN32

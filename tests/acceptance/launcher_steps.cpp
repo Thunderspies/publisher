@@ -191,6 +191,62 @@ WHEN("^I install with logging and two empty file repositories$")
 #endif
 }
 
+WHEN("^I start the launcher twice with its default log$")
+{
+	ScenarioScope<LauncherScenario> scenario;
+	auto &fixture = scenario->fixture;
+	auto root = fixture.temporary.path;
+#ifdef _WIN32
+	const char *data = "APPDATA";
+#else
+	const char *data = "XDG_DATA_HOME";
+#endif
+	const char *old_data = getenv(data);
+	std::string saved_data = old_data ? old_data : "";
+	const char *old_log = getenv("PUBLISHER_LOG");
+	std::string saved_log = old_log ? old_log : "";
+#ifdef _WIN32
+	_putenv_s(data, root.string().c_str());
+	_putenv_s("PUBLISHER_LOG", "");
+#else
+	setenv(data, root.c_str(), 1);
+	unsetenv("PUBLISHER_LOG");
+#endif
+	auto path = root / "Publisher/launcher.log";
+	auto first = fixture.launch((root / "missing-first.bin").u8string());
+	bool first_logged = std::filesystem::exists(path) &&
+		publisher_test::read(path).find("missing-first.bin") !=
+			std::string::npos;
+	scenario->result = fixture.launch(
+		(root / "missing-second.bin").u8string());
+#ifdef _WIN32
+	_putenv_s(data, saved_data.c_str());
+	_putenv_s("PUBLISHER_LOG", saved_log.c_str());
+#else
+	if (saved_data.empty())
+		unsetenv(data);
+	else
+		setenv(data, saved_data.c_str(), 1);
+	if (saved_log.empty())
+		unsetenv("PUBLISHER_LOG");
+	else
+		setenv("PUBLISHER_LOG", saved_log.c_str(), 1);
+#endif
+	EXPECT_EQ(first.exit_code, 1);
+	EXPECT_TRUE(first_logged);
+}
+
+THEN("^the default launcher log contains only the latest session$")
+{
+	ScenarioScope<LauncherScenario> scenario;
+	auto path = scenario->fixture.temporary.path / "Publisher/launcher.log";
+	ASSERT_TRUE(std::filesystem::exists(path));
+	auto log = publisher_test::read(path);
+	EXPECT_NE(log.find("missing-second.bin"), std::string::npos);
+	EXPECT_EQ(log.find("missing-first.bin"), std::string::npos);
+	EXPECT_EQ(scenario->result.exit_code, 1);
+}
+
 THEN("^the launcher log identifies the missing version after both probes$")
 {
 	ScenarioScope<LauncherScenario> scenario;

@@ -16,6 +16,10 @@ Feature: Install complete releases through the CLI launcher
     Then the launcher log identifies the missing version after both probes
     And the launcher reports the failure separately on stderr
 
+  Scenario: Reset the default log at launcher startup
+    When I start the launcher twice with its default log
+    Then the default launcher log contains only the latest session
+
   Scenario: Install through a directory link selected by the player
     When I install the launcher snapshot through a linked install path
     Then the launcher installs the selected loose and archived bytes

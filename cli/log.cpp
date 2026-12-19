@@ -1,20 +1,48 @@
 #include "log.h"
+#include "../src/internal.h"
 #include <publisher/publisher.h>
 #include <yyjson.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+static char *launcher_log_path;
+
+static FILE *open_log(const char *path)
+{
+#ifdef _WIN32
+	if (!path || !*path)
+		return NULL;
+	int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+		path, -1, NULL, 0);
+	wchar_t *wide = count ? (wchar_t *)malloc(
+		(size_t)count * sizeof(*wide)) : NULL;
+	FILE *file = NULL;
+	if (wide && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+		path, -1, wide, count))
+		file = _wfopen(wide, L"ab");
+	free(wide);
+	return file;
+#else
+	return path && *path ? fopen(path, "ab") : NULL;
+#endif
+}
 
 static void append_record(const char *record, size_t size)
 {
+	FILE *file = launcher_log_path ? open_log(launcher_log_path) : NULL;
+	if (!launcher_log_path) {
 #ifdef _WIN32
-	const wchar_t *path = _wgetenv(L"PUBLISHER_LOG");
-	FILE *file = path && *path ? _wfopen(path, L"ab") : NULL;
+		const wchar_t *path = _wgetenv(L"PUBLISHER_LOG");
+		file = path && *path ? _wfopen(path, L"ab") : NULL;
 #else
-	const char *path = getenv("PUBLISHER_LOG");
-	FILE *file = path && *path ? fopen(path, "ab") : NULL;
+		file = open_log(getenv("PUBLISHER_LOG"));
 #endif
+	}
 	if (!file)
 		return;
 	/* Bound growth without truncating a user-selected file. */
@@ -30,7 +58,7 @@ static void write_event(const publisher_diagnostic *event, void *state)
 {
 	bool error = !strcmp(event->level, "error");
 	const char *path = getenv("PUBLISHER_LOG");
-	bool file = path && *path;
+	bool file = launcher_log_path || (path && *path);
 	if (!error && !file)
 		return;
 	yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
@@ -81,4 +109,61 @@ static void write_event(const publisher_diagnostic *event, void *state)
 void cli_enable_logging(cli_log_output *output)
 {
 	publisher_set_thread_logger({write_event, output});
+}
+
+static char *data_directory()
+{
+#ifdef _WIN32
+	const wchar_t *base = _wgetenv(L"APPDATA");
+	if (!base || !*base)
+		return NULL;
+	int count = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
+		base, -1, NULL, 0, NULL, NULL);
+	char *utf8 = count ? (char *)malloc((size_t)count) : NULL;
+	if (!utf8 || !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
+		base, -1, utf8, count, NULL, NULL)) {
+		free(utf8);
+		return NULL;
+	}
+	char *directory = px_join(utf8, "Publisher");
+	free(utf8);
+	return directory;
+#else
+	const char *base = getenv("XDG_DATA_HOME");
+	if (base && *base == '/')
+		return px_join(base, "Publisher");
+	base = getenv("HOME");
+	return base && *base == '/' ?
+		px_join(base, ".local/share/Publisher") : NULL;
+#endif
+}
+
+static void clear_launcher_log()
+{
+	free(launcher_log_path);
+	launcher_log_path = NULL;
+}
+
+void cli_start_launcher_log()
+{
+	cli_enable_logging();
+	const char *override = getenv("PUBLISHER_LOG");
+	if (override && *override) {
+		/* Preserve the explicitly selected append-only destination. */
+		return;
+	}
+	char *directory = data_directory();
+	if (!directory)
+		return;
+	if (px_mkdirs(directory, NULL) == PUBLISHER_OK) {
+		char *path = px_join(directory, "launcher.log");
+		if (path && px_write(path, "", 0, 1, NULL, NULL, NULL) ==
+		    PUBLISHER_OK) {
+			launcher_log_path = path;
+			atexit(clear_launcher_log);
+		} else {
+			free(path);
+		}
+	}
+	free(directory);
 }

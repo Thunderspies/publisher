@@ -7,5 +7,6 @@ struct cli_log_output {
 };
 
 void cli_enable_logging(cli_log_output *output = nullptr);
+void cli_start_launcher_log();
 
 #endif
