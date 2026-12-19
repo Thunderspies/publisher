@@ -1014,9 +1014,11 @@ static publisher_status fetch_object(const char *const *repositories,
 		if (status != PUBLISHER_OK)
 			return status;
 		FILE *stage = tmpfile();
-		if (!stage)
+		if (!stage) {
+			px_log_file(PUBLISHER_IO, "Stage object", digest, errno);
 			return px_fail(error, PUBLISHER_IO,
 				"Cannot stage object verification");
+		}
 		bool handled = false;
 		if (fetch)
 			status = fetch->read(fetch->state, i, digest, size, stage,
@@ -1040,6 +1042,8 @@ static publisher_status fetch_object(const char *const *repositories,
 			return status;
 		status = PUBLISHER_NOT_FOUND;
 	}
+	px_log("error", "fetch_object", "object_not_found", status, digest,
+		"publisher", 0, 0, info->name, info->version, count);
 	if (error) {
 		error->status = status;
 		snprintf(error->message, sizeof(error->message),

@@ -1962,8 +1962,19 @@ TEST_F(Storage, MissingPayloadDiagnosticNamesFileVersionAndObject)
 		info->sha256);
 	std::string files = (root / "workspace/files").string();
 	const char *providers[] = {files.c_str()};
+	publisher_diagnostic event{};
+	auto old = publisher_set_thread_logger({
+		[](const publisher_diagnostic *e, void *state) {
+			if (!strcmp(e->operation, "fetch_object"))
+				*(publisher_diagnostic *)state = *e;
+		}, &event});
 	EXPECT_EQ(PUBLISHER_NOT_FOUND, publisher_verify_version(providers, 1,
 		version, nullptr, nullptr, &error));
+	publisher_set_thread_logger(old);
+	EXPECT_STREQ(event.reason, "object_not_found");
+	EXPECT_STREQ(event.location, info->sha256);
+	EXPECT_STREQ(event.version, info->version);
+	EXPECT_STREQ(event.resource, "game.exe");
 	EXPECT_NE(nullptr, strstr(error.message, "payload"));
 	EXPECT_NE(nullptr, strstr(error.message, "game.exe"));
 	EXPECT_NE(nullptr, strstr(error.message, info->version));

@@ -353,8 +353,13 @@ publisher_status pl_packed_resolve(pl_packed *packed, const char *digest,
 	uint64_t size, size_t first_provider, pl_fetch_route *out,
 	publisher_error *error)
 {
-	return resolve_route(packed, digest, size, first_provider, out, error,
-		true);
+	auto status = resolve_route(packed, digest, size, first_provider, out,
+		error, true);
+	if (status == PUBLISHER_NOT_FOUND)
+		px_log("debug", "fetch_object", "object_not_found", status,
+			digest, "publisher", 0, 0, NULL, NULL,
+			packed->options->repository_count);
+	return status;
 }
 
 static bool http_root(const char *root)
