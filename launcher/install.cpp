@@ -6411,6 +6411,11 @@ static publisher_status install_release(const pl_options *options,
 	    options->repository_count))
 		return px_fail(error, PUBLISHER_INVALID,
 			"Offline selection requires a cached channel");
+	const char *operation = options->repair ? "repair" :
+		channel ? "update" : "install";
+	px_log("info", operation, "started", PUBLISHER_OK, options->source,
+		"publisher", 0, 0, options->install, NULL,
+		options->repository_count);
 	publisher_status status = open_update_installation(&context, error);
 	if (status == PUBLISHER_OK && options->retain_channels) {
 		char *path = NULL;
@@ -6521,6 +6526,13 @@ static publisher_status install_release(const pl_options *options,
 		}
 		px_clear(error);
 	}
+	const char *outcome = status == PUBLISHER_OK ? "completed" :
+		status == PUBLISHER_CANCELLED ? "cancelled" : "failed";
+	const char *level = status == PUBLISHER_OK ||
+		status == PUBLISHER_CANCELLED ? "info" : "error";
+	px_log(level, operation, outcome, status, options->source,
+		"publisher", 0, 0, options->install, NULL,
+		options->repository_count);
 	context_free(&context);
 	if (status == PUBLISHER_OK && context.work_total)
 		report_install_work(&context, context.work_total);

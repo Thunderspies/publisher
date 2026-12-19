@@ -4343,8 +4343,28 @@ TEST_F(LauncherInstall, OrderedLooseProviderDefersLowerPackedRange)
 	options.repositories = providers;
 	options.repository_count = 2;
 	options.jobs = 4;
-	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_OK)
-		<< error.message;
+	struct Trace {
+		std::thread::id caller = std::this_thread::get_id();
+		bool object_miss = false;
+		bool completed = false;
+	} trace;
+	auto old = publisher_set_thread_logger({
+		[](const publisher_diagnostic *e, void *state) {
+			auto *trace = static_cast<Trace *>(state);
+			EXPECT_EQ(trace->caller, std::this_thread::get_id());
+			if (e->http_status == 404 &&
+			    strstr(e->location, "/objects/")) {
+				EXPECT_STREQ(e->level, "debug");
+				trace->object_miss = true;
+			}
+			if (!strcmp(e->reason, "completed"))
+				trace->completed = true;
+		}, &trace});
+	auto status = pl_install(&options, &result, &error);
+	publisher_set_thread_logger(old);
+	ASSERT_EQ(status, PUBLISHER_OK) << error.message;
+	EXPECT_TRUE(trace.object_miss);
+	EXPECT_TRUE(trace.completed);
 	EXPECT_EQ(publisher_test::read(install / "a.bin"), present);
 	EXPECT_EQ(publisher_test::read(install / "b.bin"), missing);
 	EXPECT_EQ(earlier.requests(std::string("/objects/") + absent->sha256),

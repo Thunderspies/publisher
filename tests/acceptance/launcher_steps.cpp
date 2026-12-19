@@ -163,6 +163,70 @@ THEN("^the other channel replaces the adopted installation$")
 	EXPECT_FALSE(std::filesystem::exists(install / "bin/game.exe"));
 }
 
+WHEN("^I install with logging and two empty file repositories$")
+{
+	ScenarioScope<LauncherScenario> scenario;
+	auto &fixture = scenario->fixture;
+	auto root = fixture.temporary.path;
+	auto path = root / "events.jsonl";
+	std::filesystem::create_directory(root / "first");
+	std::filesystem::create_directory(root / "second");
+	const char *previous = getenv("PUBLISHER_LOG");
+	std::string saved = previous ? previous : "";
+#ifdef _WIN32
+	_putenv_s("PUBLISHER_LOG", path.string().c_str());
+#else
+	setenv("PUBLISHER_LOG", path.c_str(), 1);
+#endif
+	scenario->result = fixture.launch(scenario->snapshot.u8string(),
+		{"--file-repository", (root / "first").u8string(),
+		 "--file-repository", (root / "second").u8string()}, false);
+#ifdef _WIN32
+	_putenv_s("PUBLISHER_LOG", saved.c_str());
+#else
+	if (previous)
+		setenv("PUBLISHER_LOG", saved.c_str(), 1);
+	else
+		unsetenv("PUBLISHER_LOG");
+#endif
+}
+
+THEN("^the launcher log identifies the missing version after both probes$")
+{
+	ScenarioScope<LauncherScenario> scenario;
+	auto &fixture = scenario->fixture;
+	auto log = publisher_test::read(fixture.temporary.path / "events.jsonl");
+	auto first = log.find("provider_miss");
+	ASSERT_NE(first, std::string::npos);
+	auto second = log.find("provider_miss", first + 1);
+	ASSERT_NE(second, std::string::npos);
+	auto failure = log.find("version_not_found");
+	ASSERT_NE(failure, std::string::npos);
+	EXPECT_GT(failure, second);
+	auto line = log.substr(failure, log.find('\n', failure) - failure);
+	EXPECT_NE(line.find("\"repositories\":2"), std::string::npos);
+	bool identified = false;
+	for (const auto &entry : fixture.entries)
+		if (line.find(publisher_version_info(entry.version)->version) !=
+		    std::string::npos)
+			identified = true;
+	EXPECT_TRUE(identified);
+	EXPECT_NE(log.find("\"reason\":\"failed\"", failure),
+		std::string::npos);
+}
+
+THEN("^the launcher reports the failure separately on stderr$")
+{
+	ScenarioScope<LauncherScenario> scenario;
+	EXPECT_EQ(scenario->result.exit_code, 1);
+	EXPECT_TRUE(scenario->result.output.empty());
+	EXPECT_NE(scenario->result.error.find("not-found"), std::string::npos);
+	EXPECT_NE(scenario->result.error.find(
+		"\"reason\":\"version_not_found\""), std::string::npos);
+	EXPECT_EQ(scenario->result.error.find("provider_miss"),
+		std::string::npos);
+}
+
 WHEN("^I install the launcher channel over HTTP$")
 {
 	ScenarioScope<LauncherScenario> scenario;

@@ -11,6 +11,11 @@ Feature: Install complete releases through the CLI launcher
     And the launcher creates the declared empty archive
     And the launcher keeps its state in .launcher inside the installation
 
+  Scenario: Trace a missing exact version across file repositories
+    When I install with logging and two empty file repositories
+    Then the launcher log identifies the missing version after both probes
+    And the launcher reports the failure separately on stderr
+
   Scenario: Install through a directory link selected by the player
     When I install the launcher snapshot through a linked install path
     Then the launcher installs the selected loose and archived bytes
