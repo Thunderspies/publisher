@@ -23,8 +23,10 @@ publisher_status px_hash_stream(FILE *file, uint64_t expected,
 	const char *expected_sha, publisher_progress_fn progress, void *state,
 	publisher_error *error)
 {
-	if (px_seek(file, 0, SEEK_SET))
+	if (px_seek(file, 0, SEEK_SET)) {
+		px_log_file(PUBLISHER_IO, "Rewind content", expected_sha, errno);
 		return px_fail(error, PUBLISHER_IO, "Cannot rewind content");
+	}
 	mbedtls_sha256_context hash;
 	mbedtls_sha256_init(&hash);
 	publisher_status status =
@@ -37,6 +39,8 @@ publisher_status px_hash_stream(FILE *file, uint64_t expected,
 	while (status == PUBLISHER_OK) {
 		size_t length = fread(buffer, 1, sizeof(buffer), file);
 		if (length > expected - count) {
+			px_log("error", "verify_object", "length_mismatch",
+				PUBLISHER_INTEGRITY, expected_sha);
 			status = PUBLISHER_INTEGRITY;
 			break;
 		}
@@ -57,14 +61,27 @@ publisher_status px_hash_stream(FILE *file, uint64_t expected,
 	}
 	unsigned char digest[32];
 	char actual[65];
-	if (status == PUBLISHER_OK &&
-		(count != expected || mbedtls_sha256_finish(&hash, digest)))
+	if (status == PUBLISHER_OK && count != expected) {
 		status = PUBLISHER_INTEGRITY;
+		px_log("error", "verify_object", "length_mismatch", status,
+			expected_sha);
+	} else if (status == PUBLISHER_OK &&
+		   mbedtls_sha256_finish(&hash, digest)) {
+		status = PUBLISHER_INTEGRITY;
+		px_log("error", "verify_object", "validation_failed", status,
+			expected_sha);
+	}
 	if (status == PUBLISHER_OK) {
 		px_hex_encode(digest, sizeof(digest), actual);
-		if (strcmp(actual, expected_sha))
+		if (strcmp(actual, expected_sha)) {
 			status = PUBLISHER_INTEGRITY;
+			px_log("error", "verify_object", "checksum_mismatch",
+				status, expected_sha, "publisher", 0, 0, actual);
+		}
 	}
+	if (status == PUBLISHER_IO)
+		px_log("error", "verify_object", "validation_failed", status,
+			expected_sha);
 	mbedtls_sha256_free(&hash);
 	if (status == PUBLISHER_CANCELLED)
 		return status;

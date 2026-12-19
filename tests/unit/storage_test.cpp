@@ -1952,6 +1952,33 @@ TEST_F(Storage, MissingVersionDiagnosticNamesIdentityAndProviders)
 	EXPECT_NE(nullptr, strstr(error.message, "upstream"));
 }
 
+TEST_F(Storage, LogsMismatchedStoredDigest)
+{
+	source("content", "game.exe", PUBLISHER_LOOSE);
+	publisher_version *version = nullptr;
+	ASSERT_EQ(PUBLISHER_OK, capture(&version)) << error.message;
+	const auto *info = publisher_version_info(version);
+	std::string files = (root / "workspace/files").string();
+	publisher_test::write(root / "workspace/files/objects" / info->sha256,
+		"changed");
+	const char *providers[] = {files.c_str()};
+	publisher_diagnostic event{};
+	auto old = publisher_set_thread_logger({
+		[](const publisher_diagnostic *e, void *state) {
+			if (!strcmp(e->operation, "verify_object"))
+				*(publisher_diagnostic *)state = *e;
+		}, &event});
+	auto status = publisher_verify_version(providers, 1, version, nullptr,
+		nullptr, &error);
+	publisher_set_thread_logger(old);
+	EXPECT_EQ(status, PUBLISHER_INTEGRITY);
+	EXPECT_STREQ(event.reason, "checksum_mismatch");
+	EXPECT_STREQ(event.location, info->sha256);
+	EXPECT_EQ(strlen(event.resource), 64u);
+	EXPECT_STRNE(event.resource, info->sha256);
+	publisher_version_free(&version);
+}
+
 TEST_F(Storage, MissingPayloadDiagnosticNamesFileVersionAndObject)
 {
 	source("content", "game.exe", PUBLISHER_LOOSE);

@@ -556,9 +556,16 @@ static publisher_status verify_slice(FILE *input, const pl_fetch_range *range,
 	if (status == PUBLISHER_OK) {
 		char actual[65];
 		px_hex_encode(digest, sizeof(digest), actual);
-		if (strcmp(actual, route->digest))
+		if (strcmp(actual, route->digest)) {
 			status = px_fail(error, PUBLISHER_INTEGRITY,
 				"Stored object length or SHA256 is invalid");
+			px_log("error", "verify_object", "checksum_mismatch",
+				status, route->digest, "publisher", 0, 0,
+				actual);
+		}
+	} else if (status == PUBLISHER_IO) {
+		px_log("error", "verify_object", "validation_failed", status,
+			route->digest);
 	}
 	mbedtls_sha256_free(&hash);
 	return status;
