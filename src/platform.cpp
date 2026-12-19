@@ -216,6 +216,43 @@ publisher_status px_progress(publisher_progress_fn callback, void *state,
 	return PUBLISHER_CANCELLED;
 }
 
+void px_log_file(publisher_status status, const char *operation,
+	const char *path, int code, bool win32)
+{
+	if (!px_logging())
+		return;
+	const char *reason = "io_failed";
+#ifdef _WIN32
+	if (win32) {
+		if (code == ERROR_ACCESS_DENIED ||
+		    code == ERROR_PRIVILEGE_NOT_HELD)
+			reason = "permission_denied";
+		else if (code == ERROR_DISK_FULL ||
+			 code == ERROR_HANDLE_DISK_FULL)
+			reason = "disk_full";
+		else if (code == ERROR_SHARING_VIOLATION)
+			reason = "sharing_violation";
+	} else
+#endif
+	{
+		if (code == EACCES || code == EPERM)
+			reason = "permission_denied";
+		else if (code == ENOSPC)
+			reason = "disk_full";
+#ifdef EDQUOT
+		else if (code == EDQUOT)
+			reason = "quota_exceeded";
+#endif
+	}
+	if (status == PUBLISHER_NOT_FOUND)
+		reason = "not_found";
+	else if (status == PUBLISHER_CONFLICT)
+		reason = "conflict";
+	px_log(status == PUBLISHER_IO ? "error" : "debug", "filesystem",
+		reason, status, path, win32 ? "win32" : "errno", code, 0,
+		operation);
+}
+
 static publisher_status native_error(publisher_error *error,
 	const char *operation, const char *path, int code)
 {
@@ -225,6 +262,7 @@ static publisher_status native_error(publisher_error *error,
 			: (code == EEXIST || code == ELOOP || code == ENOTDIR
 					  ? PUBLISHER_CONFLICT
 					  : PUBLISHER_IO);
+	px_log_file(status, operation, path, code);
 	px_fail(error, status, strerror(code));
 	if (error)
 		error->native_code = code;
@@ -554,6 +592,8 @@ static publisher_status check_path(
 					? PUBLISHER_NOT_FOUND
 					: PUBLISHER_IO,
 				"Cannot inspect native path");
+			px_log_file(status, "Inspect path", absolute, code,
+				true);
 			if (error)
 				error->native_code = (int)code;
 		} else if (((attributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
@@ -843,6 +883,7 @@ static publisher_status final_native_path(const char *path, wchar_t **out,
 		px_fail(error, PUBLISHER_IO, "Cannot inspect native path");
 		if (error)
 			error->native_code = (int)code;
+		px_log_file(PUBLISHER_IO, "Resolve path", path, code, true);
 		px_error_context(error, "Resolve path", path);
 		return PUBLISHER_IO;
 	}
@@ -1114,9 +1155,12 @@ static publisher_status open_source(const char *path, FILE **out,
 					       FILE_FLAG_SEQUENTIAL_SCAN,
 				       NULL)
 			     : INVALID_HANDLE_VALUE;
+	DWORD open_code = GetLastError();
 	free(name);
-	if (handle == INVALID_HANDLE_VALUE)
+	if (handle == INVALID_HANDLE_VALUE) {
+		px_log_file(PUBLISHER_IO, "Open source", path, open_code, true);
 		return px_fail(error, PUBLISHER_IO, "Cannot open source");
+	}
 	int descriptor =
 		_open_osfhandle((intptr_t)handle, _O_RDONLY | _O_BINARY);
 	if (descriptor < 0) {
@@ -1226,6 +1270,7 @@ publisher_status px_file_mtime(const char *path, int64_t *seconds,
 		DWORD code = GetLastError();
 		status = px_fail(error, PUBLISHER_IO,
 			"Cannot read native modification time");
+		px_log_file(status, "Read timestamp", path, code, true);
 		if (error)
 			error->native_code = (int)code;
 	} else {
@@ -1463,6 +1508,7 @@ static inline publisher_status publish_output(const char *path,
 			"Cannot publish completed output");
 		if (error)
 			error->native_code = (int)code;
+		px_log_file(status, "Publish output", path, code, true);
 		px_error_context(error, "Publish output", path);
 	}
 	free(from);
@@ -1710,12 +1756,14 @@ static publisher_status list_directory(const char *path,
 		if (status == PUBLISHER_OK && code != ERROR_NO_MORE_FILES) {
 			status = px_fail(error, PUBLISHER_IO,
 				"Cannot finish listing directory");
+			px_log_file(status, "List directory", path, code, true);
 			if (error)
 				error->native_code = (int)code;
 		}
 	} else if (status == PUBLISHER_OK && code != ERROR_FILE_NOT_FOUND &&
 		   code != ERROR_NO_MORE_FILES) {
 		status = px_fail(error, PUBLISHER_IO, "Cannot list directory");
+		px_log_file(status, "List directory", path, code, true);
 		if (error)
 			error->native_code = (int)code;
 	}
@@ -2351,8 +2399,10 @@ static publisher_status fetch(const char *root, const char *relative,
 static publisher_status stream_sink(void *context,
 	const unsigned char *bytes, size_t size)
 {
-	return !size || fwrite(bytes, 1, size, (FILE *)context) == size
-		? PUBLISHER_OK : PUBLISHER_IO;
+	if (!size || fwrite(bytes, 1, size, (FILE *)context) == size)
+		return PUBLISHER_OK;
+	px_log_file(PUBLISHER_IO, "Write transfer", NULL, errno);
+	return PUBLISHER_IO;
 }
 
 struct px_http_range_reader {

@@ -2053,6 +2053,27 @@ TEST_F(Storage, MissingVersionDiagnosticClipsNamesAtUtf8Boundaries)
 	}
 }
 
+TEST_F(Storage, MissingPathLogsNativeProbe)
+{
+	std::string missing = (root / "missing").string();
+	publisher_diagnostic event{};
+	auto old = publisher_set_thread_logger({
+		[](const publisher_diagnostic *e, void *state) {
+			if (!strcmp(e->operation, "filesystem"))
+				*(publisher_diagnostic *)state = *e;
+		}, &event});
+	publisher_release *release = nullptr;
+	auto status = publisher_read_release(missing.c_str(), "absent",
+		nullptr, nullptr, &release, nullptr);
+	publisher_set_thread_logger(old);
+	EXPECT_EQ(status, PUBLISHER_NOT_FOUND);
+	EXPECT_STREQ(event.reason, "not_found");
+	EXPECT_STREQ(event.level, "debug");
+	EXPECT_NE(event.native_code, 0);
+	EXPECT_NE(strstr(event.location, "missing"), nullptr);
+	publisher_release_free(&release);
+}
+
 TEST_F(Storage, MissingNativeVersionRetainsNativeErrorCode)
 {
 	std::string missing = (root / "missing").string();
