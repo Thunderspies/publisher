@@ -4325,6 +4325,29 @@ TEST_F(LauncherInstall, PackedRangesOverlapAndFeedOneArchiveIncrementally)
 	pl_fs_close(&installed);
 }
 
+TEST(ArchiveSpace, LogsShortfallAndAllowsExactFit)
+{
+	publisher_diagnostic event{};
+	auto old = publisher_set_thread_logger({
+		[](const publisher_diagnostic *e, void *state) {
+			*(publisher_diagnostic *)state = *e;
+		}, &event});
+	EXPECT_EQ(pl_check_archive_space("game.hogg", 5, 7, 3, 15, false,
+		nullptr), PUBLISHER_OK);
+	EXPECT_EQ(event.reason, nullptr);
+	EXPECT_EQ(pl_check_archive_space("game.hogg", 5, 7, 3, 14, true,
+		nullptr), PUBLISHER_CAPACITY);
+	EXPECT_STREQ(event.reason, "insufficient_space");
+	EXPECT_STREQ(event.level, "warning");
+	EXPECT_EQ(event.required_bytes, 15u);
+	EXPECT_EQ(event.available_bytes, 14u);
+	EXPECT_EQ(pl_check_archive_space("game.hogg", UINT64_MAX, 1, 0,
+		UINT64_MAX, false, nullptr), PUBLISHER_CAPACITY);
+	EXPECT_STREQ(event.level, "error");
+	EXPECT_EQ(event.required_bytes, UINT64_MAX);
+	publisher_set_thread_logger(old);
+}
+
 TEST_F(LauncherInstall, OrderedLooseProviderDefersLowerPackedRange)
 {
 	const std::string present = "available in the first provider";

@@ -74,6 +74,7 @@ publisher_status px_native_repository(const char *repository, char **out,
 	publisher_error *error);
 void px_log_file(publisher_status status, const char *operation,
 	const char *path, int code, bool win32 = false);
+void px_diagnostic_location(const char *location, char out[193]);
 bool px_logging();
 void px_deliver(const publisher_diagnostic *event);
 void px_log(const char *level, const char *operation, const char *reason,

@@ -104,7 +104,7 @@ static size_t diagnostic_append(char *out, size_t capacity, size_t used,
 	return used + length;
 }
 
-static void diagnostic_location(const char *location, char out[193])
+void px_diagnostic_location(const char *location, char out[193])
 {
 	out[0] = 0;
 	if (!location)
@@ -176,8 +176,8 @@ void px_log(const char *level, const char *operation, const char *reason,
 	event.native_code = code;
 	event.http_status = http;
 	event.repositories = repositories;
-	diagnostic_location(location, event.location);
-	diagnostic_location(resource, event.resource);
+	px_diagnostic_location(location, event.location);
+	px_diagnostic_location(resource, event.resource);
 	if (version)
 		memcpy(event.version, version,
 			px_utf8_prefix(version, sizeof(event.version) - 1));
@@ -193,7 +193,7 @@ void px_error_context(publisher_error *error, const char *operation,
 	memcpy(cause, error->message, sizeof(cause));
 	cause[sizeof(cause) - 1] = 0;
 	char safe[193];
-	diagnostic_location(location, safe);
+	px_diagnostic_location(location, safe);
 	size_t operation_size = px_utf8_prefix(operation, 64);
 	size_t location_size = strlen(safe);
 	size_t cause_size = sizeof(error->message) -

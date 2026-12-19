@@ -64,6 +64,10 @@ struct pl_result {
 	bool cached;
 };
 
+publisher_status pl_check_archive_space(const char *path, uint64_t reserved,
+	uint64_t growth, uint64_t metadata, uint64_t available, bool retry,
+	publisher_error *error);
+
 /* Installs one complete target. Failure can leave an incomplete installation;
 	* the private ownership journal permits a later explicit retry. */
 publisher_status pl_install(const pl_options *options, pl_result *out,

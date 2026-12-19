@@ -1971,6 +1971,31 @@ static bool observed_single_file(const archive_observation &file)
 		(file.times[2] || file.times[3]);
 }
 
+publisher_status pl_check_archive_space(const char *path, uint64_t reserved,
+	uint64_t growth, uint64_t metadata, uint64_t available, bool retry,
+	publisher_error *error)
+{
+	if (reserved <= available && growth <= available - reserved &&
+	    metadata <= available - reserved - growth)
+		return PUBLISHER_OK;
+	if (px_logging()) {
+		publisher_diagnostic event = {};
+		event.level = retry ? "warning" : "error";
+		event.operation = "check_archive_space";
+		event.reason = "insufficient_space";
+		event.domain = "publisher";
+		event.status = PUBLISHER_CAPACITY;
+		event.available_bytes = available;
+		event.required_bytes = growth > UINT64_MAX - reserved ||
+			metadata > UINT64_MAX - reserved - growth ?
+			UINT64_MAX : reserved + growth + metadata;
+		px_diagnostic_location(path, event.location);
+		px_deliver(&event);
+	}
+	return px_fail(error, PUBLISHER_CAPACITY,
+		"Insufficient space for planned HOGG update");
+}
+
 #ifdef PL_PIGGLE_SESSION
 static int compare_session_entries(const void *left, const void *right)
 {
@@ -2006,11 +2031,12 @@ static publisher_status check_session_space(planned_destination *job,
 	bool observed = available_disk(pl_fs_path(job->context->install),
 		&available);
 	auto *plan = job->plan;
-	if (observed && (plan->reserved_disk > available ||
-	    growth > available - plan->reserved_disk ||
-	    metadata > available - plan->reserved_disk - growth))
-		return px_fail(error, PUBLISHER_CAPACITY,
-			"Insufficient space for planned HOGG update");
+	if (observed) {
+		status = pl_check_archive_space(path, plan->reserved_disk,
+			growth, metadata, available, plan->early != NULL, error);
+		if (status != PUBLISHER_OK)
+			return status;
+	}
 	if (growth <= UINT64_MAX - metadata &&
 	    plan->reserved_disk <= UINT64_MAX - growth - metadata)
 		plan->reserved_disk += growth + metadata;
