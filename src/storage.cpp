@@ -1164,6 +1164,9 @@ static publisher_status verify_logical_reader(px_payload_read_fn read,
 						bytes, take);
 				else if (fwrite(bytes, 1, take, prefix) !=
 					take) {
+					px_log_file(PUBLISHER_IO,
+						"Write header", info->name,
+						errno);
 					status = PUBLISHER_IO;
 					break;
 				}
@@ -1171,6 +1174,8 @@ static publisher_status verify_logical_reader(px_payload_read_fn read,
 			if (output_file && produced &&
 				fwrite(bytes, 1, produced, output_file) !=
 					produced) {
+				px_log_file(PUBLISHER_IO, "Write payload",
+					info->name, errno);
 				status = PUBLISHER_IO;
 				break;
 			}
@@ -1185,6 +1190,7 @@ static publisher_status verify_logical_reader(px_payload_read_fn read,
 		} while (status == PUBLISHER_OK && compressed && !finished &&
 			 (decoder.avail_in || !decoder.avail_out));
 	}
+	const char *reason = "invalid_content";
 	unsigned char md5_bytes[16];
 	char md5_hex[33];
 	if (status == PUBLISHER_OK &&
@@ -1193,8 +1199,10 @@ static publisher_status verify_logical_reader(px_payload_read_fn read,
 		status = PUBLISHER_INTEGRITY;
 	if (status == PUBLISHER_OK) {
 		px_hex_encode(md5_bytes, sizeof(md5_bytes), md5_hex);
-		if (strcmp(md5_hex, info->logical_md5))
+		if (strcmp(md5_hex, info->logical_md5)) {
+			reason = "md5_mismatch";
 			status = PUBLISHER_INTEGRITY;
+		}
 	}
 	if (status == PUBLISHER_OK) {
 		unsigned char sha_bytes[32];
@@ -1203,14 +1211,20 @@ static publisher_status verify_logical_reader(px_payload_read_fn read,
 			status = PUBLISHER_IO;
 		} else {
 			px_hex_encode(sha_bytes, sizeof(sha_bytes), sha_hex);
-			if (strcmp(sha_hex, info->logical_sha256))
+			if (strcmp(sha_hex, info->logical_sha256)) {
+				reason = "sha256_mismatch";
 				status = PUBLISHER_INTEGRITY;
+			}
 		}
 	}
 	if (started)
 		zng_inflateEnd(&decoder);
 	mbedtls_md5_free(&md5);
 	mbedtls_sha256_free(&sha);
+	if (status == PUBLISHER_IO || status == PUBLISHER_INTEGRITY)
+		px_log("error", "verify_content", status == PUBLISHER_IO ?
+			"validation_failed" : reason, status, info->sha256,
+			"publisher", 0, 0, info->name, info->version);
 	if (read_failed || status == PUBLISHER_CANCELLED)
 		return status;
 	return status == PUBLISHER_OK

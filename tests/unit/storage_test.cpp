@@ -899,8 +899,18 @@ TEST_F(Storage, VerificationChecksDecodedSha256)
 		nullptr, &invalid, &error)) << error.message;
 	const std::string files = (root / "workspace/files").string();
 	const char *providers[] = {files.c_str()};
+	publisher_diagnostic event{};
+	auto old = publisher_set_thread_logger({
+		[](const publisher_diagnostic *e, void *state) {
+			if (!strcmp(e->operation, "verify_content"))
+				*(publisher_diagnostic *)state = *e;
+		}, &event});
 	EXPECT_EQ(PUBLISHER_INTEGRITY, publisher_verify_version(providers, 1,
 		invalid, nullptr, nullptr, &error));
+	publisher_set_thread_logger(old);
+	EXPECT_STREQ(event.reason, "sha256_mismatch");
+	EXPECT_STREQ(event.resource, "bin/test.bin");
+	EXPECT_STREQ(event.version, publisher_version_info(invalid)->version);
 	publisher_buffer_free(&encoded);
 	publisher_version_free(&invalid);
 	publisher_version_free(&version);
