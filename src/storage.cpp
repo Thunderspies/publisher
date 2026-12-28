@@ -222,25 +222,11 @@ static publisher_status write_channel(const char *release_root,
 			status = PUBLISHER_OK;
 		}
 	}
-	char snapshot_sha256[65] = {};
-	if (status == PUBLISHER_OK && mode != CHANNEL_EDIT) {
-		publisher_release *target = NULL;
+	publisher_release *target = NULL;
+	if (status == PUBLISHER_OK && mode != CHANNEL_EDIT)
 		status = publisher_read_release(root, release, progress, state,
 			&target, error);
-		publisher_buffer *canonical = NULL;
-		const char *experiment = getenv(
-			"PUBLISHER_EXPERIMENT_CHANNEL_DIGEST");
-		if (status == PUBLISHER_OK && experiment &&
-		    !strcmp(experiment, "1"))
-			status = publisher_release_encode(
-				publisher_release_info_get(target), &canonical,
-				error);
-		if (status == PUBLISHER_OK && canonical)
-			status = px_hash(canonical->data, canonical->size,
-				snapshot_sha256, error);
-		publisher_buffer_free(&canonical);
-		publisher_release_free(&target);
-	}
+	char snapshot_sha256[65] = {};
 	channel_document previous{};
 	if (status == PUBLISHER_OK && mode != CHANNEL_CREATE) {
 		status = read_channel_document(root, channel, progress, state,
@@ -259,6 +245,21 @@ static publisher_status write_channel(const char *release_root,
 					sizeof(snapshot_sha256));
 		}
 	}
+	if (status == PUBLISHER_OK && target) {
+		const char *experiment = getenv(
+			"PUBLISHER_EXPERIMENT_CHANNEL_DIGEST");
+		publisher_buffer *canonical = NULL;
+		if (previous.snapshot_sha256 ||
+		    (experiment && !strcmp(experiment, "1")))
+			status = publisher_release_encode(
+				publisher_release_info_get(target), &canonical,
+				error);
+		if (status == PUBLISHER_OK && canonical)
+			status = px_hash(canonical->data, canonical->size,
+				snapshot_sha256, error);
+		publisher_buffer_free(&canonical);
+	}
+	publisher_release_free(&target);
 
 	yyjson_mut_doc *doc = status == PUBLISHER_OK
 		? yyjson_mut_doc_new(NULL) : NULL;

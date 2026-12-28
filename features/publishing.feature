@@ -5,6 +5,15 @@ Feature: Explicit file ingestion and exact release authoring
   Background:
     Given an asset tree and a separate release workspace sharing a file repository
 
+  Scenario: Promote a pinned channel and keep its display declarations
+    When I publish "first"
+    And I publish "second"
+    And I pin the live channel to the first empty release
+    And I set display declarations for CLI channel "live" from a file
+    And I assign the CLI channel "live" to "second"
+    Then CLI channel "live" targets "second" with display declarations
+    And the live channel pins the second empty release
+
   Scenario: Edit and clear an existing channel's display declarations
     When I publish "first"
     And I assign the CLI channel "live" to "first"

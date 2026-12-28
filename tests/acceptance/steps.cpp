@@ -138,6 +138,28 @@ GIVEN("^an asset \"([^\"]+)\" containing \"([^\"]+)\"$")
 	publisher_test::write(s->tree / name, bytes);
 }
 
+WHEN("^I pin the live channel to the first empty release$")
+{
+	ScenarioScope<Scenario> s;
+	publisher_test::write(s->root / "releases/channels/live.json",
+		R"({"release":"first","schema":"publisher.channel/2",)"
+		R"("snapshot_sha256":")"
+		"b72e928bb5f2ed055b00466eaea6c6e7"
+		"f632a8f99e1cc151a642d1b4d09bfb08\"}\n");
+}
+
+THEN("^the live channel pins the second empty release$")
+{
+	ScenarioScope<Scenario> s;
+	auto document = publisher_test::read(
+		s->root / "releases/channels/live.json");
+	EXPECT_NE(document.find(R"("schema":"publisher.channel/2")"),
+		std::string::npos);
+	EXPECT_NE(document.find(R"("snapshot_sha256":")"
+		"670e0dfb2aea84853de9d800380eac0f"
+		"358474984fb64d4bcf91df57bf658f53\""), std::string::npos);
+}
+
 WHEN("^I assign the CLI channel \"([^\"]+)\" to \"([^\"]+)\"$")
 {
 	REGEX_PARAM(std::string, channel);

@@ -597,6 +597,28 @@ TEST_F(Storage, StatelessChannelValidatesTargetAndPreservesPreviousPointer)
 	EXPECT_EQ(publisher_test::read(pointer), original);
 }
 
+TEST_F(Storage, ReassigningPinnedChannelRefreshesStaleSnapshotDigest)
+{
+	auto releases = (root / "workspace/releases").string();
+	auto pointer = root / "workspace/releases/channels/live.json";
+	publisher_release_info info{};
+	info.name = "second";
+	ASSERT_EQ(publisher_write_release(releases.c_str(), &info, nullptr,
+		nullptr, &error), PUBLISHER_OK) << error.message;
+	const std::string prefix = R"({"release":"second",)"
+		R"("schema":"publisher.channel/2","snapshot_sha256":")";
+	auto stale = prefix + std::string(64, '0') + "\"}\n";
+	publisher_test::write(pointer, stale);
+	EXPECT_EQ(publisher_workspace_channel_set(workspace, "live", "missing",
+		&error), PUBLISHER_NOT_FOUND);
+	EXPECT_EQ(publisher_test::read(pointer), stale);
+	ASSERT_EQ(publisher_workspace_channel_set(workspace, "live", "second",
+		&error), PUBLISHER_OK) << error.message;
+	EXPECT_EQ(publisher_test::read(pointer), prefix +
+		"670e0dfb2aea84853de9d800380eac0f"
+		"358474984fb64d4bcf91df57bf658f53\"}\n");
+}
+
 TEST_F(Storage, StatelessChannelRejectsInvalidRootsAndUnsafeDestination)
 {
 	std::string releases = (root / "standalone/releases").string();
