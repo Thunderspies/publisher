@@ -34,6 +34,16 @@ Feature: Explicit file ingestion and exact release authoring
     And the binary snapshot groups fingerprints by archive
     And verification checks 1 local versions and 0 external references
 
+  Scenario: Publish a verified stream without an input path
+    When I stream a manual directly into the shared repository
+    Then the stored name is "manual/en.txt"
+    And repository inventory retains the successful capture "manual/en.txt"
+    And the release selection is empty
+    When I select the stored version
+    And I publish "manual"
+    Then release "manual" contains the selected exact version
+    And verification checks 1 local versions and 0 external references
+
   Scenario: Reuse only an explicitly requested unchanged asset
     Given an asset "bin/costume.bin" containing "original costume"
     When I add "bin/costume.bin" through the CLI

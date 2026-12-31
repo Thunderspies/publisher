@@ -263,6 +263,32 @@ WHEN("^I add \"([^\"]+)\" with compression \"([^\"]+)\"$")
 	s->remember();
 }
 
+WHEN("^I stream a manual directly into the shared repository$")
+{
+	ScenarioScope<Scenario> s;
+	std::string bytes = "committed bytes";
+	const char *digest = "bd9d61af8c2082b7b8073f3fe347543a"
+		"efba3dbddb0d6de46638f85ae7040717";
+	auto read = [](void *state, void *data, size_t capacity,
+		size_t *count) {
+		auto *rest = static_cast<std::string *>(state);
+		*count = rest->copy(static_cast<char *>(data), capacity);
+		rest->erase(0, *count);
+		return PUBLISHER_OK;
+	};
+	publisher_version *captured = nullptr;
+	ASSERT_EQ(publisher_capture_stream(s->repository.u8string().c_str(),
+		read, &bytes, bytes.size(), digest, "manual/en.txt", nullptr,
+		PUBLISHER_COMPRESSION_AUTO, nullptr, nullptr, &captured,
+		&s->error), PUBLISHER_OK) << s->error.message;
+	const auto *info = publisher_version_info(captured);
+	ASSERT_NE(info, nullptr);
+	s->name = info->name;
+	s->version = info->version;
+	EXPECT_STREQ(info->logical_sha256, digest);
+	publisher_version_free(&captured);
+}
+
 THEN("^the stored name is \"([^\"]+)\"$")
 {
 	REGEX_PARAM(std::string, name);
