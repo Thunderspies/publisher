@@ -1263,6 +1263,286 @@ TEST_F(LauncherInstall, RevokesInactiveViewsOnExternalEditAndOrdinaryRepair)
 	expect_pending("one", false);
 }
 
+TEST_F(LauncherInstall, RestoresCurrentViewAfterPartialNonceWrite)
+{
+	const char *archive = "assets.hogg";
+	const auto a = capture("map.bin", "first map", PUBLISHER_ASSET);
+	const auto b = capture("map.bin", "second map", PUBLISHER_ASSET);
+	const std::string key_one(64, 'a'), key_two(64, 'b');
+	options.retain_channels = true;
+	options.retained_key = key_one.c_str();
+	publish("one", {{nullptr, a.c_str(), PUBLISHER_ASSET, archive}});
+	const auto first = source;
+	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_OK)
+		<< error.message;
+	options.retained_key = key_two.c_str();
+	publish("two", {{nullptr, b.c_str(), PUBLISHER_ASSET, archive}});
+	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_OK)
+		<< error.message;
+
+	/* A partial nonce leaves the previously accepted epoch intact. */
+	auto marker = install / "assets.hogg.piggle-views";
+	fs::resize_file(marker, 103);
+	options.offline = true;
+	options.repositories = nullptr;
+	options.repository_count = 0;
+	options.source = first.c_str();
+	options.retained_key = key_one.c_str();
+	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_OK)
+		<< error.message;
+	verify_archive(archive, {0});
+}
+
+class StaleHoggView : public LauncherInstall {
+protected:
+	const char *archive = "piggs/assets.hogg";
+	const fs::path path = install / archive;
+	const fs::path marker = install / "piggs/assets.hogg.piggle-views";
+	const fs::path cache = sidecar() / "hogg-cache";
+	const std::string key = std::string(64, 'b');
+	fs::path binding, quarantine;
+	std::string epoch, stamp, restored;
+
+	void SetUp() override
+	{
+		LauncherInstall::SetUp();
+		options.retain_channels = true;
+		const std::string first(64, 'a');
+		options.retained_key = first.c_str();
+		const auto a = capture("map.bin", "old map", PUBLISHER_ASSET);
+		const auto b = capture("map.bin", "new map", PUBLISHER_ASSET);
+		publish("one", {{nullptr, a.c_str(), PUBLISHER_ASSET,
+			archive}});
+		ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_OK)
+			<< error.message;
+		const auto backup = temporary.path / "backup.hogg";
+		ASSERT_TRUE(fs::copy_file(path, backup));
+		options.retained_key = key.c_str();
+		publish("two", {{nullptr, b.c_str(), PUBLISHER_ASSET,
+			archive}});
+		ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_OK)
+			<< error.message;
+		epoch = publisher_test::read(marker);
+		ASSERT_FALSE(epoch.empty());
+		for (const auto &item : fs::directory_iterator(cache))
+			if (item.path().extension() == ".sha256")
+				binding = item.path();
+		ASSERT_FALSE(binding.empty());
+		stamp = publisher_test::read(binding);
+		ASSERT_EQ(stamp.size(), 32u);
+		char digest[65];
+		ASSERT_EQ(px_hash(epoch.data(), epoch.size(), digest, &error),
+			PUBLISHER_OK) << error.message;
+		quarantine = cache / (std::string(digest) + ".piggle-views");
+		const auto identity = archive_identity(path);
+		/* Keep the original file ID allocated across later rebuilds. */
+		fs::rename(path, temporary.path / "original.hogg");
+		fs::rename(backup, path);
+		ASSERT_NE(archive_identity(path), identity);
+		restored = publisher_test::read(path);
+	}
+
+	publisher_status update(const char *level, const char *reason)
+	{
+		struct Record {
+			const char *level, *reason, *path;
+			unsigned count;
+		} record{level, reason, archive, 0};
+		auto previous = publisher_set_thread_logger({
+			[](const publisher_diagnostic *event, void *opaque) {
+				if (strcmp(event->operation,
+				    "recover_hogg_view"))
+					return;
+				auto *r = static_cast<Record *>(opaque);
+				EXPECT_STREQ(event->level, r->level);
+				EXPECT_STREQ(event->reason, r->reason);
+				EXPECT_STREQ(event->location, r->path);
+				++r->count;
+			}, &record});
+		auto status = pl_install(&options, &result, &error);
+		publisher_set_thread_logger(previous);
+		EXPECT_EQ(record.count, 1u);
+		return status;
+	}
+
+	void expect_untouched()
+	{
+		EXPECT_TRUE(publisher_test::read(path) == restored)
+			<< "Restored archive changed";
+		EXPECT_EQ(publisher_test::read(marker), epoch);
+		EXPECT_EQ(publisher_test::read(binding), stamp);
+		EXPECT_FALSE(fs::exists(quarantine));
+	}
+};
+
+TEST_F(StaleHoggView, QuarantinesOnlyTheStaleMarker)
+{
+	const auto unrelated = cache / "unrelated.view.sha256";
+	publisher_test::write(unrelated, "unrelated binding");
+	ASSERT_EQ(update("warning", "stale_view_quarantined"), PUBLISHER_OK)
+		<< error.message;
+	EXPECT_EQ(publisher_test::read(quarantine), epoch);
+	EXPECT_FALSE(fs::exists(binding));
+	EXPECT_EQ(publisher_test::read(unrelated), "unrelated binding");
+	EXPECT_FALSE(fs::exists(sidecar() / "transaction"));
+	verify_archive(archive, {1});
+}
+
+TEST_F(StaleHoggView, RepairRebuildsMissingArchiveWithSurvivingMarker)
+{
+	ASSERT_TRUE(fs::remove(path));
+	options.repair = true;
+	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_OK)
+		<< error.message;
+	verify_archive(archive, {1});
+	EXPECT_FALSE(fs::exists(sidecar() / "transaction"));
+	EXPECT_EQ(publisher_test::read(marker), epoch);
+	EXPECT_EQ(publisher_test::read(binding), stamp);
+	EXPECT_FALSE(fs::exists(quarantine));
+}
+
+TEST_F(StaleHoggView, ResumesAfterActivatingARebuiltArchive)
+{
+	ASSERT_TRUE(fs::remove(path));
+	const auto tail = capture("z.exe", "next file");
+	const auto *asset = publisher_version_info(versions[1]);
+	publish("three", {{nullptr, asset->version, PUBLISHER_ASSET, archive},
+		{nullptr, tail.c_str(), PUBLISHER_LOOSE, nullptr}});
+	InstallInterruption stop;
+	stop.path = "z.exe";
+	options.progress = interrupt_install;
+	options.state = &stop;
+	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_CANCELLED)
+		<< error.message;
+	ASSERT_TRUE(stop.triggered);
+	expect_pending("three", true);
+	verify_archive(archive, {1});
+	options.progress = nullptr;
+	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_OK)
+		<< error.message;
+	verify_archive(archive, {1});
+	EXPECT_EQ(publisher_test::read(install / "z.exe"), "next file");
+	EXPECT_FALSE(fs::exists(sidecar() / "transaction"));
+	EXPECT_EQ(publisher_test::read(marker), epoch);
+}
+
+TEST_F(StaleHoggView, ResumesAfterCancellationOnEitherSideOfQuarantine)
+{
+	uint64_t stop = 0;
+	options.state = &stop;
+	options.progress = [](const publisher_progress *p, void *data) -> int {
+		return strcmp(p->phase, "recover-view") ||
+			p->completed != *static_cast<uint64_t *>(data);
+	};
+	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_CANCELLED)
+		<< error.message;
+	expect_untouched();
+	/* Resume a crash between retiring a binding and moving the marker. */
+	const auto release = binding.filename().string().substr(0, 64);
+	const auto retired = cache / (release + "-" +
+		quarantine.stem().string() + ".retired");
+	fs::rename(binding, retired);
+	stop = 1;
+	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_CANCELLED)
+		<< error.message;
+	EXPECT_EQ(publisher_test::read(path), restored);
+	EXPECT_EQ(publisher_test::read(quarantine), epoch);
+	EXPECT_EQ(publisher_test::read(retired), stamp);
+	EXPECT_FALSE(fs::exists(marker));
+	EXPECT_FALSE(fs::exists(binding));
+	options.progress = nullptr;
+	ASSERT_EQ(pl_install(&options, &result, &error), PUBLISHER_OK)
+		<< error.message;
+	verify_archive(archive, {1});
+	EXPECT_FALSE(fs::exists(sidecar() / "transaction"));
+}
+
+TEST_F(StaleHoggView, PreservesArchiveJournal)
+{
+	const auto redo = install / "piggs/assets.hogg.piggle-redo";
+	publisher_test::write(redo, "unfinished archive edit");
+	EXPECT_NE(pl_install(&options, &result, &error), PUBLISHER_OK);
+	EXPECT_EQ(publisher_test::read(redo), "unfinished archive edit");
+	expect_untouched();
+}
+
+TEST_F(StaleHoggView, PreservesPendingInstallation)
+{
+	pl_fs *game = nullptr, *saved = nullptr;
+	char identity[128]{};
+	ASSERT_EQ(pl_fs_open(destination.c_str(), 0, &game, &error),
+		PUBLISHER_OK) << error.message;
+	ASSERT_EQ(pl_fs_identity(game, identity, &error), PUBLISHER_OK);
+	pl_fs_close(&game);
+	auto state = inventory();
+	ASSERT_EQ(pl_fs_open(sidecar().u8string().c_str(), 0, &saved,
+		&error), PUBLISHER_OK) << error.message;
+	ASSERT_EQ(pl_fs_lock(saved, &error), PUBLISHER_OK);
+	pl_transaction *pending = nullptr;
+	ASSERT_EQ(pl_transaction_begin(saved, identity, state.release, &pending,
+		&error), PUBLISHER_OK) << error.message;
+	pl_transaction_close(&pending);
+	pl_fs_close(&saved);
+	pl_inventory_free(&state);
+
+	EXPECT_NE(pl_install(&options, &result, &error), PUBLISHER_OK);
+	expect_pending("two", false);
+	expect_untouched();
+}
+
+TEST_F(StaleHoggView, PreservesForeignMarker)
+{
+	epoch = std::string(epoch.size(), 'x');
+	publisher_test::write(marker, epoch);
+	EXPECT_NE(update("error", "view_recovery_failed"), PUBLISHER_OK);
+	EXPECT_NE(strstr(error.message, archive), nullptr) << error.message;
+	expect_untouched();
+}
+
+TEST_F(StaleHoggView, RequiresAnIntactViewBinding)
+{
+	stamp[0] ^= 1;
+	publisher_test::write(binding, stamp);
+	EXPECT_EQ(update("error", "view_recovery_failed"), PUBLISHER_CONFLICT)
+		<< error.message;
+	expect_untouched();
+}
+
+TEST_F(StaleHoggView, PreservesLinkedMarker)
+{
+	const auto alias = temporary.path / "marker";
+	std::error_code failed;
+	fs::create_hard_link(marker, alias, failed);
+	if (failed == std::errc::operation_not_supported)
+		GTEST_SKIP() << failed.message();
+	ASSERT_FALSE(failed) << failed.message();
+	EXPECT_EQ(pl_install(&options, &result, &error), PUBLISHER_CONFLICT)
+		<< error.message;
+	EXPECT_EQ(publisher_test::read(alias), epoch);
+	expect_untouched();
+}
+
+TEST_F(StaleHoggView, DoesNotOverwriteAnOccupiedQuarantine)
+{
+	publisher_test::write(quarantine, "other bytes");
+	EXPECT_EQ(pl_install(&options, &result, &error), PUBLISHER_CONFLICT)
+		<< error.message;
+	EXPECT_EQ(publisher_test::read(quarantine), "other bytes");
+	EXPECT_EQ(publisher_test::read(path), restored);
+	EXPECT_EQ(publisher_test::read(marker), epoch);
+	EXPECT_EQ(publisher_test::read(binding), stamp);
+}
+
+TEST_F(StaleHoggView, DoesNotRecoverOverADamagedArchive)
+{
+	ASSERT_TRUE(corrupt_archive_payload(path, "old map"));
+	restored = publisher_test::read(path);
+	EXPECT_EQ(update("error", "view_recovery_failed"), PUBLISHER_INTEGRITY)
+		<< error.message;
+	EXPECT_NE(strstr(error.message, archive), nullptr) << error.message;
+	expect_untouched();
+}
+
 TEST_F(LauncherInstall, OrdinaryRepairPreservesUnrelatedViewMarkerNames)
 {
 	const char *a = "first.hogg";

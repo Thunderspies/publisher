@@ -67,6 +67,7 @@ struct pl_options {
 	const pl_overlay_set *overlays = NULL;
 	/* Trailing shared roots follow all selected channel roots. */
 	size_t shared_repository_count = 0;
+	bool disable_view_recovery = false;
 };
 
 publisher_status pl_select_channel_cache(pl_options *options,
@@ -358,6 +359,8 @@ publisher_status pl_archive_session_open(pl_fs *fs, const char *path,
 	publisher_error *error, bool retain = false);
 #ifdef PL_PIGGLE_RETENTION
 enum pl_view_action { PL_VIEW_SAVE, PL_VIEW_PREPARE, PL_VIEW_FORGET };
+publisher_status pl_archive_check_replacement(pl_fs *fs, const char *path,
+	publisher_error *error);
 publisher_status pl_archive_verify_prepared(pl_fs *fs, const char *path,
 	const uint8_t id[16], pl_archive_file *files, size_t count,
 	publisher_progress_fn progress, void *state, bool *retained,
