@@ -1,3 +1,4 @@
+#include "../catalog_fixture.hpp"
 #include "../launcher_support.hpp"
 #include <gtest/gtest.h>
 #include <iomanip>
@@ -783,6 +784,123 @@ TEST(LauncherIndex, PartlyUnavailableIndexSetCannotMaskChannelRebinding)
 		"play", extra);
 	EXPECT_EQ(result.exit_code, 1);
 	EXPECT_TRUE(result.output.empty());
+}
+
+TEST(LauncherIndex, ResumesChannelSwitchAndRollsBackInTheSameInstall)
+{
+	Fixture fixture;
+	const auto root = fixture.temporary.path / "packed";
+	std::vector<publisher_test::CatalogPack> packs;
+	std::vector<publisher_test::CatalogObject> objects;
+	std::vector<std::pair<std::string, std::string>> versions;
+	/* One payload per pack so each can be withheld independently. */
+	auto add = [&](const char *name, const std::string &bytes,
+		const char *archive) {
+		const publisher_header_recipe raw{PUBLISHER_HEADER_NONE, 0, 0};
+		auto *info = fixture.add(name, bytes, archive, &raw,
+			PUBLISHER_COMPRESSION_NEVER);
+		const std::string digest = info->sha256;
+		const std::string version = info->version;
+		auto path = root / "packs" / (digest + ".hogg");
+		publisher_test::write(path, bytes);
+		objects.push_back({digest, packs.size(), 0, bytes.size()});
+		packs.push_back({digest, bytes.size(), packs.empty()});
+		versions.emplace_back(version, publisher_test::read(
+			fixture.repository / "versions" / (version + ".json")));
+		return path;
+	};
+	const auto game = add("game.exe", "executable", "");
+	const auto fixed = add("fixed.bin", "unchanged", "data.hogg");
+	fs::path next;
+	for (const char *release : {"a", "b", "c"}) {
+		next = add("changing.bin", release, "data.hogg");
+		fixture.publish(release, {}, "game.exe", {release, "x y"});
+		publisher_version_free(&fixture.entries.back().version);
+		fixture.entries.pop_back();
+	}
+	publisher_test::write(root / "catalog.bin",
+		publisher_test::catalog_fixture(packs, objects, versions));
+	fixture.channel("live", "a");
+	fixture.channel("test", "c");
+	const auto index = fixture.temporary.path / "index.json";
+	publisher_test::write(index, R"({"schema":"publisher.launcher-index/2",
+		"file_repositories":["packed"],"channels":{
+		"live":"Release Repository/channels/live.json",
+		"test":"Release Repository/channels/test.json"}})");
+
+	const auto control = fixture.install / ".launcher";
+	const auto state = control / "state.json";
+	auto check_files = [&](const std::string &release) {
+		EXPECT_EQ(publisher_test::read(fixture.install / "game.exe"),
+			"executable");
+		Archive archive(fixture.install / "data.hogg");
+		EXPECT_EQ(archive.count(), 2u);
+		EXPECT_EQ(archive.read("fixed.bin"), "unchanged");
+		EXPECT_EQ(archive.read("changing.bin"), release);
+	};
+	std::string identity;
+	auto update = [&](const char *channel, const std::string &release,
+		bool offline = false) {
+		SCOPED_TRACE(testing::Message() << channel << " -> " << release
+			<< (offline ? " offline" : " online"));
+		std::vector<std::string> args;
+		if (offline)
+			args.push_back("--offline");
+		auto result = fixture.install_index(index.u8string(),
+			"--channel", channel, args);
+		ASSERT_EQ(result.exit_code, 0) << result.error;
+		EXPECT_NE(result.output.find("\"release\":\"" + release + "\""),
+			std::string::npos) << result.output;
+		EXPECT_EQ(result.output.find("\"cached\":true") !=
+			std::string::npos, offline);
+		const auto saved = publisher_test::read(state);
+		const auto start = saved.find("\"identity\":\"");
+		ASSERT_NE(start, std::string::npos);
+		const auto end = saved.find(',', start);
+		ASSERT_NE(end, std::string::npos);
+		if (identity.empty())
+			identity = saved.substr(start, end - start);
+		EXPECT_EQ(saved.substr(start, end - start), identity);
+		EXPECT_NE(saved.find("\"incomplete\":false"),
+			std::string::npos);
+		EXPECT_NE(saved.find("\"entrypoint\":\"game.exe\""),
+			std::string::npos);
+		EXPECT_NE(saved.find("\"run_arguments\":[\"" + release +
+			"\",\"x y\"]"), std::string::npos);
+		check_files(release);
+		for (auto name : {"transaction", "transaction.next",
+		     "transaction.done"})
+			EXPECT_FALSE(fs::exists(control / name)) << name;
+		auto stage = control / "stage";
+		EXPECT_TRUE(!fs::exists(stage) || fs::is_empty(stage));
+	};
+
+	ASSERT_NO_FATAL_FAILURE(update("live", "a"));
+	ASSERT_TRUE(fs::remove(fixed));
+	ASSERT_TRUE(fs::remove(game));
+	fixture.channel("live", "b");
+	ASSERT_NO_FATAL_FAILURE(update("live", "b"));
+
+	/* Interrupt staging of C while preserving B's installed content. */
+	const auto before = publisher_test::read(state);
+	const auto held = fixture.temporary.path / "withheld";
+	fs::rename(next, held);
+	auto failed = fixture.install_index(index.u8string(), "--channel",
+		"test");
+	ASSERT_EQ(failed.exit_code, 1) << failed.error;
+	EXPECT_NE(failed.error.find("\"error\":\"integrity\""),
+		std::string::npos) << failed.error;
+	const auto pending = control / "transaction";
+	ASSERT_EQ(publisher_test::read(pending / "base/state.json"), before);
+	EXPECT_NE(publisher_test::read(pending / "snapshot").find(
+		"\"name\":\"c\""), std::string::npos);
+	check_files("b");
+	fs::rename(held, next);
+	ASSERT_NO_FATAL_FAILURE(update("test", "c"));
+	ASSERT_NO_FATAL_FAILURE(update("live", "b", true));
+	ASSERT_NO_FATAL_FAILURE(update("test", "c", true));
+	fixture.channel("live", "a");
+	ASSERT_NO_FATAL_FAILURE(update("live", "a"));
 }
 
 TEST(LauncherIndex, LiveChannelReusesRetainedDescriptorsAndAssets)
