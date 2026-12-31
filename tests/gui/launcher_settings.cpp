@@ -148,8 +148,7 @@ TEST_F(LauncherSettings, DistinguishesLocalIndexesByParentFolder)
 	ASSERT_EQ(launcher_subscribe(&set, "blue/index.json", &error),
 		PUBLISHER_OK);
 	launcher_overlay_label(set, indexes, 0, name, label);
-	auto suffix = (std::filesystem::path("red") / "index.json").string();
-	EXPECT_EQ("live (" + suffix + ")", label);
+	EXPECT_STREQ("live (red/index.json)", label);
 }
 
 TEST_F(LauncherSettings, OverlayTitlesUseAliasesForSameIndexCollisions)

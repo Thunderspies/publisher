@@ -23,9 +23,14 @@ TEST(LauncherOverlay, UsesFirstPlacementAndDownloadsOnlyTheLastVersion)
 		"--overlay", one.u8string(), "--overlay=" + two.u8string(),
 		"--file-repository", last.repository.u8string()}, false);
 	ASSERT_EQ(result.exit_code, 0) << result.error;
-	EXPECT_EQ(result.output,
+	const std::string expected =
 		"{\"ok\":true,\"release\":\"game\",\"files\":2,"
-		"\"archives\":3}\n");
+		"\"archives\":3}";
+#ifdef _WIN32
+	EXPECT_EQ(result.output, expected + "\r\n");
+#else
+	EXPECT_EQ(result.output, expected + "\n");
+#endif
 	EXPECT_EQ(Archive(base.install / "data.hogg").read("art.bin"), "last");
 	EXPECT_EQ(publisher_test::read(base.install / "new.bin"), "updated");
 	EXPECT_FALSE(fs::exists(base.install / "patch.hogg"));

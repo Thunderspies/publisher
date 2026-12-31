@@ -2163,13 +2163,19 @@ TEST_F(LauncherInstall, ResumesPinnedOverlayBeforeBindingTheNewSelection)
 	publish("two", {{nullptr, next.c_str(), PUBLISHER_LOOSE, nullptr}});
 	channel("overlay", "one");
 	pl_overlay item{PL_SOURCE_CHANNEL, 1, "live"};
-	ASSERT_EQ(pl_play_source_digest(options.source, item.source_digest,
-		&error), PUBLISHER_OK);
 	auto index = (releases / "index.json").u8string();
 	publisher_test::write(fs::u8path(index),
 		R"({"schema":"publisher.launcher-index/2",)"
 		R"("channels":{"live":"channels/overlay.json"}})");
 	char *location = index.data();
+	pl_index catalog{};
+	ASSERT_EQ(pl_read_indexes(&location, 1, nullptr, nullptr, &catalog,
+		&error), PUBLISHER_OK) << error.message;
+	ASSERT_EQ(catalog.channel_count, 1u);
+	auto status = pl_play_source_digest(catalog.channels[0].location,
+		item.source_digest, &error);
+	pl_index_free(&catalog);
+	ASSERT_EQ(status, PUBLISHER_OK) << error.message;
 	pl_overlay_set overlays{&location, 1, &item, 1};
 	options.overlays = &overlays;
 	channel("live", "base");
