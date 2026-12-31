@@ -290,6 +290,27 @@ if(NOT executable_version STREQUAL direct_version OR
 	message(FATAL_ERROR "Executable publication must use its exact selection")
 endif()
 run(0 verify game.exe "${direct_version}" --repository "${direct_repo}")
+run(0 verify game.exe "${direct_version}" --repository "${direct_repo}" --json)
+if(NOT output STREQUAL
+	"{\"ok\":true,\"name\":\"game.exe\",\"version\":\"${direct_version}\"}\n")
+	message(FATAL_ERROR "Single-root verification output changed")
+endif()
+set(absent "${PUBLISHER_TEST_ROOT}/Absent")
+run(0 verify game.exe "${direct_version}" --repository "${absent}"
+	--fallback "${direct_repo}" --json)
+string(JSON metadata GET "${output}" providers metadata)
+string(JSON payload GET "${output}" providers payload)
+string(JSON header TYPE "${output}" providers header)
+if(NOT metadata STREQUAL "1" OR NOT payload STREQUAL "1" OR
+   NOT header STREQUAL "NULL")
+	message(FATAL_ERROR "Unexpected verified providers in ${output}")
+endif()
+run(2 verify game.exe "${direct_version}" --repository "${direct_repo}"
+	--fallback=)
+run(2 --workspace "${loose_workspace}" verify executable
+	--fallback "${direct_repo}")
+run(2 add "${direct_source}" --repository "${direct_repo}"
+	--fallback "${absent}")
 file(WRITE "${direct_source}" "another executable")
 file(SHA256 "${loose_workspace}/.publisher/state.sqlite3" state_before)
 run_from(0 "${loose_workspace}" add "${direct_source}"

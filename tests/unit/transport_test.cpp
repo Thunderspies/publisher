@@ -272,8 +272,23 @@ TEST_F(Transport, PackedNativeProviderReadsAndVerifiesExactVersion)
 		PUBLISHER_OK) << error.message;
 	EXPECT_EQ(publisher_verify_version(providers, 1, captured, nullptr,
 		nullptr, &error), PUBLISHER_OK) << error.message;
+	publisher_version_providers used{};
+	std::string loose = (temporary.path / "loose").u8string();
+	const char *ordered[] = {location.c_str(), loose.c_str()};
+	EXPECT_EQ(publisher_verify_exact_version(ordered, 2, nullptr,
+		info->version, nullptr, nullptr, &used, &error),
+		PUBLISHER_OK) << error.message;
+	EXPECT_EQ(used.metadata, 0u);
+	EXPECT_EQ(used.payload, 0u);
+	EXPECT_EQ(used.header, SIZE_MAX);
 	publisher_test::write(root / "packs" / (id + ".hogg"),
 		prefix + std::string(payload.size(), 'x'));
+	EXPECT_EQ(publisher_verify_exact_version(ordered, 2, nullptr,
+		info->version, nullptr, nullptr, &used, &error),
+		PUBLISHER_INTEGRITY);
+	EXPECT_EQ(used.metadata, SIZE_MAX);
+	EXPECT_EQ(used.payload, SIZE_MAX);
+	EXPECT_EQ(used.header, SIZE_MAX);
 	EXPECT_EQ(publisher_verify_version(providers, 1, captured, nullptr,
 		nullptr, &error), PUBLISHER_INTEGRITY);
 	publisher_version_free(&metadata);
@@ -288,6 +303,80 @@ TEST_F(Transport, PackedNativeProviderReadsAndVerifiesExactVersion)
 		EXPECT_EQ(metadata, nullptr);
 	}
 	publisher_version_free(&captured);
+}
+
+TEST_F(Transport, ExactVersionReportsIndependentProviderOrder)
+{
+	const auto input = temporary.path / "source";
+	const auto common = temporary.path / "common";
+	const auto standard = temporary.path / "standard";
+	const auto regional = temporary.path / "regional";
+	publisher_test::write(input, "head and payload");
+	publisher_header_recipe recipe{PUBLISHER_HEADER_PREFIX, 4, 0};
+	publisher_version *captured = nullptr;
+	ASSERT_EQ(publisher_capture_version(common.u8string().c_str(),
+		input.u8string().c_str(), "item.bin", &recipe,
+		PUBLISHER_COMPRESSION_NEVER, nullptr, nullptr, &captured,
+		&error), PUBLISHER_OK) << error.message;
+	const auto *info = publisher_version_info(captured);
+	const std::string version = info->version;
+	const auto payload = std::filesystem::path("objects") / info->sha256;
+	const auto header = common / "objects" / info->header_sha256;
+	publisher_version_free(&captured);
+	const auto metadata = std::filesystem::path("versions") /
+		(version + ".json");
+	publisher_test::write(regional / payload,
+		publisher_test::read(common / payload));
+	publisher_test::write(standard / metadata,
+		publisher_test::read(common / metadata));
+	const std::string a = regional.u8string(), b = standard.u8string(),
+		c = common.u8string();
+	const char *roots[] = {a.c_str(), b.c_str(), c.c_str()};
+	publisher_version_providers used{};
+	auto verify = [&]() {
+		return publisher_verify_exact_version(roots, 3, "ITEM.bin",
+			version.c_str(), nullptr, nullptr, &used, &error);
+	};
+	ASSERT_EQ(verify(), PUBLISHER_OK) << error.message;
+	EXPECT_EQ(used.metadata, 1u);
+	EXPECT_EQ(used.payload, 0u);
+	EXPECT_EQ(used.header, 2u);
+	std::swap(roots[1], roots[2]);
+	ASSERT_EQ(verify(), PUBLISHER_OK) << error.message;
+	EXPECT_EQ(used.metadata, 1u);
+	EXPECT_EQ(used.payload, 0u);
+	EXPECT_EQ(used.header, 1u);
+	ASSERT_TRUE(std::filesystem::remove(header));
+	EXPECT_EQ(verify(), PUBLISHER_NOT_FOUND);
+	EXPECT_NE(strstr(error.message, "cached header"), nullptr);
+	EXPECT_EQ(used.metadata, SIZE_MAX);
+	EXPECT_EQ(used.payload, SIZE_MAX);
+	EXPECT_EQ(used.header, SIZE_MAX);
+}
+
+TEST_F(Transport, ExactVersionStopsAtPermissionFailureOrCancellation)
+{
+	publisher_test::HttpServer first(temporary.path);
+	publisher_test::HttpServer second(temporary.path);
+	auto version = publisher_test::empty_fingerprint("file");
+	first.respond("/versions/" + version + ".json", 403, "");
+	const char *roots[] = {first.url.c_str(), second.url.c_str()};
+	publisher_version_providers used{};
+	EXPECT_EQ(publisher_verify_exact_version(roots, 2, "file",
+		version.c_str(), nullptr, nullptr, nullptr, &error),
+		PUBLISHER_INVALID);
+	EXPECT_EQ(publisher_verify_exact_version(roots, 2, "file",
+		version.c_str(), cancel_progress, nullptr, &used, nullptr),
+		PUBLISHER_CANCELLED);
+	EXPECT_EQ(used.metadata, SIZE_MAX);
+	EXPECT_EQ(used.payload, SIZE_MAX);
+	EXPECT_EQ(used.header, SIZE_MAX);
+	EXPECT_EQ(first.requests(), 0u);
+	EXPECT_EQ(publisher_verify_exact_version(roots, 2, "file",
+		version.c_str(), nullptr, nullptr, &used, &error),
+		PUBLISHER_NETWORK);
+	EXPECT_EQ(error.http_status, 403);
+	EXPECT_EQ(second.requests(), 0u);
 }
 
 TEST_F(Transport, LogsRedactedHttpFailuresWithoutAnErrorOutput)

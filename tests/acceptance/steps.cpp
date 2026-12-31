@@ -1196,3 +1196,40 @@ THEN("^both layouts reference the same captured version$")
 		publisher_release_free(&release);
 	}
 }
+
+WHEN("^I verify it using a payload mirror and two ordered fallbacks$")
+{
+	ScenarioScope<Scenario> s;
+	auto *version = s->read_version();
+	ASSERT_NE(version, nullptr);
+	auto object = fs::path("objects") /
+		publisher_version_info(version)->sha256;
+	publisher_version_free(&version);
+	auto mirror = s->temporary.path / "Payload Mirror";
+	auto first = s->temporary.path / "First Fallback";
+	auto descriptor = fs::path("versions") / (s->version + ".json");
+	publisher_test::write(mirror / object,
+		publisher_test::read(s->repository / object));
+	publisher_test::write(first / descriptor,
+		publisher_test::read(s->repository / descriptor));
+	s->cli = publisher_acceptance::run_cli({"--json", "verify", s->name,
+		s->version, "--repository", mirror.u8string(), "--fallback",
+		first.u8string(), "--fallback=" + s->repository.u8string()},
+		s->temporary.path);
+	ASSERT_EQ(s->cli.exit_code, 0) << s->cli.error;
+}
+
+THEN("^the mirror supplies the payload and the first fallback supplies "
+	"metadata$")
+{
+	ScenarioScope<Scenario> s;
+	EXPECT_NE(s->cli.output.find("\"providers\":{\"metadata\":1,"
+		"\"payload\":0,"), std::string::npos) << s->cli.output;
+}
+
+THEN("^the second fallback supplies the cached header$")
+{
+	ScenarioScope<Scenario> s;
+	EXPECT_NE(s->cli.output.find("\"header\":2}"), std::string::npos)
+		<< s->cli.output;
+}

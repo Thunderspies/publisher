@@ -91,10 +91,11 @@ publisher_status px_packed_fetch_range_into(const char *root,
 publisher_status px_read_version_cached(const char *const *repositories,
 	size_t count, const char *name, const char *version,
 	publisher_progress_fn progress, void *state, publisher_version **out,
-	publisher_error *error, pack_repository *packs);
+	publisher_error *error, pack_repository *packs,
+	size_t *provider = NULL);
 publisher_status px_verify_version_cached(const char *const *repositories,
 	size_t count, const publisher_version *version,
 	publisher_progress_fn progress, void *state, publisher_error *error,
-	pack_repository *packs);
+	pack_repository *packs, publisher_version_providers *providers = NULL);
 
 #endif
