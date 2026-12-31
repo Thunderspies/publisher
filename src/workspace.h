@@ -13,7 +13,8 @@ publisher_status px_workspace_init_deferred(const char *path,
 /* Initialize CLI authoring state and use packed storage for a newly created
 	* repository. Existing repositories keep their format. */
 publisher_status px_workspace_init_packed(const char *path,
-	const publisher_init_options *options, publisher_progress_fn progress,
+	const publisher_init_options *options, const char *expected,
+	publisher_progress_fn progress,
 	void *state, publisher_workspace **out, publisher_error *error);
 /* Read persistent draft presence; legacy state without a marker is present.
 	* out is required and remains zero on failure. No repository I/O occurs.

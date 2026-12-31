@@ -32,8 +32,8 @@ enum flags {
 	NO_ARGS = 4096, REPOSITORY = 8192, NO_CACHE = 16384,
 	MANIFEST = 32768, AS_NAME = 65536, DISPLAY_FILE = 131072,
 	CLEAR_DISPLAY = 262144, PACK_APPLY = 524288,
-	PACK_SMALL = 1048576, PACK_TARGET = 2097152, PACK_REVISION = 4194304,
-	FORCE = 8388608, FALLBACK = 16777216
+	PACK_SMALL = 1048576, PACK_TARGET = 2097152,
+	EXPECTED_REVISION = 4194304, FORCE = 8388608, FALLBACK = 16777216
 };
 
 struct options {
@@ -44,7 +44,7 @@ struct options {
 	size_t fallback_count;
 	const char *manifest;
 	const char *display_file;
-	const char *pack_revision;
+	const char *expected_revision;
 	const char *name;
 	const char **positional;
 	size_t count;
@@ -130,7 +130,8 @@ static void usage(FILE *stream)
 		"  entrypoint [show]\n"
 		"  entrypoint set NAME (--arg=VALUE... | --no-args)\n"
 		"  entrypoint clear\n"
-		"  channel set NAME RELEASE | remove NAME | list\n"
+		"  channel revision NAME | remove NAME | list\n"
+		"  channel set NAME RELEASE [--expected-revision REVISION]\n"
 		"  channel display NAME (--file FILE | --clear)\n"
 		"\n"
 		"Add paths are relative to TREE, defaulting "
@@ -144,7 +145,9 @@ static void usage(FILE *stream)
 		"     --compression auto|never "
 		"(automatic defaults each invocation)\n"
 		"Init: --from RELEASE_ROOT (--release NAME | --channel NAME)\n"
-		"      Import copies exact selections only.\n"
+		"      Import copies exact selections. For a local channel,\n"
+		"      use --expected-revision from channel revision to guard\n"
+		"      both import and subsequent channel set.\n"
 		"Workspace defaults to the current directory. "
 		"Its release output\n"
 		"is PATH/releases; the initial file root "
@@ -165,7 +168,9 @@ static void usage(FILE *stream)
 		"      With fallbacks, provider 0 is the primary root.\n"
 		"  show RELEASE --repository RELEASE_ROOT\n"
 		"  commit NAME --manifest FILE --repository RELEASE_ROOT\n"
+		"  channel revision NAME --repository RELEASE_ROOT\n"
 		"  channel set NAME RELEASE --repository RELEASE_ROOT\n"
+		"      [--expected-revision REVISION]\n"
 		"  channel display NAME (--file FILE | --clear) "
 		"--repository RELEASE_ROOT\n"
 		"  channel list --repository RELEASE_ROOT\n"
@@ -285,8 +290,8 @@ static inline const char **option_target(const char *argument, options *o,
 		return &o->selection.archive;
 	}
 	if (matches(argument, "--expected-revision")) {
-		*flag = PACK_REVISION;
-		return &o->pack_revision;
+		*flag = EXPECTED_REVISION;
+		return &o->expected_revision;
 	}
 	return nullptr;
 }
@@ -472,7 +477,7 @@ static inline int parse_argument(int *index, int argc, char **argv, options *o)
 		return invalid(o, "choose one destination name");
 	if (flag == DISPLAY_FILE && (o->used & DISPLAY_FILE))
 		return invalid(o, "choose one display file");
-	if (flag == PACK_REVISION && (o->used & PACK_REVISION))
+	if (flag == EXPECTED_REVISION && (o->used & EXPECTED_REVISION))
 		return invalid(o, "choose one preview revision");
 	*target = value(index, argc, argv);
 	if (!*target || !**target)
@@ -1347,6 +1352,45 @@ static publisher_status edit_channel_display(options *o,
 	return status;
 }
 
+static int reviewed_channel(options *o)
+{
+	const char *name = o->positional[2];
+	bool review = !strcmp(o->positional[1], "revision");
+	char *path = o->repository ? nullptr :
+		join_path(o->workspace, "releases");
+	const char *root = path ? path : o->repository;
+	char revision[65];
+	publisher_error error{};
+	publisher_release *base = nullptr;
+	publisher_status status;
+	interrupt_action previous = begin_operation();
+	if (!root)
+		status = command_failure(&error, PUBLISHER_MEMORY,
+			"Cannot allocate release path");
+	else if (review)
+		status = publisher_read_channel_revision(root, name, progress,
+			o, &base, revision, &error);
+	else
+		status = publisher_write_channel_if_revision(root, name,
+			o->positional[3], o->expected_revision, progress, o,
+			&error);
+	status = end_operation(previous, status, &error);
+	finish_progress(o);
+	if (status == PUBLISHER_OK && review) {
+		const char *release = publisher_release_info_get(base)->name;
+		if (o->json)
+			printf("{\"release\":\"%s\",\"revision\":\"%s\"}\n",
+				release, revision);
+		else
+			printf("%s\t%s\n", release, revision);
+	} else if (status == PUBLISHER_OK) {
+		success(o);
+	}
+	free(path);
+	publisher_release_free(&base);
+	return status == PUBLISHER_OK ? 0 : operation_error(o, status, &error);
+}
+
 static inline publisher_status repository_channel(options *o,
 	publisher_error *error)
 {
@@ -1386,6 +1430,8 @@ static int dispatch_repository(options *o)
 		status = repository_version(o, &error);
 	else if (!strcmp(command, "commit") || !strcmp(command, "show"))
 		status = repository_release(o, &error);
+	else if (o->expected_revision || !strcmp(o->positional[1], "revision"))
+		return reviewed_channel(o);
 	else
 		status = repository_channel(o, &error);
 	return status == PUBLISHER_OK ? 0 : operation_error(o, status, &error);
@@ -1419,6 +1465,8 @@ static void print_channels(const options *o,
 static int configure_channel(options *o, publisher_workspace *workspace)
 {
 	const char *action = o->positional[1];
+	if (o->expected_revision || !strcmp(action, "revision"))
+		return reviewed_channel(o);
 	publisher_error error{};
 	publisher_status status;
 	if (!strcmp(action, "list") && o->count == 2) {
@@ -1610,7 +1658,7 @@ static int configure_pack(options *o, publisher_workspace *workspace,
 		request.apply = exact || (o->used & PACK_APPLY) ||
 			(action == PX_PACK_SEAL && !(o->used & DRY));
 		request.version = exact ? o->positional[2] : nullptr;
-		request.expected_revision = o->pack_revision;
+		request.expected_revision = o->expected_revision;
 		request.small_bytes = o->small_layer_bytes;
 		request.target_bytes = o->target_layer_bytes;
 		px_pack_result result{};
@@ -1673,8 +1721,7 @@ static inline publisher_status initialize_workspace(options *o,
 	o->init.file_repository = o->repository;
 	interrupt_action previous = begin_operation();
 	publisher_status status = px_workspace_init_packed(o->positional[1],
-		&o->init,
-		progress, o,
+		&o->init, o->expected_revision, progress, o,
 		&workspace, error);
 	status = end_operation(previous, status, error);
 	publisher_workspace_close(&workspace);
@@ -1902,7 +1949,9 @@ static int validate_channel(const options *o, int direct)
 	const char *action = o->positional[1];
 	unsigned repository = direct ? (unsigned)REPOSITORY : 0;
 	if ((!strcmp(action, "list") && allowed(o, repository, 2, 2)) ||
-	    (!strcmp(action, "set") && allowed(o, repository, 4, 4)) ||
+	    (!strcmp(action, "revision") && allowed(o, repository, 3, 3)) ||
+	    (!strcmp(action, "set") &&
+	     allowed(o, repository | EXPECTED_REVISION, 4, 4)) ||
 	    (!direct && !strcmp(action, "remove") && allowed(o, 0, 3, 3)))
 		return 0;
 	if (!strcmp(action, "display")) {
@@ -1945,12 +1994,12 @@ static int validate_connections(const options *o)
 	const char *action = o->positional[1];
 	px_pack_action pack_action;
 	if (pack_request(action, &pack_action)) {
-		unsigned flags = PACK_REVISION;
+		unsigned flags = EXPECTED_REVISION;
 		size_t minimum = 2;
 		switch (pack_action) {
 		case PX_PACK_SEAL:
 			flags |= DRY;
-			if ((o->used & DRY) && (o->used & PACK_REVISION))
+			if ((o->used & DRY) && (o->used & EXPECTED_REVISION))
 				return invalid(o, "apply the preview");
 			break;
 		case PX_PACK_CONSOLIDATE:
@@ -1958,7 +2007,7 @@ static int validate_connections(const options *o)
 			[[fallthrough]];
 		case PX_PACK_EXPIRE:
 			flags |= PACK_APPLY;
-			if ((o->used & PACK_REVISION) &&
+			if ((o->used & EXPECTED_REVISION) &&
 				!(o->used & PACK_APPLY))
 				return invalid(o, "apply the preview");
 			break;
@@ -2046,8 +2095,10 @@ static int validate(const options *o)
 		return invalid(o, "--tree selects asset ingestion; "
 			"use --workspace PATH for release commands");
 	if (!strcmp(command, "init")) {
-		if (o->workspace_explicit || !allowed(o, REPOSITORY | BASE |
-		    RELEASE | CHANNEL, 2, 2))
+		if (o->workspace_explicit ||
+		    (o->expected_revision && !o->init.channel) ||
+		    !allowed(o, REPOSITORY | BASE | RELEASE | CHANNEL |
+			EXPECTED_REVISION, 2, 2))
 			return invalid(o, "use init PATH "
 				"[--repository FILE_ROOT] [--from ROOT "
 				"--release NAME | --channel NAME]");

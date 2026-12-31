@@ -619,6 +619,114 @@ TEST_F(Storage, ReassigningPinnedChannelRefreshesStaleSnapshotDigest)
 		"358474984fb64d4bcf91df57bf658f53\"}\n");
 }
 
+TEST_F(Storage, GuardedPromotionRequiresTheReviewedChannelAndSnapshot)
+{
+	const auto root_path = root / "workspace/releases";
+	auto releases = root_path.u8string();
+	for (const auto *name : {"base", "patch"}) {
+		publisher_release_info info{};
+		info.name = name;
+		ASSERT_EQ(publisher_write_release(releases.c_str(), &info,
+			nullptr, nullptr, &error), PUBLISHER_OK);
+	}
+	auto set = [&](const char *name) {
+		return publisher_workspace_channel_set(workspace, "live",
+			name, &error);
+	};
+	ASSERT_EQ(set("base"), PUBLISHER_OK);
+	const auto channel = root_path / "channels/live.json";
+	const auto snapshot = root_path / "snapshots/base.bin";
+	const auto original = publisher_test::read(channel);
+	const auto bytes = publisher_test::read(snapshot);
+	char revision[65] = {};
+	auto review = [&]() {
+		publisher_release *base = nullptr;
+		ASSERT_EQ(publisher_read_channel_revision(releases.c_str(),
+			"live", nullptr, nullptr, &base, revision, &error),
+			PUBLISHER_OK) << error.message;
+		EXPECT_STREQ(publisher_release_info_get(base)->name, "base");
+		publisher_release_free(&base);
+	};
+	auto promote = [&]() {
+		return publisher_write_channel_if_revision(releases.c_str(),
+			"live", "patch", revision, nullptr, nullptr, &error);
+	};
+	ASSERT_NO_FATAL_FAILURE(review());
+	EXPECT_EQ(publisher_write_channel_if_revision(releases.c_str(),
+		"live", "patch", "broken", nullptr, nullptr, &error),
+		PUBLISHER_INVALID);
+	EXPECT_EQ(publisher_write_channel_if_revision(releases.c_str(),
+		"live", "missing", revision, nullptr, nullptr, &error),
+		PUBLISHER_NOT_FOUND);
+	const auto sibling = root_path / "channels/other.json";
+	std::error_code ec;
+	std::filesystem::create_hard_link(channel, sibling, ec);
+	if (!ec) {
+		ASSERT_NO_FATAL_FAILURE(review());
+		EXPECT_EQ(publisher_write_channel_if_revision(releases.c_str(),
+			"other", "patch", revision, nullptr, nullptr, &error),
+			PUBLISHER_CONFLICT);
+		std::filesystem::remove(sibling);
+		ASSERT_NO_FATAL_FAILURE(review());
+	}
+	ASSERT_EQ(set("patch"), PUBLISHER_OK);
+	ASSERT_EQ(set("base"), PUBLISHER_OK);
+	EXPECT_EQ(promote(), PUBLISHER_CONFLICT);
+	EXPECT_EQ(publisher_test::read(channel), original);
+
+	ASSERT_NO_FATAL_FAILURE(review());
+	publisher_test::write(snapshot,
+		R"({"archives":{"new.hogg":[]},"entrypoint":null,)"
+		R"("loose":[],"name":"base","run_arguments":[],)"
+		R"("schema":"publisher.release/1"})" "\n");
+	EXPECT_EQ(promote(), PUBLISHER_CONFLICT) << error.message;
+	EXPECT_EQ(publisher_test::read(channel), original);
+	publisher_test::write(snapshot, bytes);
+	ASSERT_NO_FATAL_FAILURE(review());
+	auto cancel = [](const publisher_progress *, void *state) {
+		auto w = (publisher_workspace *)state;
+		EXPECT_EQ(publisher_workspace_channel_set(w, "live", "patch",
+			nullptr), PUBLISHER_BUSY);
+		EXPECT_EQ(publisher_workspace_channel_remove(w, "live",
+			nullptr), PUBLISHER_BUSY);
+		return 0;
+	};
+	EXPECT_EQ(publisher_write_channel_if_revision(releases.c_str(),
+		"live", "patch", revision, cancel, workspace, &error),
+		PUBLISHER_CANCELLED);
+	EXPECT_EQ(publisher_test::read(channel), original);
+	EXPECT_EQ(promote(), PUBLISHER_OK) << error.message;
+	EXPECT_NE(publisher_test::read(channel).find("patch"),
+		std::string::npos);
+	EXPECT_EQ(promote(), PUBLISHER_CONFLICT);
+	ASSERT_EQ(publisher_workspace_channel_remove(workspace, "live", &error),
+		PUBLISHER_OK);
+	EXPECT_EQ(promote(), PUBLISHER_CONFLICT);
+	EXPECT_FALSE(std::filesystem::exists(channel));
+
+	publisher_test::write(channel,
+		R"({"schema":"publisher.channel/2","release":"base",)"
+		R"("snapshot_sha256":")" + std::string(64, '0') + "\"}\n");
+	publisher_release *base = nullptr;
+	publisher_diagnostic event{};
+	auto old = publisher_set_thread_logger({
+		[](const publisher_diagnostic *e, void *state) {
+			if (!strcmp(e->operation, "channel_revision"))
+				*(publisher_diagnostic *)state = *e;
+		}, &event});
+	EXPECT_EQ(publisher_read_channel_revision(releases.c_str(), "live",
+		nullptr, nullptr, &base, revision, nullptr),
+		PUBLISHER_INTEGRITY);
+	publisher_set_thread_logger(old);
+	EXPECT_STREQ(event.reason, "pin_mismatch");
+	EXPECT_STREQ(event.resource, "base");
+	EXPECT_NE(std::string(event.location).find("live.json"),
+		std::string::npos);
+	EXPECT_EQ(base, nullptr);
+	EXPECT_STREQ(revision, "");
+	publisher_release_free(&base);
+}
+
 TEST_F(Storage, StatelessChannelRejectsInvalidRootsAndUnsafeDestination)
 {
 	std::string releases = (root / "standalone/releases").string();

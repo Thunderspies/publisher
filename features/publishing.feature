@@ -130,6 +130,18 @@ Feature: Explicit file ingestion and exact release authoring
     And the imported workspace has no copied file metadata or objects
     And it has not published the imported release
 
+  Scenario: Review a channel base before publishing an isolated draft
+    Given a published base release with the chosen asset
+    When I assign the CLI channel "live" to "base001"
+    And I remove the asset from my shared draft
+    And I start a separate draft from the reviewed live channel
+    Then the separate draft contains the original asset
+    And the shared draft still has my unpublished removal
+    When I publish "empty"
+    And I assign the CLI channel "live" to "empty"
+    Then the old review cannot move the live channel back to "base001"
+    And CLI channel "live" targets "empty" without display declarations
+
   Scenario: Revise a published snapshot and retain an independent copy
     Given a published base release with the chosen asset
     When I assign the CLI channel "live" to "base001"

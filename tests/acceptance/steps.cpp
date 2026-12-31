@@ -29,6 +29,7 @@ struct Scenario {
 	fs::path external;
 	std::string private_tree;
 	std::string private_workspace;
+	std::string channel_revision;
 	std::string catalog_original;
 	int64_t catalog_last_added = 0;
 	std::vector<std::string> mixed_names;
@@ -642,6 +643,58 @@ GIVEN("^a published base release with the chosen asset$")
 	ASSERT_EQ(s->cli.exit_code, 0) << s->cli.error;
 	s->command({"commit", "base001"});
 	ASSERT_EQ(s->cli.exit_code, 0) << s->cli.error;
+}
+
+WHEN("^I remove the asset from my shared draft$")
+{
+	ScenarioScope<Scenario> s;
+	s->command({"remove", s->name});
+	ASSERT_EQ(s->cli.exit_code, 0) << s->cli.error;
+}
+
+WHEN("^I start a separate draft from the reviewed live channel$")
+{
+	ScenarioScope<Scenario> s;
+	s->command({"channel", "revision", "live"});
+	ASSERT_EQ(s->cli.exit_code, 0) << s->cli.error;
+	std::smatch match;
+	const std::regex revision("\"revision\":\"([0-9a-f]{64})\"");
+	ASSERT_TRUE(std::regex_search(s->cli.output, match, revision));
+	s->channel_revision = match[1];
+	s->cli = publisher_acceptance::run_cli({"--json", "init",
+		s->copied_workspace.u8string(), "--from",
+		(s->root / "releases").u8string(), "--channel", "live",
+		"--expected-revision", s->channel_revision}, s->temporary.path);
+	ASSERT_EQ(s->cli.exit_code, 0) << s->cli.error;
+}
+
+THEN("^the separate draft contains the original asset$")
+{
+	ScenarioScope<Scenario> s;
+	s->cli = publisher_acceptance::run_cli({"--json", "--workspace",
+		s->copied_workspace.u8string(), "selections"},
+		s->temporary.path);
+	ASSERT_EQ(s->cli.exit_code, 0) << s->cli.error;
+	EXPECT_NE(s->cli.output.find(s->version), std::string::npos);
+}
+
+THEN("^the shared draft still has my unpublished removal$")
+{
+	ScenarioScope<Scenario> s;
+	s->command({"status"});
+	ASSERT_EQ(s->cli.exit_code, 0) << s->cli.error;
+	EXPECT_NE(s->cli.output.find(s->version), std::string::npos);
+	EXPECT_NE(s->cli.output.find("removed"), std::string::npos);
+}
+
+THEN("^the old review cannot move the live channel back to \"([^\"]+)\"$")
+{
+	REGEX_PARAM(std::string, release);
+	ScenarioScope<Scenario> s;
+	s->command({"channel", "set", "live", release, "--expected-revision",
+		s->channel_revision});
+	ASSERT_EQ(s->cli.exit_code, 1) << s->cli.error;
+	EXPECT_NE(s->cli.error.find("conflict"), std::string::npos);
 }
 
 WHEN("^I publish an independent copy \"([^\"]+)\" of \"([^\"]+)\"$")

@@ -31,6 +31,7 @@
 #include <pthread.h>
 #endif
 #include <sys/stat.h>
+#include <sys/file.h>
 #include <sys/types.h>
 #include <unistd.h>
 #define px_fileno fileno
@@ -636,6 +637,94 @@ static publisher_status check_path(
 	}
 	free(absolute);
 	return status;
+}
+
+/* Lock a stable directory identity, not the pointer replaced by rename.
+	* No lock files are added to a public release collection.
+	*/
+publisher_status px_lock_releases(const char *root, px_release_lock *lock,
+	publisher_error *error)
+{
+	auto status = px_inspect(root, 1, error);
+	if (status != PUBLISHER_OK)
+		return status;
+#ifdef _WIN32
+	wchar_t *path = wide_path(root);
+	if (!path)
+		return px_fail(error, PUBLISHER_MEMORY,
+			"Cannot allocate release collection path");
+	HANDLE dir = CreateFileW(path, FILE_READ_ATTRIBUTES,
+		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+		NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS |
+		FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+	DWORD code = GetLastError();
+	free(path);
+	BY_HANDLE_FILE_INFORMATION info = {};
+	if (dir == INVALID_HANDLE_VALUE)
+		status = PUBLISHER_IO;
+	else if (!GetFileInformationByHandle(dir, &info)) {
+		code = GetLastError();
+		status = PUBLISHER_IO;
+	}
+	if (dir != INVALID_HANDLE_VALUE)
+		CloseHandle(dir);
+	if (status == PUBLISHER_OK) {
+		char key[96];
+		snprintf(key, sizeof(key), "Global\\Publisher-%lu-%lu-%lu",
+			info.dwVolumeSerialNumber, info.nFileIndexHigh,
+			info.nFileIndexLow);
+		SetLastError(ERROR_SUCCESS);
+		HANDLE mutex = CreateMutexA(NULL, TRUE, key);
+		code = GetLastError();
+		if (!mutex)
+			status = PUBLISHER_IO;
+		else if (code == ERROR_ALREADY_EXISTS) {
+			CloseHandle(mutex);
+			status = PUBLISHER_BUSY;
+		} else {
+			lock->handle = (intptr_t)mutex;
+		}
+	}
+	const char *domain = "win32";
+#else
+	int fd = open(root, O_DIRECTORY | O_NOFOLLOW | O_RDONLY | O_CLOEXEC);
+	int code = errno;
+	if (fd < 0)
+		status = PUBLISHER_IO;
+	else if (flock(fd, LOCK_EX | LOCK_NB)) {
+		code = errno;
+		close(fd);
+		status = code == EWOULDBLOCK ? PUBLISHER_BUSY : PUBLISHER_IO;
+	} else {
+		lock->handle = fd;
+	}
+	const char *domain = "errno";
+#endif
+	if (status != PUBLISHER_OK) {
+		px_log("error", "lock_releases", status == PUBLISHER_BUSY ?
+			"busy" : "io_failed", status, root, domain, (int)code);
+		px_fail(error, status, status == PUBLISHER_BUSY ?
+			"Release collection is busy, retry after the writer" :
+			"Cannot lock release collection");
+		if (error)
+			error->native_code = (int)code;
+		return status;
+	}
+	lock->held = true;
+	return PUBLISHER_OK;
+}
+
+void px_unlock_releases(px_release_lock *lock)
+{
+	if (!lock->held)
+		return;
+#ifdef _WIN32
+	ReleaseMutex((HANDLE)lock->handle);
+	CloseHandle((HANDLE)lock->handle);
+#else
+	close((int)lock->handle);
+#endif
+	lock->held = false;
 }
 
 publisher_status px_mkdirs(const char *path, publisher_error *error)

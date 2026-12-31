@@ -1656,8 +1656,8 @@ publisher_status px_workspace_repository_create(publisher_workspace *w,
 
 static publisher_status workspace_init(const char *path,
 	const publisher_init_options *options, int deferred, bool packed,
-	publisher_progress_fn progress, void *state, publisher_workspace **out,
-	publisher_error *error)
+	const char *expected, publisher_progress_fn progress, void *state,
+	publisher_workspace **out, publisher_error *error)
 {
 	px_clear(error);
 	if (out)
@@ -1666,6 +1666,8 @@ static publisher_status workspace_init(const char *path,
 	if (!options)
 		options = &empty;
 	if (!out || !path || !*path ||
+		(expected && (!options->channel ||
+			!px_digest_valid(expected, 64))) ||
 		(options->file_repository && (!*options->file_repository ||
 			strstr(options->file_repository, "://"))) ||
 		(options->release_repository &&
@@ -1693,6 +1695,19 @@ static publisher_status workspace_init(const char *path,
 				publisher_buffer_data(bytes),
 				publisher_buffer_size(bytes), &base, error);
 		publisher_buffer_free(&bytes);
+	} else if (expected) {
+		char revision[65];
+		status = publisher_read_channel_revision(
+			options->release_repository, options->channel, progress,
+			state, &base, revision, error);
+		if (status == PUBLISHER_OK && strcmp(revision, expected)) {
+			publisher_release_free(&base);
+			px_log("error", "initialize", "base_changed",
+				PUBLISHER_CONFLICT, options->release_repository,
+				"publisher", 0, 0, options->channel);
+			return px_fail(error, PUBLISHER_CONFLICT,
+				"Channel moved, review the base again");
+		}
 	} else if (options->release_repository) {
 		const char *name = options->release;
 		if (options->channel) {
@@ -1748,24 +1763,25 @@ publisher_status publisher_workspace_init(const char *path,
 	publisher_progress_fn progress, void *state, publisher_workspace **out,
 	publisher_error *error)
 {
-	return workspace_init(path, options, 0, false, progress, state, out,
-		error);
+	return workspace_init(path, options, 0, false, NULL, progress,
+		state, out, error);
 }
 
 publisher_status px_workspace_init_packed(const char *path,
-	const publisher_init_options *options,
+	const publisher_init_options *options, const char *expected,
 	publisher_progress_fn progress, void *state, publisher_workspace **out,
 	publisher_error *error)
 {
-	return workspace_init(path, options, 0, true, progress, state, out,
-		error);
+	return workspace_init(path, options, 0, true, expected, progress,
+		state, out, error);
 }
 
 publisher_status px_workspace_init_deferred(const char *path,
 	publisher_progress_fn progress, void *state, publisher_workspace **out,
 	publisher_error *error)
 {
-	return workspace_init(path, NULL, 1, true, progress, state, out, error);
+	return workspace_init(path, NULL, 1, true, NULL, progress, state,
+		out, error);
 }
 
 static publisher_status read_selection(sqlite3_stmt *statement,
@@ -3454,7 +3470,11 @@ publisher_status publisher_workspace_channel_remove(
 	char relative[128];
 	snprintf(relative, sizeof(relative), "channels/%s.json", name);
 	char *path = px_join(w->releases, relative);
-	status = path ? px_remove(path, error) : memory(error);
+	px_release_lock lock{};
+	status = px_lock_releases(w->releases, &lock, error);
+	if (status == PUBLISHER_OK)
+		status = path ? px_remove(path, error) : memory(error);
+	px_unlock_releases(&lock);
 	free(path);
 	return leave(w, status);
 }

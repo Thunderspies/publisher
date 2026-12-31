@@ -129,12 +129,16 @@ publisher_status px_write_snapshot(const char *release_root,
 	char relative[128];
 	snprintf(relative, sizeof(relative), "snapshots/%s.bin", name);
 	char *path = root ? px_join(root, relative) : NULL;
+	px_release_lock lock{};
+	if (status == PUBLISHER_OK && replace)
+		status = px_lock_releases(root, &lock, error);
 	if (status == PUBLISHER_OK)
 		status = path ? px_write(path, publisher_buffer_data(bytes),
 			publisher_buffer_size(bytes), replace, progress, state,
 			error)
 			: px_fail(error, PUBLISHER_MEMORY,
 				"Release path allocation failed");
+	px_unlock_releases(&lock);
 	free(path);
 	free(root);
 	publisher_buffer_free(&bytes);
@@ -185,12 +189,122 @@ static publisher_status check_channel_display(
 static int add_channel_display(yyjson_mut_doc *doc, yyjson_mut_val *root,
 	const publisher_channel_display *display);
 
+static publisher_status parse_channel_document(const void *data, size_t size,
+	channel_document *out, publisher_error *error);
+
+static publisher_status stale_channel(const char *path, publisher_error *error)
+{
+	px_log("error", "channel_revision", "base_changed", PUBLISHER_CONFLICT,
+		path);
+	return px_fail(error, PUBLISHER_CONFLICT,
+		"Source channel or snapshot changed, review the base again");
+}
+
+static publisher_status snapshot_digest(const publisher_release *release,
+	char digest[65], publisher_error *error)
+{
+	publisher_buffer *canonical = NULL;
+	auto status = publisher_release_encode(
+		publisher_release_info_get(release), &canonical, error);
+	if (status == PUBLISHER_OK)
+		status = px_hash(canonical->data, canonical->size, digest,
+			error);
+	publisher_buffer_free(&canonical);
+	return status;
+}
+
+/* Include file identity to detect replacement by an identical document
+	* when the filesystem supplies a distinct observation.
+	*/
+static publisher_status channel_revision(const char *root, const char *path,
+	const char *channel,
+	publisher_progress_fn progress, void *state, channel_document *document,
+	publisher_release **out, char revision[65], publisher_error *error)
+{
+	char before[256], after[256], pointer[65], snapshot[65];
+	publisher_buffer *bytes = NULL;
+	auto status = px_source_stat(path, before, error);
+	if (status == PUBLISHER_OK)
+		status = px_read_file(path, PX_METADATA_LIMIT, progress, state,
+			&bytes, error);
+	if (status == PUBLISHER_OK)
+		status = parse_channel_document(bytes->data, bytes->size,
+			document, error);
+	if (status == PUBLISHER_OK)
+		status = px_hash(bytes->data, bytes->size, pointer, error);
+	publisher_buffer_free(&bytes);
+	if (status == PUBLISHER_OK)
+		status = publisher_read_release(root, document->release,
+			progress, state, out, error);
+	if (status == PUBLISHER_OK)
+		status = snapshot_digest(*out, snapshot, error);
+	if (status == PUBLISHER_OK && document->snapshot_sha256 &&
+	    strcmp(document->snapshot_sha256, snapshot)) {
+		px_log("error", "channel_revision", "pin_mismatch",
+			PUBLISHER_INTEGRITY, path, "publisher", 0, 0,
+			document->release);
+		status = px_fail(error, PUBLISHER_INTEGRITY,
+			"Source snapshot differs from its channel pin");
+	}
+	if (status == PUBLISHER_OK)
+		status = px_source_stat(path, after, error);
+	if (status == PUBLISHER_OK && strcmp(before, after))
+		status = stale_channel(path, error);
+	if (status == PUBLISHER_OK) {
+		char context[454];
+		snprintf(context, sizeof(context), "%s:%s:%s:%s", channel,
+			pointer, snapshot, before);
+		status = px_hash(context, strlen(context), revision, error);
+	}
+	if (status != PUBLISHER_OK)
+		publisher_release_free(out);
+	return status;
+}
+
+static char *channel_path(const char *root, const char *channel)
+{
+	char relative[90];
+	snprintf(relative, sizeof(relative), "channels/%s.json", channel);
+	return px_join(root, relative);
+}
+
+publisher_status publisher_read_channel_revision(const char *release_root,
+	const char *channel, publisher_progress_fn progress, void *state,
+	publisher_release **out, char revision[65], publisher_error *error)
+{
+	px_clear(error);
+	if (out)
+		*out = NULL;
+	if (revision)
+		*revision = 0;
+	if (!out || !revision)
+		return px_fail(error, PUBLISHER_INVALID,
+			"Channel snapshot and revision outputs are required");
+	auto status = px_check_identifier(channel, "channel", error);
+	char *root = NULL;
+	if (status == PUBLISHER_OK)
+		status = px_native_repository(release_root, &root, error);
+	char *path = root ? channel_path(root, channel) : NULL;
+	if (status == PUBLISHER_OK && !path)
+		status = px_fail(error, PUBLISHER_MEMORY,
+			"Channel path allocation failed");
+	channel_document document{};
+	if (status == PUBLISHER_OK)
+		status = channel_revision(root, path, channel, progress, state,
+			&document, out, revision, error);
+	yyjson_doc_free(document.json);
+	free(path);
+	free(root);
+	return status;
+}
+
 enum channel_write_mode { CHANNEL_MOVE, CHANNEL_CREATE, CHANNEL_EDIT };
 
 static publisher_status write_channel(const char *release_root,
 	const char *channel, const char *release,
 	const publisher_channel_display *display, channel_write_mode mode,
-	publisher_progress_fn progress, void *state, publisher_error *error)
+	publisher_progress_fn progress, void *state, publisher_error *error,
+	const char *expected = NULL)
 {
 	px_clear(error);
 	publisher_status status =
@@ -202,16 +316,15 @@ static publisher_status write_channel(const char *release_root,
 	char *root = NULL;
 	if (status == PUBLISHER_OK)
 		status = px_native_repository(release_root, &root, error);
-	char *path = NULL;
-	if (status == PUBLISHER_OK) {
-		char relative[90];
-		snprintf(relative, sizeof(relative), "channels/%s.json",
-			channel);
-		path = px_join(root, relative);
-		if (!path)
-			status = px_fail(error, PUBLISHER_MEMORY,
-				"Channel path allocation failed");
-	}
+	char *path = root ? channel_path(root, channel) : NULL;
+	if (status == PUBLISHER_OK && !path)
+		status = px_fail(error, PUBLISHER_MEMORY,
+			"Channel path allocation failed");
+	px_release_lock lock{};
+	if (status == PUBLISHER_OK)
+		status = px_lock_releases(root, &lock, error);
+	if (expected && status == PUBLISHER_NOT_FOUND)
+		status = stale_channel(path, error);
 	if (status == PUBLISHER_OK && mode == CHANNEL_CREATE) {
 		status = px_inspect(path, 0, error);
 		if (status == PUBLISHER_OK)
@@ -222,13 +335,23 @@ static publisher_status write_channel(const char *release_root,
 			status = PUBLISHER_OK;
 		}
 	}
+	char snapshot_sha256[65] = {};
+	channel_document previous{};
+	if (status == PUBLISHER_OK && expected) {
+		char actual[65];
+		publisher_release *base = NULL;
+		status = channel_revision(root, path, channel, progress, state,
+			&previous, &base, actual, error);
+		publisher_release_free(&base);
+		if (status == PUBLISHER_NOT_FOUND ||
+		    (status == PUBLISHER_OK && strcmp(expected, actual)))
+			status = stale_channel(path, error);
+	}
 	publisher_release *target = NULL;
 	if (status == PUBLISHER_OK && mode != CHANNEL_EDIT)
 		status = publisher_read_release(root, release, progress, state,
 			&target, error);
-	char snapshot_sha256[65] = {};
-	channel_document previous{};
-	if (status == PUBLISHER_OK && mode != CHANNEL_CREATE) {
+	if (status == PUBLISHER_OK && !expected && mode != CHANNEL_CREATE) {
 		status = read_channel_document(root, channel, progress, state,
 			&previous, error);
 		/* Moving a channel remains a way to repair a corrupt pointer. */
@@ -248,16 +371,10 @@ static publisher_status write_channel(const char *release_root,
 	if (status == PUBLISHER_OK && target) {
 		const char *experiment = getenv(
 			"PUBLISHER_EXPERIMENT_CHANNEL_DIGEST");
-		publisher_buffer *canonical = NULL;
 		if (previous.snapshot_sha256 ||
 		    (experiment && !strcmp(experiment, "1")))
-			status = publisher_release_encode(
-				publisher_release_info_get(target), &canonical,
+			status = snapshot_digest(target, snapshot_sha256,
 				error);
-		if (status == PUBLISHER_OK && canonical)
-			status = px_hash(canonical->data, canonical->size,
-				snapshot_sha256, error);
-		publisher_buffer_free(&canonical);
 	}
 	publisher_release_free(&target);
 
@@ -304,6 +421,7 @@ static publisher_status write_channel(const char *release_root,
 	}
 	yyjson_mut_doc_free(doc);
 	yyjson_doc_free(previous.json);
+	px_unlock_releases(&lock);
 	free(path);
 	free(root);
 	return status;
@@ -315,6 +433,17 @@ publisher_status publisher_write_channel(const char *release_root,
 {
 	return write_channel(release_root, channel, release, NULL,
 		CHANNEL_MOVE, progress, state, error);
+}
+
+publisher_status publisher_write_channel_if_revision(const char *release_root,
+	const char *channel, const char *release, const char *revision,
+	publisher_progress_fn progress, void *state, publisher_error *error)
+{
+	if (!px_digest_valid(revision, 64))
+		return px_fail(error, PUBLISHER_INVALID,
+			"Expected a 64-character channel revision");
+	return write_channel(release_root, channel, release, NULL,
+		CHANNEL_MOVE, progress, state, error, revision);
 }
 
 publisher_status publisher_write_channel_display(const char *release_root,

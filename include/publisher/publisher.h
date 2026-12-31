@@ -555,6 +555,24 @@ PUBLISHER_API publisher_status publisher_write_release(
 PUBLISHER_API publisher_status publisher_write_channel(
 	const char *release_root, const char *channel, const char *release,
 	publisher_progress_fn progress, void *state, publisher_error *error);
+/* Review an existing native channel and its exact local snapshot.
+	* Both outputs are required and cleared on failure. Release *out with
+	* publisher_release_free. revision receives an opaque 64-character local
+	* token covering the local pointer, document and canonical snapshot.
+	* A pin mismatch returns INTEGRITY. No file providers are read.
+	*/
+PUBLISHER_API publisher_status publisher_read_channel_revision(
+	const char *release_root, const char *channel,
+	publisher_progress_fn progress, void *state, publisher_release **out,
+	char revision[65], publisher_error *error);
+/* Like publisher_write_channel, but require the reviewed local revision.
+	* A stale or missing base returns CONFLICT. Concurrent Publisher writers
+	* to this collection can return BUSY. Serialize external writers.
+	*/
+PUBLISHER_API publisher_status publisher_write_channel_if_revision(
+	const char *release_root, const char *channel, const char *release,
+	const char *revision, publisher_progress_fn progress, void *state,
+	publisher_error *error);
 /* Author channel display metadata in a native release root. Non-NULL
 	* release creates a channel targeting a validated local release and fails
 	* with CONFLICT if the channel exists. NULL release edits an existing
