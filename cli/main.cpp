@@ -33,13 +33,15 @@ enum flags {
 	MANIFEST = 32768, AS_NAME = 65536, DISPLAY_FILE = 131072,
 	CLEAR_DISPLAY = 262144, PACK_APPLY = 524288,
 	PACK_SMALL = 1048576, PACK_TARGET = 2097152, PACK_REVISION = 4194304,
-	FORCE = 8388608
+	FORCE = 8388608, FALLBACK = 16777216
 };
 
 struct options {
 	const char *workspace;
 	const char *tree;
 	const char *repository;
+	const char **providers;
+	size_t fallback_count;
 	const char *manifest;
 	const char *display_file;
 	const char *pack_revision;
@@ -156,7 +158,11 @@ static void usage(FILE *stream)
 		"      Capture a version before choosing a destination.\n"
 		"      Always recomputes; no tree, cache, or release changes.\n"
 		"  show NAME VERSION --repository FILE_ROOT\n"
-		"  verify NAME VERSION --repository FILE_ROOT\n"
+		"  verify NAME VERSION --repository FILE_ROOT "
+		"[--fallback FILE_ROOT]...\n"
+		"      Search each resource in order, falling back only "
+		"on absence.\n"
+		"      With fallbacks, provider 0 is the primary root.\n"
 		"  show RELEASE --repository RELEASE_ROOT\n"
 		"  commit NAME --manifest FILE --repository RELEASE_ROOT\n"
 		"  channel set NAME RELEASE --repository RELEASE_ROOT\n"
@@ -215,7 +221,7 @@ static int json_requested(int argc, char **argv)
 {
 	const char *valued[] = {"--workspace", "--tree", "--repository",
 		"--manifest", "--file", "--from", "--release", "--channel",
-		"--archive",
+		"--archive", "--fallback",
 		"--as", "--arg", "--progress", "--compression",
 		"--cached-header", "--header-prefix-size",
 		"--header-adjustment", "--small-layer-bytes",
@@ -365,6 +371,14 @@ static inline int parse_value_option(int *index, int argc, char **argv,
 		o->used |= ARGS;
 		return 0;
 	}
+	if (matches(argument, "--fallback")) {
+		const char *root = value(index, argc, argv);
+		if (!root || !*root)
+			return invalid(o, "--fallback requires a file root");
+		o->providers[++o->fallback_count] = root;
+		o->used |= FALLBACK;
+		return 0;
+	}
 	if (matches(argument, "--progress"))
 		return parse_progress(value(index, argc, argv), o);
 	if (matches(argument, "--compression")) {
@@ -474,7 +488,8 @@ static int parse(int argc, char **argv, options *o)
 	o->json = json_requested(argc, argv);
 	o->positional = (const char **)calloc((size_t)argc, sizeof(char *));
 	o->arguments = (const char **)calloc((size_t)argc, sizeof(char *));
-	if (!o->positional || !o->arguments) {
+	o->providers = (const char **)calloc((size_t)argc, sizeof(char *));
+	if (!o->positional || !o->arguments || !o->providers) {
 		publisher_error error{};
 		error.status = PUBLISHER_MEMORY;
 		snprintf(error.message, sizeof(error.message),
@@ -1213,10 +1228,27 @@ static inline publisher_status repository_add(options *o,
 	return status;
 }
 
+static void print_providers(const options *o,
+	const publisher_version_providers *used)
+{
+	if (o->json)
+		printf(",\"providers\":{\"metadata\":%zu,\"payload\":%zu,"
+			"\"header\":", used->metadata, used->payload);
+	else
+		printf("Providers (zero-based)  metadata %zu, payload %zu, "
+			"header ", used->metadata, used->payload);
+	if (used->header == SIZE_MAX)
+		fputs(o->json ? "null" : "none", stdout);
+	else
+		printf("%zu", used->header);
+	fputc(o->json ? '}' : '\n', stdout);
+}
+
 static inline publisher_status repository_version(options *o,
 	publisher_error *error)
 {
-	const char *command = o->positional[0];
+	bool verify = !strcmp(o->positional[0], "verify");
+	const char *fingerprint = o->positional[2];
 	interrupt_action previous = begin_operation();
 	publisher_buffer *name = nullptr;
 	publisher_status status = publisher_normalize_name(o->positional[1],
@@ -1224,29 +1256,31 @@ static inline publisher_status repository_version(options *o,
 	const char *canonical =
 		(const char *)publisher_buffer_data(name);
 	publisher_version *version = nullptr;
-	if (status == PUBLISHER_OK) {
+	publisher_version_providers used{};
+	if (status == PUBLISHER_OK && verify) {
+		o->providers[0] = o->repository;
+		status = publisher_verify_exact_version(o->providers,
+			1 + o->fallback_count, canonical, fingerprint,
+			progress, o, &used, error);
+	} else if (status == PUBLISHER_OK) {
 		status = publisher_read_version(&o->repository, 1,
-			canonical, o->positional[2], progress, o,
-			&version, error);
+			canonical, fingerprint, progress, o, &version, error);
 	}
-	if (status == PUBLISHER_OK && !strcmp(command, "verify"))
-		status = publisher_verify_version(&o->repository, 1,
-			version, progress, o, error);
 	status = end_operation(previous, status, error);
-	const publisher_file_info *info =
-		publisher_version_info(version);
-	if (status == PUBLISHER_OK && !strcmp(command, "verify")) {
+	if (status == PUBLISHER_OK && verify) {
 		finish_progress(o);
 		if (o->json) {
 			fputs("{\"ok\":true,\"name\":", stdout);
 			json_string(stdout, canonical);
 			fputs(",\"version\":", stdout);
-			json_string(stdout, info->version);
-			fputs("}\n", stdout);
+			json_string(stdout, fingerprint);
 		} else {
-			printf("Verified %s %s.\n", canonical,
-				info->version);
+			printf("Verified %s %s.\n", canonical, fingerprint);
 		}
+		if (o->fallback_count)
+			print_providers(o, &used);
+		if (o->json)
+			fputs("}\n", stdout);
 	} else if (status == PUBLISHER_OK) {
 		status = print_version(o, version, 0, error);
 	}
@@ -1893,7 +1927,7 @@ static inline int validate_repository(const options *o)
 	if ((!strcmp(command, "show") &&
 	    allowed(o, REPOSITORY, 2, 3)) ||
 	    (!strcmp(command, "verify") &&
-	    allowed(o, REPOSITORY, 3, 3)) ||
+	    allowed(o, REPOSITORY | FALLBACK, 3, 3)) ||
 	    (!strcmp(command, "commit") &&
 	    allowed(o, REPOSITORY | MANIFEST, 2, 2) && o->manifest))
 		return 0;
@@ -2152,6 +2186,7 @@ static int run(int argc, char **argv)
 	cli_enable_logging();
 	free(o.positional);
 	free(o.arguments);
+	free(o.providers);
 	return result < 0 ? 0 : result;
 }
 

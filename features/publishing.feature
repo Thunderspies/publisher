@@ -263,3 +263,11 @@ Feature: Explicit file ingestion and exact release authoring
     Then verification checks 2 local versions and 0 external references
     When I corrupt the inactive private repository copy
     Then verification fails with an integrity error
+
+  Scenario: Trace the repositories serving an exact version
+    Given an external executable "Repacked.DAT"
+    When I add the external file with an explicit capture policy
+    And I verify it using a payload mirror and two ordered fallbacks
+    Then the mirror supplies the payload and the first fallback supplies metadata
+    And the second fallback supplies the cached header
+    And direct addition left tree and workspace state unchanged

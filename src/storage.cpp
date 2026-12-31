@@ -894,7 +894,7 @@ publisher_status publisher_read_channel(const char *repository,
 publisher_status px_read_version_cached(const char *const *repositories,
 	size_t count, const char *name, const char *version,
 	publisher_progress_fn progress, void *state, publisher_version **out,
-	publisher_error *error, pack_repository *packs)
+	publisher_error *error, pack_repository *packs, size_t *provider)
 {
 	px_clear(error);
 	if (out)
@@ -981,6 +981,8 @@ publisher_status px_read_version_cached(const char *const *repositories,
 				name, version);
 		if (status != PUBLISHER_OK)
 			publisher_version_free(out);
+		else if (provider)
+			*provider = i;
 		break;
 	}
 	if (status == PUBLISHER_NOT_FOUND && error) {
@@ -999,24 +1001,33 @@ publisher_status px_read_version_cached(const char *const *repositories,
 	return status;
 }
 
-publisher_status publisher_read_version(const char *const *repositories,
+static publisher_status read_exact_version(const char *const *repositories,
 	size_t count, const char *name, const char *version,
 	publisher_progress_fn progress, void *state, publisher_version **out,
-	publisher_error *error)
+	publisher_error *error, pack_repository *packs, size_t *provider)
 {
 	auto status = px_read_version_cached(repositories, count, name,
-		version, progress, state, out, error, NULL);
+		version, progress, state, out, error, packs, provider);
 	if (status == PUBLISHER_NOT_FOUND)
 		px_log("error", "read_version", "version_not_found", status,
 			NULL, "publisher", 0, 0, name, version, count);
 	return status;
 }
 
+publisher_status publisher_read_version(const char *const *repositories,
+	size_t count, const char *name, const char *version,
+	publisher_progress_fn progress, void *state, publisher_version **out,
+	publisher_error *error)
+{
+	return read_exact_version(repositories, count, name, version, progress,
+		state, out, error, NULL, NULL);
+}
+
 static publisher_status fetch_object(const char *const *repositories,
 	size_t count, const publisher_file_info *info, const char *role,
 	const char *digest, uint64_t size, FILE **out,
 	publisher_progress_fn progress, void *state, publisher_error *error,
-	const px_object_fetch *fetch = NULL)
+	const px_object_fetch *fetch = NULL, size_t *provider = NULL)
 {
 	*out = NULL;
 	char relative[80];
@@ -1049,11 +1060,17 @@ static publisher_status fetch_object(const char *const *repositories,
 				stage, size, digest, progress, state, error);
 		if (status == PUBLISHER_OK) {
 			*out = stage;
+			if (provider)
+				*provider = i;
 			return PUBLISHER_OK;
 		}
 		fclose(stage);
 		if (status != PUBLISHER_NOT_FOUND)
 			return status;
+		if (provider)
+			px_log("debug", "fetch_object", "provider_miss",
+				status, repositories[i], "publisher", 0, 0,
+				info->name, info->version, count);
 		status = px_progress(
 			progress, state, "transfer", relative, 0, size, error);
 		if (status != PUBLISHER_OK)
@@ -1561,7 +1578,7 @@ static publisher_status read_packed_object(void *state, size_t provider,
 publisher_status px_verify_version_cached(const char *const *repositories,
 	size_t count, const publisher_version *version,
 	publisher_progress_fn progress, void *state, publisher_error *error,
-	pack_repository *packs)
+	pack_repository *packs, publisher_version_providers *providers)
 {
 	px_clear(error);
 	if ((count && !repositories) || !version)
@@ -1582,7 +1599,7 @@ publisher_status px_verify_version_cached(const char *const *repositories,
 	publisher_status status =
 		fetch_object(repositories, count, info, role, digest,
 			info->stored_size, &content, progress, state, error,
-			&fetch);
+			&fetch, providers ? &providers->payload : NULL);
 	if (status == PUBLISHER_OK)
 		status = verify_logical(content, info, progress, state, error);
 	if (content)
@@ -1593,7 +1610,7 @@ publisher_status px_verify_version_cached(const char *const *repositories,
 		digest = info->header_sha256;
 		status = fetch_object(repositories, count, info, role, digest,
 			info->header_size, &header, progress, state, error,
-			&fetch);
+			&fetch, providers ? &providers->header : NULL);
 		if (header)
 			fclose(header);
 	}
@@ -1622,4 +1639,38 @@ publisher_status publisher_verify_version(const char *const *repositories,
 {
 	return px_verify_version_cached(repositories, count, version, progress,
 		state, error, NULL);
+}
+
+publisher_status publisher_verify_exact_version(const char *const *repositories,
+	size_t count, const char *name, const char *version,
+	publisher_progress_fn progress, void *state,
+	publisher_version_providers *out, publisher_error *error)
+{
+	if (!out)
+		return px_fail(error, PUBLISHER_INVALID,
+			"Provider output is required");
+	*out = {SIZE_MAX, SIZE_MAX, SIZE_MAX};
+	if ((count && !repositories) ||
+	    count > SIZE_MAX / sizeof(pack_repository))
+		return px_fail(error, PUBLISHER_INVALID,
+			"Invalid repository array");
+	/* Pin each packed catalog across all three independent searches. */
+	auto *packs = (pack_repository *)calloc(count, sizeof(pack_repository));
+	if (count && !packs)
+		return px_fail(error, PUBLISHER_MEMORY,
+			"File pack provider allocation failed");
+	publisher_version_providers used = *out;
+	publisher_version *metadata = NULL;
+	auto status = read_exact_version(repositories, count, name, version,
+		progress, state, &metadata, error, packs, &used.metadata);
+	if (status == PUBLISHER_OK)
+		status = px_verify_version_cached(repositories, count, metadata,
+			progress, state, error, packs, &used);
+	if (status == PUBLISHER_OK)
+		*out = used;
+	publisher_version_free(&metadata);
+	for (size_t i = 0; i < count; ++i)
+		px_packed_clear(packs + i);
+	free(packs);
+	return status;
 }

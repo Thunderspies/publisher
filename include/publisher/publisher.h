@@ -458,6 +458,23 @@ PUBLISHER_API publisher_status publisher_verify_version(
 	const publisher_version *version, publisher_progress_fn progress,
 	void *state, publisher_error *error);
 
+/* Zero-based indices into the caller's ordered repository array.
+	* A missing or empty cached header has index SIZE_MAX. */
+typedef struct publisher_version_providers {
+	size_t metadata;
+	size_t payload;
+	size_t header;
+} publisher_version_providers;
+
+/* Read an exact version and verify all required objects. Each lookup
+	* starts at repository zero. Only absence permits fallback. As in
+	* publisher_read_version, name may be NULL. The caller supplies out.
+	* All indices are SIZE_MAX on failure. */
+PUBLISHER_API publisher_status publisher_verify_exact_version(
+	const char *const *repositories, size_t count, const char *name,
+	const char *version, publisher_progress_fn progress, void *state,
+	publisher_version_providers *out, publisher_error *error);
+
 /* Capture one file version directly to a native file-repository root. Required
 	* files_root/source are nonempty native paths; canonical_name must be
 	* canonical. The version is independent of release placement.
