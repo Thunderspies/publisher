@@ -154,6 +154,14 @@ publisher_status px_named_documents(const char *root, const char *child,
 publisher_status px_repository_record(const char *root,
 	const publisher_file_info *info, publisher_error *error);
 
+/* Serialize channel mutations and in-place snapshot edits on this host. */
+struct px_release_lock {
+	intptr_t handle;
+	bool held;
+};
+publisher_status px_lock_releases(const char *root, px_release_lock *lock,
+	publisher_error *error);
+void px_unlock_releases(px_release_lock *lock);
 /* Publish the ordered selections of a decoded canonical JSON release. */
 publisher_status px_write_snapshot(const char *release_root,
 	const publisher_release *release, int replace,
