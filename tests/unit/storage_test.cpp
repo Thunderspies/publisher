@@ -207,6 +207,163 @@ TEST_F(Storage, DirectCaptureRecordsInventoryWithoutChangingWorkspaceState)
 	publisher_version_free(&version);
 }
 
+namespace {
+
+struct StreamInput {
+	std::string bytes;
+	publisher_status terminal = PUBLISHER_OK;
+	size_t offset = 0;
+	bool eof = false;
+};
+
+static publisher_status read_stream_input(void *state, void *data,
+	size_t capacity, size_t *count)
+{
+	auto *input = static_cast<StreamInput *>(state);
+	/* Split the first length word, then return short chunks. */
+	const size_t limit = input->offset ? 131 : 1;
+	*count = input->bytes.copy(static_cast<char *>(data),
+		capacity < limit ? capacity : limit, input->offset);
+	input->offset += *count;
+	if (*count)
+		return PUBLISHER_OK;
+	input->eof = true;
+	return input->terminal;
+}
+
+}
+
+TEST_F(Storage, StreamCaptureMatchesCompressedFileAcrossShortReads)
+{
+	StreamInput stream{std::string(600000, 'x')};
+	stream.bytes[0] = 4;
+	stream.bytes[1] = stream.bytes[2] = stream.bytes[3] = 0;
+	const char *name = "textures/test.texture";
+	source(stream.bytes, name, PUBLISHER_ASSET);
+	publisher_version *from_file = nullptr;
+	ASSERT_EQ(capture(&from_file), PUBLISHER_OK) << error.message;
+	const auto *original = publisher_version_info(from_file);
+	std::string digest = original->logical_sha256;
+	std::string version = original->version;
+	publisher_version_free(&from_file);
+
+	const auto files = (root / "streamed").u8string();
+	publisher_version *captured = nullptr;
+	ASSERT_EQ(publisher_capture_stream(files.c_str(), read_stream_input,
+		&stream, stream.bytes.size(), digest.c_str(), name, nullptr,
+		PUBLISHER_COMPRESSION_AUTO, nullptr, nullptr, &captured,
+		&error), PUBLISHER_OK) << error.message;
+	EXPECT_TRUE(stream.eof);
+	const auto *info = publisher_version_info(captured);
+	ASSERT_NE(info, nullptr);
+	EXPECT_EQ(version, info->version);
+	EXPECT_EQ(info->encoding, PUBLISHER_ZLIB);
+	EXPECT_EQ(info->header_recipe.mode, PUBLISHER_HEADER_U32LE);
+	EXPECT_EQ(info->header_size, 4u);
+	const char *providers[] = {files.c_str()};
+	EXPECT_EQ(publisher_verify_version(providers, 1, captured, nullptr,
+		nullptr, &error), PUBLISHER_OK) << error.message;
+	publisher_version_free(&captured);
+
+	publisher_repository_versions *inventory = nullptr;
+	ASSERT_EQ(publisher_list_versions(files.c_str(), &inventory, &error),
+		PUBLISHER_OK) << error.message;
+	ASSERT_EQ(publisher_repository_versions_count(inventory), 1u);
+	const auto *row = publisher_repository_versions_data(inventory);
+	EXPECT_STREQ(row->name, name);
+	EXPECT_EQ(row->version, version);
+	EXPECT_GT(row->last_added_unix_ms, 0);
+	publisher_repository_versions_free(&inventory);
+}
+
+TEST_F(Storage, StreamCaptureChecksEofEvenForEmptyInput)
+{
+	const auto files = (root / "streamed").u8string();
+	const char *empty = "e3b0c44298fc1c149afbf4c8996fb924"
+		"27ae41e4649b934ca495991b7852b855";
+	StreamInput stream{};
+	publisher_version *captured = nullptr;
+	ASSERT_EQ(publisher_capture_stream(files.c_str(), read_stream_input,
+		&stream, 0, empty, "empty.txt", nullptr,
+		PUBLISHER_COMPRESSION_NEVER, nullptr, nullptr, &captured,
+		&error), PUBLISHER_OK) << error.message;
+	EXPECT_TRUE(stream.eof);
+	const auto *info = publisher_version_info(captured);
+	ASSERT_NE(info, nullptr);
+	EXPECT_EQ(info->size, 0u);
+	EXPECT_EQ(info->encoding, PUBLISHER_RAW);
+	EXPECT_STREQ(info->logical_sha256, empty);
+	const char *providers[] = {files.c_str()};
+	EXPECT_EQ(publisher_verify_version(providers, 1, captured, nullptr,
+		nullptr, &error), PUBLISHER_OK) << error.message;
+	publisher_version_free(&captured);
+}
+
+TEST_F(Storage, StreamFailuresLogContextBeforePublishingAnyContent)
+{
+	const auto files = (root / "streamed").u8string();
+	const char *name = "manual/en.txt";
+	const char *abc = "ba7816bf8f01cfea414140de5dae2223"
+		"b00361a396177a9cb410ff61f20015ad";
+	auto reject = [&](StreamInput stream, publisher_status expected,
+		const char *reason, publisher_read_fn reader,
+		publisher_error *detail) {
+		SCOPED_TRACE(reason);
+		publisher_diagnostic event{};
+		auto old = publisher_set_thread_logger({
+			[](const publisher_diagnostic *e, void *state) {
+				if (!strcmp(e->operation, "capture_stream"))
+					*(publisher_diagnostic *)state = *e;
+			}, &event});
+		publisher_version *captured = nullptr;
+		auto result = publisher_capture_stream(files.c_str(), reader,
+			&stream, 3, abc, name, nullptr,
+			PUBLISHER_COMPRESSION_AUTO, nullptr, nullptr,
+			&captured, detail);
+		publisher_set_thread_logger(old);
+		EXPECT_EQ(result, expected);
+		EXPECT_EQ(captured, nullptr);
+		publisher_version_free(&captured);
+		if (detail) {
+			EXPECT_EQ(detail->status, expected);
+			EXPECT_NE(detail->message[0], 0);
+		}
+		EXPECT_STREQ(event.level, "error");
+		EXPECT_STREQ(event.domain, "publisher");
+		EXPECT_STREQ(event.reason, reason);
+		EXPECT_EQ(event.status, expected);
+		EXPECT_EQ(files, event.location);
+		EXPECT_STREQ(name, event.resource);
+	};
+	reject({"abd"}, PUBLISHER_INTEGRITY, "checksum_mismatch",
+		read_stream_input, nullptr);
+	reject({"ab"}, PUBLISHER_CONFLICT, "length_mismatch",
+		read_stream_input, &error);
+	reject({"abcd"}, PUBLISHER_CONFLICT, "length_mismatch",
+		read_stream_input, &error);
+	/* The producer can fail after returning all declared bytes. */
+	reject({"abc", PUBLISHER_IO}, PUBLISHER_IO, "read_failed",
+		read_stream_input, &error);
+	reject({"a", PUBLISHER_CANCELLED}, PUBLISHER_CANCELLED, "cancelled",
+		read_stream_input, &error);
+	auto overflow = [](void *, void *, size_t capacity, size_t *count) {
+		*count = capacity + 1;
+		return PUBLISHER_OK;
+	};
+	reject({"abc"}, PUBLISHER_INVALID, "invalid_count", overflow, &error);
+	reject({"abc"}, PUBLISHER_INVALID, "invalid_request", nullptr, &error);
+	for (const char *dir : {"objects", "versions"}) {
+		auto path = root / "streamed" / dir;
+		EXPECT_TRUE(!std::filesystem::exists(path) ||
+			std::filesystem::is_empty(path));
+	}
+	publisher_repository_versions *inventory = nullptr;
+	ASSERT_EQ(publisher_list_versions(files.c_str(), &inventory, &error),
+		PUBLISHER_OK) << error.message;
+	EXPECT_EQ(publisher_repository_versions_count(inventory), 0u);
+	publisher_repository_versions_free(&inventory);
+}
+
 TEST_F(Storage, StatelessCaptureReusesIdenticalVersionsAndRetainsOldOnes)
 {
 	std::string files = (root / "standalone/files").string();

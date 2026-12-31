@@ -504,6 +504,31 @@ PUBLISHER_API publisher_status publisher_capture_version(
 	publisher_progress_fn progress, void *state, publisher_version **out,
 	publisher_error *error);
 
+/* Supply up to capacity bytes in data, setting *count on each call.
+	* Short reads are allowed. OK and zero bytes signals permanent EOF.
+	* Return IO for producer failure or CANCELLED to abort. Other failures
+	* are treated as IO. The buffer is borrowed only through this call.
+	*/
+typedef publisher_status (*publisher_read_fn)(void *state, void *data,
+	size_t capacity, size_t *count);
+
+/* Same repository, policy, ownership and progress contracts as
+	* publisher_capture_version, with a synchronous reader instead of a
+	* source path. read and a lowercase 64-digit expected_sha256 are
+	* required. read_state is borrowed through return. The reader must
+	* report EOF even for empty input and should check producer success
+	* before doing so. Length mismatch returns CONFLICT, digest mismatch
+	* INTEGRITY and an oversized count INVALID. All input checks precede
+	* immutable publication and inventory updates.
+	*/
+PUBLISHER_API publisher_status publisher_capture_stream(
+	const char *files_root, publisher_read_fn read, void *read_state,
+	uint64_t size, const char *expected_sha256, const char *canonical_name,
+	const publisher_header_recipe *recipe,
+	publisher_compression_policy compression,
+	publisher_progress_fn progress, void *state, publisher_version **out,
+	publisher_error *error);
+
 /* Read the native repository's persistent addition inventory without source,
 	* descriptor or object scans. root/out are required; error is optional.
 	* A missing inventory returns an empty result without creating files.

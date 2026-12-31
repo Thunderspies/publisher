@@ -245,7 +245,17 @@ struct capture_header {
 	int length_prefixed;
 };
 
+struct stream_source {
+	publisher_read_fn read;
+	void *state;
+	uint64_t size;
+	const char *sha256;
+	const char *reason;
+	int eof;
+};
+
 struct capture_stream {
+	stream_source *source;
 	FILE *input;
 	FILE *raw;
 	FILE *compressed;
@@ -393,6 +403,43 @@ static inline publisher_status stage_capture_chunk(capture_stream *stream,
 			0, error) : PUBLISHER_OK;
 }
 
+/* Fill a whole chunk across short reads so header inference sees
+	* the same prefix as file capture. Check the final producer status.
+	*/
+static publisher_status read_chunk(stream_source *source, uint64_t remaining,
+	unsigned char *bytes, size_t capacity, size_t *length,
+	publisher_error *error)
+{
+	*length = 0;
+	while (*length < capacity && !source->eof) {
+		size_t available = capacity - *length, count = 0;
+		publisher_status status = source->read(source->state,
+			bytes + *length, available, &count);
+		if (status == PUBLISHER_CANCELLED)
+			return px_fail(error, status,
+				"Stream capture cancelled");
+		if (status != PUBLISHER_OK) {
+			source->reason = "read_failed";
+			return px_fail(error, PUBLISHER_IO,
+				"Cannot read source stream");
+		}
+		if (count > available) {
+			source->reason = "invalid_count";
+			return px_fail(error, PUBLISHER_INVALID,
+				"Stream read exceeded buffer capacity");
+		}
+		*length += count;
+		source->eof = !count;
+		if (*length > remaining ||
+			(source->eof && *length != remaining)) {
+			source->reason = "length_mismatch";
+			return px_fail(error, PUBLISHER_CONFLICT,
+				"Source stream length mismatch");
+		}
+	}
+	return PUBLISHER_OK;
+}
+
 static inline publisher_status read_capture_stream(capture_stream *stream,
 	capture_header *header, const char *name,
 	publisher_progress_fn progress, void *state, publisher_error *error)
@@ -401,12 +448,20 @@ static inline publisher_status read_capture_stream(capture_stream *stream,
 		0, stream->logical_size, error);
 	unsigned char bytes[PX_CHUNK_SIZE];
 	while (status == PUBLISHER_OK) {
-		size_t length = fread(bytes, 1, sizeof(bytes), stream->input);
+		size_t length;
+		if (stream->source) {
+			status = read_chunk(stream->source,
+				stream->logical_size - stream->count,
+				bytes, sizeof(bytes), &length, error);
+			if (status != PUBLISHER_OK)
+				return status;
+		} else
+			length = fread(bytes, 1, sizeof(bytes), stream->input);
 		if (length > stream->logical_size - stream->count)
 			return px_fail(error, PUBLISHER_CONFLICT,
 				"Source changed during capture");
 		if (!length) {
-			if (ferror(stream->input))
+			if (stream->input && ferror(stream->input))
 				return px_fail(error, PUBLISHER_IO,
 					"Cannot read source content");
 			return PUBLISHER_OK;
@@ -506,8 +561,8 @@ static inline publisher_status publish_capture(const char *root,
 	return status;
 }
 
-publisher_status px_capture(const char *files_root, const char *source,
-	const char *canonical_name,
+static publisher_status capture(const char *files_root, const char *source,
+	stream_source *reader, const char *canonical_name,
 	const publisher_header_recipe *recipe,
 	publisher_compression_policy compression,
 	publisher_progress_fn progress, void *state, publisher_version **out,
@@ -531,7 +586,7 @@ publisher_status px_capture(const char *files_root, const char *source,
 	int valid_policy = header.automatic
 		? !header.recipe.prefix_size && !header.recipe.adjustment
 		: px_recipe_valid(&header.recipe);
-	if (!out || !source || !canonical || !valid_policy ||
+	if (!out || (!source && !reader) || !canonical || !valid_policy ||
 		(compression != PUBLISHER_COMPRESSION_AUTO &&
 			compression != PUBLISHER_COMPRESSION_NEVER) ||
 		(files_root && !*files_root))
@@ -539,8 +594,12 @@ publisher_status px_capture(const char *files_root, const char *source,
 			"Invalid capture options");
 	capture_stream stream = {};
 	char before[256];
-	status = px_open_source(source, &stream.input, before,
-		&stream.logical_size, error);
+	stream.source = reader;
+	if (reader)
+		stream.logical_size = reader->size;
+	else
+		status = px_open_source(source, &stream.input, before,
+			&stream.logical_size, error);
 	if (status != PUBLISHER_OK) {
 		px_error_context(error, "Resource", canonical_name);
 		return status;
@@ -557,16 +616,23 @@ publisher_status px_capture(const char *files_root, const char *source,
 			error);
 	if (stream.encoding_started)
 		zng_deflateEnd(&stream.encoder);
-	if (status == PUBLISHER_OK)
+	if (status == PUBLISHER_OK && !reader)
 		status = check_capture_source(&stream, source, before, error);
 	capture_digests digests;
 	if (status == PUBLISHER_OK)
 		status = finish_capture_hashes(&stream, &header, &digests,
 			error);
+	if (status == PUBLISHER_OK && reader &&
+		strcmp(reader->sha256, digests.sha)) {
+		reader->reason = "checksum_mismatch";
+		status = px_fail(error, PUBLISHER_INTEGRITY,
+			"Source stream SHA-256 mismatch");
+	}
 	mbedtls_sha256_free(&stream.raw_hash);
 	mbedtls_sha256_free(&stream.stored_hash);
 	mbedtls_md5_free(&stream.logical_md5);
-	fclose(stream.input);
+	if (stream.input)
+		fclose(stream.input);
 	if (status == PUBLISHER_OK &&
 		((stream.raw && fflush(stream.raw)) ||
 			(stream.compressed && fflush(stream.compressed))))
@@ -606,14 +672,26 @@ publisher_status px_capture(const char *files_root, const char *source,
 		*out = version;
 	else {
 		publisher_version_free(&version);
-		px_error_context(error, "Capture", source);
+		if (source)
+			px_error_context(error, "Capture", source);
 		px_error_context(error, "Resource", canonical_name);
 	}
 	return status;
 }
 
-publisher_status publisher_capture_version(const char *files_root,
-	const char *source, const char *canonical_name,
+publisher_status px_capture(const char *files_root, const char *source,
+	const char *canonical_name,
+	const publisher_header_recipe *recipe,
+	publisher_compression_policy compression,
+	publisher_progress_fn progress, void *state, publisher_version **out,
+	publisher_error *error)
+{
+	return capture(files_root, source, NULL, canonical_name, recipe,
+		compression, progress, state, out, error);
+}
+
+static publisher_status capture_version(const char *files_root,
+	const char *source, stream_source *reader, const char *canonical_name,
 	const publisher_header_recipe *recipe,
 	publisher_compression_policy compression,
 	publisher_progress_fn progress, void *state, publisher_version **out,
@@ -622,15 +700,15 @@ publisher_status publisher_capture_version(const char *files_root,
 	px_clear(error);
 	if (out)
 		*out = NULL;
-	if (!out || !source || !*source || strstr(source, "://"))
+	if (!out || (!reader && (!source || !*source || strstr(source, "://"))))
 		return px_fail(error, PUBLISHER_INVALID,
 			"A native source and version output are required");
 	char *files = NULL, *input = NULL, *relative = NULL, *staging = NULL;
 	px_pack_capture *guard = NULL;
 	publisher_status status = px_native_repository(files_root, &files, error);
-	if (status == PUBLISHER_OK)
+	if (status == PUBLISHER_OK && !reader)
 		status = px_absolute(source, &input, error);
-	if (status == PUBLISHER_OK)
+	if (status == PUBLISHER_OK && !reader)
 		status = px_relative_path(input, files, &relative, error);
 	if (status == PUBLISHER_OK && relative)
 		status = px_fail(error, PUBLISHER_INVALID,
@@ -638,7 +716,7 @@ publisher_status publisher_capture_version(const char *files_root,
 	if (status == PUBLISHER_OK)
 		status = px_pack_capture_open(files, &staging, &guard, error);
 	if (status == PUBLISHER_OK)
-		status = px_capture(staging, input, canonical_name,
+		status = capture(staging, input, reader, canonical_name,
 			recipe, compression, progress, state, out, error);
 	if (status == PUBLISHER_OK) {
 		status = px_repository_record(staging,
@@ -655,5 +733,48 @@ publisher_status publisher_capture_version(const char *files_root,
 	free(relative);
 	free(input);
 	free(files);
+	return status;
+}
+
+publisher_status publisher_capture_version(const char *files_root,
+	const char *source, const char *canonical_name,
+	const publisher_header_recipe *recipe,
+	publisher_compression_policy compression,
+	publisher_progress_fn progress, void *state, publisher_version **out,
+	publisher_error *error)
+{
+	return capture_version(files_root, source, NULL, canonical_name,
+		recipe, compression, progress, state, out, error);
+}
+
+publisher_status publisher_capture_stream(const char *files_root,
+	publisher_read_fn read, void *read_state, uint64_t size,
+	const char *expected_sha256, const char *canonical_name,
+	const publisher_header_recipe *recipe,
+	publisher_compression_policy compression,
+	publisher_progress_fn progress, void *state, publisher_version **out,
+	publisher_error *error)
+{
+	stream_source reader = {read, read_state, size, expected_sha256,
+		NULL, 0};
+	publisher_status status;
+	if (!read || !px_digest_valid(expected_sha256, 64) || !out) {
+		if (out)
+			*out = NULL;
+		status = px_fail(error, PUBLISHER_INVALID,
+			"Stream reader, SHA-256 and version output required");
+	} else
+		status = capture_version(files_root, NULL, &reader,
+			canonical_name, recipe, compression, progress, state,
+			out, error);
+	if (status != PUBLISHER_OK) {
+		const char *reason = reader.reason;
+		if (!reason)
+			reason = status == PUBLISHER_INVALID ? "invalid_request"
+				: status == PUBLISHER_CANCELLED ? "cancelled"
+				: "capture_failed";
+		px_log("error", "capture_stream", reason, status, files_root,
+			"publisher", 0, 0, canonical_name);
+	}
 	return status;
 }
