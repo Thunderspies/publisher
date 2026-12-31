@@ -155,9 +155,10 @@ THEN("^the live channel pins the second empty release$")
 		s->root / "releases/channels/live.json");
 	EXPECT_NE(document.find(R"("schema":"publisher.channel/2")"),
 		std::string::npos);
-	EXPECT_NE(document.find(R"("snapshot_sha256":")"
+	const char pin[] = "\"snapshot_sha256\":\""
 		"670e0dfb2aea84853de9d800380eac0f"
-		"358474984fb64d4bcf91df57bf658f53\""), std::string::npos);
+		"358474984fb64d4bcf91df57bf658f53\"";
+	EXPECT_NE(document.find(pin), std::string::npos);
 }
 
 WHEN("^I assign the CLI channel \"([^\"]+)\" to \"([^\"]+)\"$")
