@@ -97,6 +97,80 @@ WHEN("^I switch back to the first channel after disconnecting the servers$")
 		"one");
 }
 
+GIVEN("^I restored the first channel's HOGG over the second channel's HOGG$")
+{
+	ScenarioScope<LauncherScenario> scenario;
+	auto &fixture = scenario->fixture;
+	const auto index = fixture.releases / "index.json";
+	scenario->index = index.u8string();
+	publisher_test::write(index,
+		"{\"schema\":\"publisher.launcher-index/2\","
+		"\"file_repositories\":[\"../File Repository\"],\"channels\":{"
+		"\"one\":\"channels/live.json\","
+		"\"two\":\"channels/other.json\"}}");
+	fixture.add("data/new.bin", "additional asset", "piggs/assets.hogg");
+	fixture.publish("extended", {"piggs/empty.hogg"});
+	fixture.channel("other", "extended");
+	const auto archive = fixture.install / "piggs/assets.hogg";
+	const auto backup = fixture.temporary.path / "backup.hogg";
+	auto first = fixture.install_index(scenario->index, "--channel", "one");
+	ASSERT_EQ(first.exit_code, 0) << first.error;
+	ASSERT_TRUE(std::filesystem::copy_file(archive, backup));
+	auto next = fixture.install_index(scenario->index, "--channel", "two");
+	ASSERT_EQ(next.exit_code, 0) << next.error;
+	ASSERT_TRUE(std::filesystem::is_regular_file(
+		fixture.install / "piggs/assets.hogg.piggle-views"));
+	std::filesystem::rename(backup, archive);
+}
+
+WHEN("^I update the second channel$")
+{
+	ScenarioScope<LauncherScenario> scenario;
+	scenario->result = scenario->fixture.install_index(scenario->index,
+		"--channel", "two");
+}
+
+WHEN("^I update the second channel with view recovery disabled$")
+{
+	ScenarioScope<LauncherScenario> scenario;
+	scenario->result = scenario->fixture.install_index(scenario->index,
+		"--channel", "two", {"--no-view-recovery"});
+}
+
+THEN("^the launcher reports a conflict and preserves the restored HOGG$")
+{
+	ScenarioScope<LauncherScenario> scenario;
+	const auto &install = scenario->fixture.install;
+	const auto &result = scenario->result;
+	ASSERT_EQ(result.exit_code, 1) << result.error;
+	EXPECT_NE(result.error.find("\"error\":\"conflict\""),
+		std::string::npos) << result.error;
+	EXPECT_NE(result.error.find("view_recovery_disabled"),
+		std::string::npos) << result.error;
+	EXPECT_NE(result.error.find("piggs/assets.hogg"), std::string::npos);
+	EXPECT_FALSE(std::filesystem::exists(
+		install / ".launcher/transaction"));
+	EXPECT_TRUE(std::filesystem::is_regular_file(
+		install / "piggs/assets.hogg.piggle-views"));
+	Archive archive(install / "piggs/assets.hogg");
+	EXPECT_EQ(archive.read("data/example.bin"), "archived asset");
+	EXPECT_EQ(archive.count(), 1u);
+}
+
+WHEN("^I switch to the first channel online$")
+{
+	ScenarioScope<LauncherScenario> scenario;
+	scenario->result = scenario->fixture.install_index(scenario->index,
+		"--channel", "one");
+}
+
+WHEN("^I return to the second channel offline$")
+{
+	ScenarioScope<LauncherScenario> scenario;
+	scenario->result = scenario->fixture.install_index(scenario->index,
+		"--channel", "two", {"--offline"});
+}
+
 WHEN("^I install two overlays replacing the same archived asset$")
 {
 	ScenarioScope<LauncherScenario> scenario;

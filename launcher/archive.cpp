@@ -2103,6 +2103,38 @@ publisher_status pl_archive_verify_prepared(pl_fs *fs, const char *path,
 	return close_view(&view, status, error);
 }
 
+/* A restored archive need not match either release. Check the active
+	* physical payloads under Piggle's lease before retiring old metadata.
+	* The ordinary installation plan still verifies every target version.
+	*/
+publisher_status pl_archive_check_replacement(pl_fs *fs, const char *path,
+	publisher_error *error)
+{
+	archive_view view = {};
+	auto status = open_session_control_view(fs, path, &view, error);
+	if (status == PUBLISHER_OK) {
+		pg_hogg_report report = {};
+		pg_error detail = {};
+		auto pg = pg_hogg_check(view.context, view.path,
+			PG_CHECKSUM_LOGICAL, NULL, NULL, &report, &detail);
+		if (pg == PG_UNSUPPORTED)
+			status = px_fail(error, PUBLISHER_INTEGRITY,
+				"Restored file is not a HOGG10 archive");
+		else if (pg != PG_OK)
+			status = piggle_error(pg, &detail,
+				"Check restored HOGG", error);
+		else if (report.redo_status != PG_NOT_FOUND)
+			status = px_fail(error, PUBLISHER_CONFLICT,
+				"Restored HOGG has a pending journal");
+		else if (report.current_status != PG_OK || report.damaged ||
+			 report.unverified || report.unnamed ||
+			 report.missing_headers)
+			status = px_fail(error, PUBLISHER_INTEGRITY,
+				"Restored HOGG failed verification");
+	}
+	return close_view(&view, status, error);
+}
+
 publisher_status pl_archive_view(pl_fs *fs, const char *path, pl_fs *cache,
 	const char *name, pl_view_action action, const uint8_t *id,
 	bool *available, publisher_error *error)

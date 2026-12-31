@@ -60,6 +60,7 @@ struct destination {
 	char staged[160];
 	bool retain_payloads;
 	bool check_prepared_view;
+	bool recovered_view;
 	planned_archive_edits *edit;
 	pl_transaction_operation checkpoint;
 	archive_observation original;
@@ -1153,17 +1154,18 @@ static bool previously_verified(install_context *context, const char *version,
 static void index_archive_membership(install_context *context)
 {
 	const auto *release = publisher_release_info_get(context->saved.release);
-	if (!release || !context->reuse_staged_verification ||
-	    context->options->repair || !context->saved.verified_count)
+	if (!release || !context->saved.verified_count)
 		return;
 
 	for (size_t i = 0; i < release->archive_count; ++i) {
 		const char *path = pl_destination_path(&context->saved,
 			release->archives[i]);
-		auto *saved = saved_destination(context, path);
+		auto *saved = inventory_destination(context, path);
 		if (saved)
 			saved->is_archive = true;
 	}
+	if (!context->reuse_staged_verification || context->options->repair)
+		return;
 	/* Both manifest readers keep entries in contiguous archive groups. */
 	for (size_t i = 0; i < release->entry_count;) {
 		const char *archive = release->entries[i].archive;
@@ -4019,8 +4021,14 @@ static publisher_status check_view_marker(install_context *context,
 	const char *path, int *kind, publisher_error *error)
 {
 	char marker[1100];
-	snprintf(marker, sizeof(marker), "%s.piggle-views", path);
 	*kind = 0;
+	/* In-tree links may resolve to a longer physical path. Leave room
+	 * for the longest companion name checked during recovery.
+	 */
+	if (strlen(path) > sizeof(marker) - sizeof(".piggle-prepared"))
+		return px_fail(error, PUBLISHER_CAPACITY,
+			"Resolved HOGG control path is too long");
+	snprintf(marker, sizeof(marker), "%s.piggle-views", path);
 	if (checkpoint_path_conflict(context, marker)) {
 		if (!context->share_channels)
 			return PUBLISHER_OK;
@@ -4040,7 +4048,8 @@ static publisher_status check_view_marker(install_context *context,
 /* Bind a saved Piggle table to this launcher's exact release and path.
  * The archive epoch alone also accepts other releases of the same HOGG. */
 static publisher_status bind_archive_view(pl_fs *fs, const char *key,
-	bool save, bool *matches, publisher_error *error)
+	bool save, bool *matches, publisher_error *error,
+	const char *epoch = NULL, const char *binding = NULL)
 {
 	*matches = false;
 	FILE *view = NULL;
@@ -4054,20 +4063,30 @@ static publisher_status bind_archive_view(pl_fs *fs, const char *key,
 		mbedtls_sha256_update(&hash, (const unsigned char *)key,
 			strlen(key));
 	size_t n;
-	while (!failed && (n = fread(bytes, 1, sizeof(bytes), view)))
+	bool same_epoch = !epoch;
+	while (!failed && (n = fread(bytes, 1, sizeof(bytes), view))) {
+		if (epoch) {
+			same_epoch = n >= 80 && !memcmp(bytes, "PGVIEW\1", 8) &&
+				!memcmp(bytes + 8, epoch, 56);
+			epoch = NULL;
+		}
 		failed = mbedtls_sha256_update(&hash, bytes, n) != 0;
+	}
 	failed = ferror(view) || failed || mbedtls_sha256_finish(&hash, digest);
 	mbedtls_sha256_free(&hash);
 	if (fclose(view) || failed)
 		return px_fail(error, PUBLISHER_IO,
 			"Cannot hash retained view");
+	if (!same_epoch)
+		return PUBLISHER_OK;
 
 	char stamp[180];
 	snprintf(stamp, sizeof(stamp), "%s.sha256", key);
 	const char *tmp = "hogg-cache/binding.tmp";
 	FILE *file = NULL;
 	if (!save) {
-		status = pl_fs_read(fs, stamp, &file, error);
+		status = pl_fs_read(fs, binding ? binding : stamp, &file,
+			error);
 		if (status == PUBLISHER_NOT_FOUND) {
 			px_clear(error);
 			return PUBLISHER_OK;
@@ -4099,11 +4118,308 @@ static publisher_status bind_archive_view(pl_fs *fs, const char *key,
 	return status;
 }
 
+/* Piggle's forget operation intentionally leaves foreign markers alone.
+	* The pinned v1 epoch and stamp precede an optional 32-byte nonce. An
+	* interruption while writing the nonce leaves the accepted epoch valid.
+	* Neither a writer conflict nor a timestamp proves replacement.
+	*/
+static uint64_t epoch_number(const char *bytes)
+{
+	uint64_t value = 0;
+	for (int i = 7; i >= 0; --i)
+		value = (value << 8) | (unsigned char)bytes[i];
+	return value;
+}
+
+static bool epoch_matches(const char *epoch, const char *identity)
+{
+	uint64_t volume = epoch_number(epoch + 8);
+	uint64_t file = epoch_number(epoch + 16);
+	char key[128];
+#ifdef _WIN32
+	snprintf(key, sizeof(key), "file:%" PRIu64 ":%" PRIu64 ":%" PRIu64,
+		volume, file >> 32, file & UINT64_C(0xffffffff));
+#else
+	snprintf(key, sizeof(key), "file:%" PRIu64 ":%" PRIu64, volume, file);
+#endif
+	return !strcmp(key, identity);
+}
+
+struct stale_views {
+	pl_fs *fs;
+	const char *epoch;
+	char suffix[80];
+	char digest[65];
+	pl_strings bindings;
+	bool found;
+	publisher_status status;
+	publisher_error *error;
+};
+
+static void view_binding_name(const stale_views *views, const char *release,
+	bool retired, char out[180])
+{
+	if (retired)
+		snprintf(out, 180, "hogg-cache/%s-%s.retired", release,
+			views->digest);
+	else
+		snprintf(out, 180, "hogg-cache/%s%s.sha256", release,
+			views->suffix);
+}
+
+/* A binding moved before an interruption still proves ownership of this
+	* epoch. It is no longer consulted by ordinary retained view selection.
+	*/
+static int collect_stale_view(const char *name, int kind, void *opaque)
+{
+	auto *views = (stale_views *)opaque;
+	if (strlen(name) <= 64 || strcmp(name + 64, views->suffix))
+		return 1;
+	char release[65] = {};
+	memcpy(release, name, 64);
+	if (!px_digest_valid(release, 64))
+		return 1;
+	if (kind != 1) {
+		views->status = px_fail(views->error, PUBLISHER_CONFLICT,
+			"Unsafe cached HOGG view");
+		return 0;
+	}
+	char key[160], stamp[180];
+	snprintf(key, sizeof(key), "hogg-cache/%s", name);
+	view_binding_name(views, release, false, stamp);
+	auto &status = views->status;
+	auto *error = views->error;
+	status = pl_fs_stat(views->fs, stamp, &kind, NULL, error);
+	bool pending = kind != 0;
+	if (status == PUBLISHER_OK && !pending) {
+		view_binding_name(views, release, true, stamp);
+		status = pl_fs_stat(views->fs, stamp, &kind, NULL, error);
+	}
+	if (status != PUBLISHER_OK || !kind)
+		return status == PUBLISHER_OK;
+	archive_observation file = {};
+	status = observe_archive(views->fs, stamp, &file, error);
+	if (status == PUBLISHER_OK && !observed_single_file(file))
+		status = px_fail(error, PUBLISHER_CONFLICT,
+			"Unsafe retained view binding");
+	bool bound = false;
+	if (status == PUBLISHER_OK)
+		status = bind_archive_view(views->fs, key, false, &bound,
+			error, views->epoch, stamp);
+	if (status == PUBLISHER_OK && bound) {
+		views->found = true;
+		if (pending)
+			status = strings_add(&views->bindings, release, error);
+	}
+	return status == PUBLISHER_OK;
+}
+
+static publisher_status check_view_sidecars(install_context *context,
+	const char *path, publisher_error *error)
+{
+	const char *suffixes[] = {".piggle-batch", ".piggle-prepared",
+		".piggle-redo"};
+	for (const char *suffix : suffixes) {
+		char name[1100];
+		snprintf(name, sizeof(name), "%s%s", path, suffix);
+		int kind = 0;
+		auto status = pl_fs_stat(context->install, name, &kind, NULL,
+			error);
+		if (status != PUBLISHER_OK)
+			return status;
+		if (kind || checkpoint_path_conflict(context, name))
+			return px_fail(error, PUBLISHER_CONFLICT,
+				"Pending or conflicting HOGG transaction");
+	}
+	return PUBLISHER_OK;
+}
+
+static publisher_status quarantine_view(install_context *context,
+	destination *dest, const char *marker, const archive_observation &file,
+	const archive_observation &archive, stale_views *views,
+	publisher_error *error)
+{
+	auto *fs = context->install;
+	const char *path = dest->path;
+	const auto *options = context->options;
+	char quarantine[100];
+	snprintf(quarantine, sizeof(quarantine), "hogg-cache/%s.piggle-views",
+		views->digest);
+	int kind = 0;
+	auto status = pl_fs_stat(views->fs, quarantine, &kind, NULL, error);
+	if (status != PUBLISHER_OK)
+		return status;
+	if (kind)
+		return px_fail(error, PUBLISHER_CONFLICT,
+			"HOGG marker quarantine already occupied");
+	status = pl_fs_validate(views->fs, error);
+	if (status != PUBLISHER_OK)
+		return status;
+
+	/* Invalidate only the bindings for this path and epoch. Move the
+	 * marker last so that a restart can finish any interrupted sweep.
+	 */
+	auto &bindings = views->bindings;
+	for (size_t i = 0; i <= bindings.count; ++i) {
+		archive_observation current = {};
+		status = observe_archive(fs, path, &current, error);
+		if (status == PUBLISHER_OK && !same_archive(&current, &archive))
+			return px_fail(error, PUBLISHER_CONFLICT,
+				"HOGG changed during recovery");
+		if (status == PUBLISHER_OK)
+			status = observe_archive(fs, marker, &current, error);
+		if (status == PUBLISHER_OK && !same_archive(&current, &file))
+			return px_fail(error, PUBLISHER_CONFLICT,
+				"HOGG marker changed during recovery");
+		if (status == PUBLISHER_OK)
+			status = check_view_sidecars(context, path, error);
+		if (status != PUBLISHER_OK)
+			return status;
+		if (i == bindings.count)
+			break;
+		char stamp[180], retired[180];
+		view_binding_name(views, bindings.items[i], false, stamp);
+		view_binding_name(views, bindings.items[i], true, retired);
+		status = pl_fs_move(views->fs, stamp, views->fs, retired,
+			error);
+		if (status != PUBLISHER_OK)
+			return status;
+	}
+	status = pl_fs_move(fs, marker, views->fs, quarantine, error);
+	if (status != PUBLISHER_OK)
+		return status;
+	dest->recovered_view = true;
+	px_log("warning", "recover_hogg_view", "stale_view_quarantined",
+		PUBLISHER_OK, path, "publisher", 0, 0, quarantine);
+	return px_progress(options->progress, options->state,
+		"recover-view", path, 1, 1, error);
+}
+
+static publisher_status recover_stale_view(install_context *context,
+	destination *dest, const archive_observation &saved,
+	const char *marker, const char *epoch, size_t length,
+	const archive_observation &file, publisher_error *error)
+{
+	const char *path = dest->path;
+	archive_observation archive = {};
+	auto status = observe_archive(context->install, path, &archive, error);
+	if (status == PUBLISHER_NOT_FOUND) {
+		/* No replacement to verify. Leave the marker alone and let
+		 * normal staging recreate the missing archive.
+		 */
+		px_clear(error);
+		return check_view_sidecars(context, path, error);
+	}
+	if (status != PUBLISHER_OK || epoch_matches(epoch, archive.identity))
+		return status;
+	if (context->transaction)
+		return px_fail(error, PUBLISHER_CONFLICT,
+			"Restore the pending update's HOGG before resuming");
+	if (!observed_single_file(archive) || !archive.writable ||
+	    !observed_single_file(file) ||
+	    (!epoch_matches(epoch, saved.identity) &&
+	     !same_archive(&saved, &archive)))
+		return px_fail(error, PUBLISHER_CONFLICT,
+			"Cannot establish HOGG and marker identities");
+	if (context->options->disable_view_recovery)
+		return px_fail(error, PUBLISHER_CONFLICT,
+			"Stale HOGG marker, retry without --no-view-recovery");
+	const auto *options = context->options;
+	status = check_view_sidecars(context, path, error);
+	if (status == PUBLISHER_OK)
+		status = px_progress(options->progress, options->state,
+			"recover-view", path, 0, 1, error);
+	if (status == PUBLISHER_OK)
+		status = pl_archive_check_replacement(context->install, path,
+			error);
+	if (status != PUBLISHER_OK)
+		return status;
+	stale_views views = {};
+	views.fs = context->private_fs;
+	views.epoch = epoch;
+	views.error = error;
+	char hash[65];
+	status = px_hash(path, strlen(path), hash, error);
+	if (status == PUBLISHER_OK)
+		status = px_hash(epoch, length, views.digest, error);
+	if (status == PUBLISHER_OK) {
+		snprintf(views.suffix, sizeof(views.suffix), "-%s.view", hash);
+		publisher_error listing = {};
+		status = pl_fs_list(views.fs, "hogg-cache", collect_stale_view,
+			&views, &listing);
+		if (views.status != PUBLISHER_OK)
+			status = views.status;
+		else if (status != PUBLISHER_OK && error)
+			*error = listing;
+	}
+	if (status == PUBLISHER_OK && !views.found)
+		status = px_fail(error, PUBLISHER_CONFLICT,
+			"No verified cache binding for the HOGG marker");
+	if (status == PUBLISHER_OK)
+		status = quarantine_view(context, dest, marker, file, archive,
+			&views, error);
+	for (size_t i = 0; i < views.bindings.count; ++i)
+		free(views.bindings.items[i]);
+	free(views.bindings.items);
+	return status;
+}
+
+/* Run once, under the installation lock, before starting any transaction.
+	* A successful quarantine falls through to ordinary edit planning.
+	*/
+static publisher_status preflight_view(install_context *context,
+	destination *dest, publisher_error *error)
+{
+	/* A committed replacement already verified on resume must finish
+	 * activation before attempting to retire any older view metadata.
+	 */
+	if (!dest->archive || dest->activated || context->saved.incomplete)
+		return PUBLISHER_OK;
+	const char *path = dest->path;
+	const auto *saved = inventory_destination(context, path);
+	if (!saved || !saved->is_archive)
+		return PUBLISHER_OK;
+	int kind = 0;
+	auto status = check_view_marker(context, path, &kind, error);
+	if (status == PUBLISHER_OK && !kind)
+		return PUBLISHER_OK;
+	char marker[1100];
+	snprintf(marker, sizeof(marker), "%s.piggle-views", path);
+	archive_observation file = {};
+	if (status == PUBLISHER_OK && kind == 1)
+		status = observe_archive(context->install, marker, &file,
+			error);
+	size_t length = 0;
+	char *epoch = NULL;
+	if (status == PUBLISHER_OK && file.size >= 96 && file.size <= 128)
+		status = pl_read_private(context->install, marker, 128, &epoch,
+			&length, NULL, error);
+	if (status == PUBLISHER_OK && (!epoch || length != file.size ||
+	    memcmp(epoch, "PGVEPO\1", 8))) {
+		if (context->share_channels)
+			status = px_fail(error, PUBLISHER_CONFLICT,
+				"Unrecognized HOGG view marker");
+	} else if (status == PUBLISHER_OK) {
+		status = recover_stale_view(context, dest, saved->file, marker,
+			epoch, length, file, error);
+	}
+	free(epoch);
+	if (status != PUBLISHER_OK && status != PUBLISHER_CANCELLED) {
+		px_error_context(error, "Check the archive and backup for",
+			path);
+		const char *reason = context->options->disable_view_recovery ?
+			"view_recovery_disabled" : "view_recovery_failed";
+		px_log("error", "recover_hogg_view", reason, status, path,
+			"publisher", 0, 0, marker);
+	}
+	return status;
+}
+
 static publisher_status prepare_retained_archive(install_context *context,
 	destination *dest, bool changed, publisher_error *error)
 {
 	const auto *options = context->options;
-	if (!dest->archive)
+	if (!dest->archive || dest->recovered_view)
 		return PUBLISHER_OK;
 	/* An unchanged, fully scanned archive can still serve its saved
 	 * views. Repair itself never activates a retained view. */
@@ -4259,7 +4575,7 @@ static publisher_status plan_archive_update(install_context *context,
 		}
 #ifdef PL_PIGGLE_RETENTION
 		if (context->share_channels && old.writable && old.links == 1 &&
-		    !dest->checkpoint.kind &&
+		    !dest->checkpoint.kind && !dest->recovered_view &&
 		    same_archive(&old, &dest->original)) {
 			status = try_retained_view(context, dest, error);
 			if (status != PUBLISHER_OK || dest->check_prepared_view)
@@ -4975,6 +5291,11 @@ static publisher_status stage_destinations(install_context *context,
 	for (size_t i = 0; status == PUBLISHER_OK && i < context->count; ++i)
 		status = preflight_destination(context,
 			&context->destinations[i], error);
+#ifdef PL_PIGGLE_RETENTION
+	for (size_t i = 0; status == PUBLISHER_OK && i < context->count; ++i)
+		status = preflight_view(context, &context->destinations[i],
+			error);
+#endif
 	/* A rejected destination must not pin this release for the next
 	 * channel. Preserve existing transactions throughout recovery. */
 	if (status == PUBLISHER_OK && !context->transaction)
@@ -5135,7 +5456,8 @@ static publisher_status stage_destinations(install_context *context,
 		}
 	}
 #endif
-	if (status == PUBLISHER_OK || status == PUBLISHER_CANCELLED) {
+	if (context->transaction &&
+	    (status == PUBLISHER_OK || status == PUBLISHER_CANCELLED)) {
 		publisher_status synced = checkpoint_staging(context, error);
 		if (synced != PUBLISHER_OK)
 			status = synced;

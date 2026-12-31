@@ -58,6 +58,22 @@ Feature: Install complete releases through the CLI launcher
     When I switch back to the first channel after disconnecting the servers
     Then the launcher installs the selected loose and archived bytes
 
+  @retained_hogg
+  Scenario: Switch channels after restoring an older HOGG from backup
+    Given I restored the first channel's HOGG over the second channel's HOGG
+    When I update the second channel
+    Then the HOGG contains the original and appended assets
+    When I switch to the first channel online
+    Then the launcher installs the selected loose and archived bytes
+    When I return to the second channel offline
+    Then the HOGG contains the original and appended assets
+
+  @retained_hogg
+  Scenario: Leave a restored HOGG untouched when recovery is disabled
+    Given I restored the first channel's HOGG over the second channel's HOGG
+    When I update the second channel with view recovery disabled
+    Then the launcher reports a conflict and preserves the restored HOGG
+
   Scenario: Install a named snapshot from a local launcher index
     When I install the indexed launcher snapshot from a local index
     Then the launcher installs the selected loose and archived bytes

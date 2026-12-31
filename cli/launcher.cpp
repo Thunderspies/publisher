@@ -101,6 +101,10 @@ static void usage(void)
 		"that layout.\n"
 		"  --offline               Use the last installed release of "
 		"an indexed channel.\n"
+#ifdef PL_PIGGLE_RETENTION
+		"  --no-view-recovery      Stop on a stale HOGG view marker "
+		"instead of quarantining it.\n"
+#endif
 		"  --jobs N                Download and staging workers, "
 		"1 to %d (default %d).\n"
 		"                          Use 1 for serial operation.\n"
@@ -461,6 +465,12 @@ static int parse(int argc, char **argv, launcher_options *options)
 			options->install.offline = true;
 			continue;
 		}
+#ifdef PL_PIGGLE_RETENTION
+		if (!literal && !strcmp(argument, "--no-view-recovery")) {
+			options->install.disable_view_recovery = true;
+			continue;
+		}
+#endif
 		if (!literal && valued_option(argument)) {
 			const char *item = value(&i, argc, argv);
 			if (!item || !*item)
@@ -565,6 +575,7 @@ static int parse(int argc, char **argv, launcher_options *options)
 		options->install.retain_channels = true;
 	if (command && !strcmp(command, "list")) {
 		if (!options->index_count ||
+		    options->install.disable_view_recovery ||
 		    options->selection || options->install.install ||
 		    options->install.release_root ||
 		    options->install.repository_count || options->install.jobs)
@@ -579,6 +590,7 @@ static int parse(int argc, char **argv, launcher_options *options)
 	options->discard = !strcmp(command, "discard-pending");
 	if (options->discard) {
 		if (!options->install.install || location ||
+		    options->install.disable_view_recovery ||
 		    options->index_count || options->selection ||
 		    options->install.repository_count ||
 		    options->install.release_root || options->install.jobs)
