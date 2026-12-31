@@ -219,7 +219,8 @@ protected:
 		auto stamp = std::chrono::steady_clock::now()
 				     .time_since_epoch()
 				     .count();
-		root = std::filesystem::temp_directory_path() /
+		auto temp = std::filesystem::temp_directory_path();
+		root = std::filesystem::canonical(temp) /
 			("publisher-gui-forms-" + std::to_string(stamp));
 		std::filesystem::create_directories(root);
 		workspace_path = (root / "workspace").generic_u8string();
