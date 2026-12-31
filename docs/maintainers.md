@@ -255,21 +255,88 @@ root. The GUI repository creation wizard and
 `publisher --workspace WORKSPACE repository create NAME` create managed packed
 stores inside the workspace. Version-1 unpacked stores remain supported.
 
-Captures in a managed store are staged under private `.publisher/staging/`.
-The inventory is updated when capture succeeds, while consumers can acquire
-only versions in the published `catalog.bin`. Review and pack staged versions:
+Captures in a managed store update the private inventory and stage content
+under `.publisher/staging/`. Consumers can acquire only versions in the
+published `catalog.bin`. The first pack forms a pinned base HOGG. Later packs
+write new objects to immutable patch HOGGs. The catalog maps each stored
+object to its byte range in a HOGG.
+
+### Pack frequent changes to one or two files
+
+Suppose you've already packed the base game and `releases-work/files` is the
+active managed repository. Each time you want to share a build, add the
+changed files and pack them together. This example updates just `Game.exe`.
 
 ```sh
+publisher add ../i24/Game.exe --repository releases-work/files
 publisher --workspace releases-work repository pack --dry-run
 publisher --workspace releases-work repository pack
 ```
 
-The first pack forms a pinned base layer; later batches add immutable patch
-layers. The catalog contains exact version descriptors and routes each stored
-object to its pack byte range. When publishing a release, ensure its referenced
-versions are available to consumers; staging is not public availability.
+Review the dry run before packing. Each `repository pack` includes **all
+pending versions** in that repository. Publisher reuses objects it already
+stores, so only new content needs a new HOGG.
 
-Inspect and retire an exact version using its complete fingerprint:
+- To store successive versions of the same file in separate patch HOGGs,
+  add and pack each build before adding the next.
+- To group several versions in one patch, add each build and pack once.
+- To keep only the final build, wait until it's ready before running `add`.
+
+After packing, select the exact `VERSION` printed by `add` and give each
+snapshot a new name. Earlier releases keep their selected versions.
+
+```sh
+publisher --workspace releases-work select game.exe VERSION --loose
+publisher --workspace releases-work commit test001
+```
+
+`--loose` controls where the launcher installs the executable. Its content
+stays packed in the repository. Deploy the packs and catalog before sharing
+the snapshot.
+
+### Consolidate small patches when you're done
+
+You decide when to consolidate. Start with the defaults and review which
+patches Publisher proposes to combine across the repository. The first
+command only previews the plan. Replace `REVISION` with the revision it
+prints to apply the reviewed plan.
+
+```sh
+publisher --workspace releases-work repository consolidate
+publisher --workspace releases-work repository consolidate \
+  --expected-revision REVISION --apply
+```
+
+Consolidation combines eligible patches into new HOGGs and updates the
+catalog. It preserves the pinned base and all versions in the catalog.
+Existing snapshots still work without republishing them. The launcher can
+request the selected version's byte range even when the same HOGG contains
+several versions of the file.
+
+In the GUI, use **Pack pending versions** and **Consolidate** on the
+**File repository** tab to review each operation before applying it.
+
+For more control, `--small-layer-bytes` limits the live content of each
+patch eligible for merging (default 64 MiB). `--target-layer-bytes` sets the
+target size of each merged HOGG (default 256 MiB). These options apply only
+to the current operation. Use the same values for preview and apply.
+
+Publisher retains superseded packs for readers of earlier catalogs. Preview
+which packs would expire before removing them.
+
+```sh
+publisher --workspace releases-work repository expire
+publisher --workspace releases-work repository expire --apply
+```
+
+Only apply expiry after all readers of prior catalogs can finish and the new
+catalog and its packs are fully deployed. Expiry is destructive; preserve
+backups and ensure no needed content is lost.
+
+### Retire or restore an exact version
+
+Retirement is a separate decision from consolidation. Use the complete
+fingerprint of the version you want to retire or restore.
 
 ```sh
 publisher --workspace releases-work repository retire VERSION
@@ -284,29 +351,7 @@ result reports staged restoration, pack the staged content to make it public.
 Do not retire a version needed by a release unless consumers have another
 source for it.
 
-Consolidation previews patch-layer rewriting; apply after reviewing the result.
-Use the revision reported by the preview with `--expected-revision` when
-applying a reviewed operation. For example:
-
-```sh
-publisher --workspace releases-work repository consolidate \
-  --small-layer-bytes 67108864 --target-layer-bytes 536870912
-publisher --workspace releases-work repository consolidate \
-  --small-layer-bytes 67108864 --target-layer-bytes 536870912 \
-  --expected-revision REVISION --apply
-```
-
-Substitute the printed revision. Consolidation leaves the pinned base and
-retains superseded packs for readers of earlier catalogs. Inspect expiry first:
-
-```sh
-publisher --workspace releases-work repository expire
-publisher --workspace releases-work repository expire --apply
-```
-
-Only apply expiry after all readers of prior catalogs can finish and the new
-catalog and its packs are fully deployed. Expiry is destructive; preserve
-backups and ensure no needed content is lost.
+### Export an unpacked repository
 
 A separate packed export can be made from an unpacked authoring repository
 with its private inventory, without changing its file identities:
