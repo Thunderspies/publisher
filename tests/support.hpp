@@ -89,7 +89,8 @@ struct TemporaryDirectory {
 		static std::atomic<unsigned> sequence{0};
 		auto stamp = std::chrono::steady_clock::now()
 			.time_since_epoch().count();
-		path = fs::temp_directory_path() /
+		/* Windows TEMP can contain a short name such as RUNNER~1. */
+		path = fs::canonical(fs::temp_directory_path()) /
 			("publisher-test-" + std::to_string(stamp) + "-" +
 				std::to_string(sequence++));
 		fs::create_directories(path);
