@@ -1,7 +1,7 @@
 #include "internal.h"
 #include "low_level.hpp"
 #include "pack_authoring.hpp"
-#include "packed_read.hpp"
+#include "authoring_store.hpp"
 #include "database.h"
 #include "util.h"
 #include <stdio.h>
@@ -250,26 +250,40 @@ static publisher_status query_strings(publisher_workspace *w, const char *query,
 	return status;
 }
 
+publisher_status px_workspace_read_version(publisher_workspace *workspace,
+	const char *name, const char *version, publisher_progress_fn progress,
+	void *state, publisher_version **out, publisher_error *error)
+{
+	auto *connections = workspace->repositories;
+	*out = NULL;
+	for (size_t i = 0; i < connections->count; ++i) {
+		px_authoring_store store = {};
+		auto status = px_store_read(&store,
+			connections->items[i].path,
+			name, version, progress, state, out, error);
+		px_store_clear(&store);
+		if (status != PUBLISHER_NOT_FOUND)
+			return status;
+	}
+	return px_fail(error, PUBLISHER_NOT_FOUND,
+		"Version unavailable in connected repositories");
+}
+
 static publisher_status known_version(publisher_workspace *w,
 	const char *name, const char *version, publisher_version **out,
-	publisher_error *error, pack_repository *pack)
+	publisher_error *error, px_authoring_store *pack)
 {
-	const char *roots[] = {w->files};
-	size_t count = w->files ? 1 : 0;
 	const char *hint = name && strlen(name) == 64 &&
 		!strncmp(name, version, 64) ? NULL : name;
-	publisher_status status = px_read_version_cached(roots, count, hint,
-		version, NULL, NULL, out, error, pack);
+	auto status = px_store_read(pack, w->files, hint, version, NULL, NULL,
+		out, error);
 	if (status != PUBLISHER_NOT_FOUND)
 		return status;
 	px_clear(error);
-	if (!pack->catalog)
+	if (!pack->local)
 		return PUBLISHER_OK;
-	bool managed = false;
-	status = px_pack_managed(w->files, &managed, error);
-	if (status != PUBLISHER_OK || !managed)
-		return status;
-	if (px_packed_is_retired(pack, version))
+	if (px_packed_is_retired(&pack->published, version) ||
+			px_packed_is_retired(&pack->temporary, version))
 		return px_fail(error, PUBLISHER_CONFLICT,
 			"Version is retired; restore it and pack any queued "
 			"restore before selecting it");
@@ -1222,7 +1236,7 @@ static publisher_status select_impl(publisher_workspace *w,
 	const char *input, const char *version,
 	const publisher_select_options *options, int own_transaction,
 	publisher_progress_fn progress, void *state, publisher_error *error,
-	pack_repository *pack);
+	px_authoring_store *pack);
 static publisher_status snapshot(publisher_workspace *w, const char *name,
 	publisher_release **out, publisher_buffer **bytes,
 	publisher_error *error);
@@ -1300,7 +1314,7 @@ static publisher_status replace_draft_impl(publisher_workspace *w,
 		publisher_repository_versions_data(versions);
 	size_t count = publisher_repository_versions_count(versions);
 	const char *last = NULL;
-	pack_repository pack = {};
+	px_authoring_store pack = {};
 	for (size_t i = 0; status == PUBLISHER_OK && i < count; ++i) {
 		const px_pack_entry *entry = px_pack_find(view,
 			items[i].version);
@@ -1313,7 +1327,7 @@ static publisher_status replace_draft_impl(publisher_workspace *w,
 		status = select_impl(w, items[i].name, items[i].version,
 			NULL, 0, progress, state, error, &pack);
 	}
-	px_packed_clear(&pack);
+	px_store_clear(&pack);
 	publisher_release *validated = NULL;
 	if (status == PUBLISHER_OK)
 		status = snapshot(w, "draft", &validated, NULL, error);
@@ -2011,7 +2025,7 @@ static publisher_status select_impl(publisher_workspace *w,
 	const char *input, const char *version,
 	const publisher_select_options *options, int own_transaction,
 	publisher_progress_fn progress, void *state, publisher_error *error,
-	pack_repository *pack)
+	px_authoring_store *pack)
 {
 	publisher_status status = PUBLISHER_OK;
 	publisher_select_options defaults = {};
@@ -2100,10 +2114,10 @@ publisher_status publisher_workspace_select(publisher_workspace *w,
 	publisher_status status = enter(w, error);
 	if (status != PUBLISHER_OK)
 		return status;
-	pack_repository pack = {};
+	px_authoring_store pack = {};
 	status = select_impl(w, input, version, options, 1, progress, state,
 		error, &pack);
-	px_packed_clear(&pack);
+	px_store_clear(&pack);
 	return leave(w, status);
 }
 
@@ -2500,11 +2514,11 @@ publisher_status px_workspace_select_into(publisher_workspace *w,
 		status = px_fail(error, PUBLISHER_CONFLICT,
 			"The HOGG destination changed; refresh the draft");
 	publisher_select_options options = {kind, name};
-	pack_repository pack = {};
+	px_authoring_store pack = {};
 	for (size_t i = 0; status == PUBLISHER_OK && i < count; ++i)
 		status = select_impl(w, files[i].name, files[i].version,
 			&options, 0, progress, state, error, &pack);
-	px_packed_clear(&pack);
+	px_store_clear(&pack);
 	if (transaction)
 		status = finish_transaction(w, status, NULL, error);
 	free(name);
@@ -3680,20 +3694,22 @@ publisher_status publisher_workspace_diff(publisher_workspace *w,
 static publisher_status verify_repository_copy(const char *root,
 	const publisher_release_entry *entry, int *present,
 	publisher_progress_fn progress, void *state, publisher_error *error,
-	pack_repository *pack)
+	px_authoring_store *pack)
 {
-	const char *repositories[] = {root};
 	publisher_version *version = NULL;
-	publisher_status status = px_read_version_cached(repositories, 1,
-		NULL, entry->version, progress, state, &version, error, pack);
+	bool local = false;
+	auto status = px_store_read(pack, root, NULL, entry->version, progress,
+		state, &version, error, &local);
 	if (status == PUBLISHER_NOT_FOUND) {
 		px_clear(error);
 		return PUBLISHER_OK;
 	}
 	if (status == PUBLISHER_OK) {
 		*present = 1;
-		status = px_verify_version_cached(repositories, 1, version,
-			progress, state, error, pack);
+		const char *path = local ? pack->local : root;
+		status = px_verify_version_cached(&path, 1, version,
+			progress, state, error,
+			local ? &pack->temporary : &pack->published);
 	}
 	publisher_version_free(&version);
 	if (status != PUBLISHER_OK)
@@ -3709,8 +3725,8 @@ static publisher_status verify_entries(publisher_workspace *w,
 	const publisher_release_info *info =
 		publisher_release_info_get(release);
 	size_t count = w->repositories->count;
-	pack_repository *packs = count ? (pack_repository *)calloc(count,
-		sizeof(*packs)) : NULL;
+	auto *packs = count ? (px_authoring_store *)calloc(count,
+		sizeof(px_authoring_store)) : NULL;
 	if (count && !packs)
 		return memory(error);
 	publisher_status status = PUBLISHER_OK;
@@ -3731,7 +3747,7 @@ static publisher_status verify_entries(publisher_workspace *w,
 				present ? ++*verified : ++*external, 0, error);
 	}
 	for (size_t i = 0; i < count; ++i)
-		px_packed_clear(packs + i);
+		px_store_clear(packs + i);
 	free(packs);
 	return status;
 }

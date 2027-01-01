@@ -33,7 +33,8 @@ enum flags {
 	MANIFEST = 32768, AS_NAME = 65536, DISPLAY_FILE = 131072,
 	CLEAR_DISPLAY = 262144, PACK_APPLY = 524288,
 	PACK_SMALL = 1048576, PACK_TARGET = 2097152,
-	EXPECTED_REVISION = 4194304, FORCE = 8388608, FALLBACK = 16777216
+	EXPECTED_REVISION = 4194304, FORCE = 8388608, FALLBACK = 16777216,
+	WIP = 33554432, OUTPUT = 67108864
 };
 
 struct options {
@@ -43,6 +44,7 @@ struct options {
 	const char **providers;
 	size_t fallback_count;
 	const char *manifest;
+	const char *output;
 	const char *display_file;
 	const char *expected_revision;
 	const char *name;
@@ -101,7 +103,7 @@ static void usage(FILE *stream)
 		"\n"
 		"Store explicit asset files:\n"
 		"  tree init TREE --repository FILE_ROOT\n"
-		"  add FILE... [--no-cache]  Store requested "
+		"  add FILE... [--no-cache] [--wip]  Store "
 		"files immediately\n"
 		"\n"
 		"Compose releases in a separate workspace:\n"
@@ -120,6 +122,10 @@ static void usage(FILE *stream)
 		"  repository create NAME\n"
 		"  repository rename OLD NEW | remove NAME\n"
 		"  repository pack [CONNECTION] [--dry-run]\n"
+		"  repository wip [CONNECTION]  List work in progress\n"
+		"  repository promote VERSION [CONNECTION]\n"
+		"  repository export-wip RELEASE [CONNECTION] --output DIR\n"
+		"      Deploy DIR at wip/BUILD/ under the repository root.\n"
 		"  repository retire VERSION [CONNECTION]\n"
 		"  repository retired [CONNECTION]\n"
 		"  repository restore VERSION [CONNECTION]\n"
@@ -138,6 +144,9 @@ static void usage(FILE *stream)
 		"to the current directory.\n"
 		"Only named regular files are processed; "
 		"add never selects a release.\n"
+		"Use --wip after packing a base. New WIP versions stay\n"
+		"private until exported or promoted. Re-adding the same\n"
+		"version preserves its status.\n"
 		"SQL caching is default; --no-cache "
 		"recomputes requested files.\n"
 		"Add: --cached-header auto|none|full|prefix|u32le|u32be\n"
@@ -225,8 +234,8 @@ static const char *value(int *index, int argc, char **argv)
 static int json_requested(int argc, char **argv)
 {
 	const char *valued[] = {"--workspace", "--tree", "--repository",
-		"--manifest", "--file", "--from", "--release", "--channel",
-		"--archive", "--fallback",
+		"--output", "--manifest", "--file", "--from", "--release",
+		"--channel", "--archive", "--fallback",
 		"--as", "--arg", "--progress", "--compression",
 		"--cached-header", "--header-prefix-size",
 		"--header-adjustment", "--small-layer-bytes",
@@ -288,6 +297,10 @@ static inline const char **option_target(const char *argument, options *o,
 	if (matches(argument, "--archive")) {
 		*flag = ARCHIVE;
 		return &o->selection.archive;
+	}
+	if (matches(argument, "--output")) {
+		*flag = OUTPUT;
+		return &o->output;
 	}
 	if (matches(argument, "--expected-revision")) {
 		*flag = EXPECTED_REVISION;
@@ -445,6 +458,10 @@ static inline int parse_argument(int *index, int argc, char **argv, options *o)
 	}
 	if (!strcmp(argument, "--no-args")) {
 		o->used |= NO_ARGS;
+		return 0;
+	}
+	if (!strcmp(argument, "--wip")) {
+		o->used |= WIP;
 		return 0;
 	}
 	if (!strcmp(argument, "--no-cache")) {
@@ -1215,7 +1232,7 @@ static inline publisher_status repository_add(options *o,
 		PUBLISHER_COMPRESSION_DEFAULT
 		? PUBLISHER_COMPRESSION_AUTO : o->compression;
 	if (status == PUBLISHER_OK)
-		status = publisher_capture_version(o->repository,
+		status = px_capture_file(o->used & WIP, o->repository,
 			o->positional[1],
 			(const char *)publisher_buffer_data(name),
 			o->used & RECIPE ? &o->recipe : nullptr,
@@ -1522,10 +1539,11 @@ static void print_connections(const options *o,
 		puts("]");
 }
 
-static void print_retired(const options *o,
+static void print_pack_inventory(const options *o,
 	const publisher_repository_versions *inventory,
 	const px_pack_view *view)
 {
+	bool wip = !strcmp(o->positional[1], "wip");
 	const publisher_repository_version *items =
 		publisher_repository_versions_data(inventory);
 	size_t count = publisher_repository_versions_count(inventory);
@@ -1534,9 +1552,18 @@ static void print_retired(const options *o,
 		fputc('[', stdout);
 	for (size_t i = 0; i < count; ++i) {
 		const auto *entry = px_pack_find(view, items[i].version);
-		if (!entry || (entry->status != PX_PACK_RETIRED &&
-			!entry->retired_unix_ms))
+		if (!entry || (wip ? !entry->wip :
+			(entry->status != PX_PACK_RETIRED &&
+			 !entry->retired_unix_ms)))
 			continue;
+		const char *state = entry->status == PX_PACK_AVAILABLE ?
+			"available" : entry->status == PX_PACK_PENDING ?
+			"pending" : "retired";
+		if (!o->json && wip) {
+			printf("%s\t%s\t%s\n", items[i].name,
+				items[i].version, state);
+			continue;
+		}
 		if (!o->json) {
 			printf("%s\t%s\t%" PRId64 "\n", items[i].name,
 				items[i].version, entry->retired_unix_ms);
@@ -1549,6 +1576,8 @@ static void print_retired(const options *o,
 		json_string(stdout, items[i].name);
 		fputs(",\"version\":", stdout);
 		json_string(stdout, entry->version);
+		if (wip)
+			printf(",\"status\":\"%s\"", state);
 		printf(",\"retired_unix_ms\":%" PRId64 "}",
 			entry->retired_unix_ms);
 	}
@@ -1604,6 +1633,8 @@ static int pack_request(const char *action, px_pack_action *out)
 {
 	if (!strcmp(action, "pack"))
 		*out = PX_PACK_SEAL;
+	else if (!strcmp(action, "promote"))
+		*out = PX_PACK_PROMOTE;
 	else if (!strcmp(action, "retire"))
 		*out = PX_PACK_RETIRE;
 	else if (!strcmp(action, "restore"))
@@ -1618,9 +1649,10 @@ static int pack_request(const char *action, px_pack_action *out)
 }
 
 static int configure_pack(options *o, publisher_workspace *workspace,
-	px_pack_action action, bool retired_listing)
+	px_pack_action action, bool listing)
 {
-	bool exact = action == PX_PACK_RETIRE || action == PX_PACK_RESTORE;
+	bool exact = action == PX_PACK_RETIRE || action == PX_PACK_RESTORE ||
+		action == PX_PACK_PROMOTE || o->output;
 	size_t name_index = exact ? 3 : 2;
 	const char *name = o->count > name_index ? o->positional[name_index]
 		: nullptr;
@@ -1641,7 +1673,15 @@ static int configure_pack(options *o, publisher_workspace *workspace,
 		status = px_fail(&error, PUBLISHER_NOT_FOUND,
 			name ? "Repository connection not found"
 			     : "Choose an active file repository");
-	if (status == PUBLISHER_OK && retired_listing) {
+	if (status == PUBLISHER_OK && o->output) {
+		interrupt_action previous = begin_operation();
+		status = px_export_wip(root, workspace->releases,
+			o->positional[2], o->output, progress, o, &error);
+		status = end_operation(previous, status, &error);
+		if (status == PUBLISHER_OK)
+			puts(o->json ? "{\"exported\":true}" :
+				"Exported WIP build");
+	} else if (status == PUBLISHER_OK && listing) {
 		publisher_repository_versions *inventory = nullptr;
 		px_pack_view *view = nullptr;
 		status = publisher_list_versions(root, &inventory, &error);
@@ -1649,7 +1689,7 @@ static int configure_pack(options *o, publisher_workspace *workspace,
 			status = px_pack_inventory(root, inventory, &view,
 				&error);
 		if (status == PUBLISHER_OK)
-			print_retired(o, inventory, view);
+			print_pack_inventory(o, inventory, view);
 		px_pack_view_free(&view);
 		publisher_repository_versions_free(&inventory);
 	} else if (status == PUBLISHER_OK) {
@@ -1678,10 +1718,11 @@ static int configure_connections(options *o, publisher_workspace *workspace)
 {
 	const char *action = o->positional[1];
 	px_pack_action pack_action = PX_PACK_SEAL;
-	bool retired_listing = !strcmp(action, "retired");
-	if (retired_listing || pack_request(action, &pack_action))
+	bool listing = !strcmp(action, "retired") ||
+		!strcmp(action, "wip");
+	if (o->output || listing || pack_request(action, &pack_action))
 		return configure_pack(o, workspace, pack_action,
-			retired_listing);
+			listing);
 	publisher_error error{};
 	publisher_status status;
 	if (!strcmp(action, "list")) {
@@ -1917,7 +1958,7 @@ static inline int validate_add(const options *o)
 {
 	if (o->repository) {
 		if (o->tree || o->workspace_explicit ||
-		    !allowed(o, REPOSITORY | AS_NAME | NO_CACHE |
+		    !allowed(o, REPOSITORY | AS_NAME | WIP | NO_CACHE |
 		    RECIPE | PREFIX | ADJUST | COMPRESSION, 2, 2))
 			return invalid(o,
 				"direct add requires one SOURCE "
@@ -1933,7 +1974,7 @@ static inline int validate_add(const options *o)
 		return invalid(o, "add uses an asset tree; "
 			"use --tree TREE, then select NAME VERSION "
 			"separately in the release workspace");
-	if (!allowed(o, NO_CACHE | RECIPE | PREFIX | ADJUST |
+	if (!allowed(o, WIP | NO_CACHE | RECIPE | PREFIX | ADJUST |
 	    COMPRESSION, 2, (size_t)-1))
 		return invalid(o, "add requires explicit FILE "
 			"arguments; initialize its tree repository "
@@ -1993,6 +2034,10 @@ static int validate_connections(const options *o)
 		return invalid(o, "repository requires an action");
 	const char *action = o->positional[1];
 	px_pack_action pack_action;
+	if (!strcmp(action, "export-wip"))
+		return allowed(o, OUTPUT, 3, 4) && o->output ? 0 :
+			invalid(o, "use repository export-wip RELEASE "
+				"[CONNECTION] --output DIR");
 	if (pack_request(action, &pack_action)) {
 		unsigned flags = EXPECTED_REVISION;
 		size_t minimum = 2;
@@ -2011,6 +2056,7 @@ static int validate_connections(const options *o)
 				!(o->used & PACK_APPLY))
 				return invalid(o, "apply the preview");
 			break;
+		case PX_PACK_PROMOTE:
 		case PX_PACK_RETIRE:
 		case PX_PACK_RESTORE:
 			minimum = 3;
@@ -2019,9 +2065,9 @@ static int validate_connections(const options *o)
 		return allowed(o, flags, minimum, minimum + 1) ? 0 :
 			invalid(o, "invalid repository maintenance arguments");
 	}
-	if (!strcmp(action, "retired"))
+	if (!strcmp(action, "wip") || !strcmp(action, "retired"))
 		return allowed(o, 0, 2, 3) ? 0 :
-			invalid(o, "use repository retired [CONNECTION]");
+			invalid(o, "expected an optional connection");
 	if (!allowed(o, 0, 2, 4))
 		return invalid(o, "invalid repository connection arguments");
 	if ((!strcmp(action, "list") && o->count == 2) ||
@@ -2147,7 +2193,8 @@ static int dispatch_tree(options *o)
 		publisher_ingestions *result = nullptr;
 		if (status == PUBLISHER_OK) {
 			interrupt_action previous = begin_operation();
-			status = publisher_tree_add(tree, requests, count,
+			status = px_tree_add(o->used & WIP, tree, requests,
+				count,
 				!!(o->used & NO_CACHE), progress, o, &result,
 				&error);
 			status = end_operation(previous, status, &error);

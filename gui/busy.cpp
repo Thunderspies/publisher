@@ -6,6 +6,7 @@ int gui_operation_cancellable(gui_command command)
 {
 	switch (command) {
 	case GUI_ADD:
+	case GUI_EXPORT_WIP:
 	case GUI_PACK_REPOSITORY:
 	case GUI_REPOSITORY_CREATE:
 	case GUI_SELECT:
@@ -37,6 +38,8 @@ static const char *processing_action(gui_command command)
 		return "Opening workspace";
 	case GUI_WORKSPACE_SELECT:
 		return "Preparing workspace";
+	case GUI_EXPORT_WIP:
+		return "Exporting WIP build";
 	case GUI_PACK_REPOSITORY:
 		return "Maintaining file repository";
 	case GUI_ADD:

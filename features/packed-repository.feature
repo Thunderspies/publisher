@@ -20,3 +20,13 @@ Feature: Maintain a layered file repository
     And I publish the captured version loose as "loose-layout"
     And I publish the captured version in a HOGG as "archive-layout"
     Then both layouts reference the same captured version
+
+  Scenario: Promote a tested patch without changing its exact version
+    Given I have captured a version in a new packed workspace repository
+    When I pack the pending versions
+    And I capture a work in progress revision of the same file
+    And I pack the pending versions
+    And I publish the captured version loose as "testing"
+    Then consumers cannot read that exact version from the repository
+    When I promote the tested revision
+    Then consumers can verify the exact captured version

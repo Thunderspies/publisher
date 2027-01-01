@@ -244,11 +244,11 @@ static const char *pack_status_text(const gui_row *row)
 		return "Retired — pending restore";
 	switch (row->pack_status) {
 	case PX_PACK_PENDING:
-		return "Pending pack";
+		return row->wip ? "WIP - pending pack" : "Pending pack";
 	case PX_PACK_RETIRED:
-		return "Retired";
+		return row->wip ? "WIP - retired" : "Retired";
 	default:
-		return "Available";
+		return row->wip ? "WIP - available" : "Available";
 	}
 }
 
@@ -263,6 +263,7 @@ static void repository_row_status(gui_app *app, gui_row *row)
 {
 	const px_pack_entry *entry = px_pack_find(app->snapshot->pack_view,
 		row->version);
+	row->wip = entry && entry->wip;
 	row->pack_status = entry ? entry->status : PX_PACK_AVAILABLE;
 	row->restore_pending = entry && entry->status == PX_PACK_PENDING &&
 		entry->retired_unix_ms > 0;
@@ -276,13 +277,26 @@ static bool picker_eligible(gui_app *app,
 	return !entry || entry->status == PX_PACK_AVAILABLE;
 }
 
+static bool visible_version(gui_app *app, bool choosing, bool wip,
+	const publisher_repository_version *item)
+{
+	if (choosing)
+		return picker_eligible(app, item);
+	const auto *entry = px_pack_find(app->snapshot->pack_view,
+		item->version);
+	return !wip || (entry && entry->wip);
+}
+
 static void repository_rows(gui_app *app, gui_table *table,
 	gui_keys *expanded)
 {
 	const publisher_repository_versions *inventory =
 		app->snapshot->inventory;
 	size_t count = publisher_repository_versions_count(inventory);
-	if (!need_rows(table, inventory, count, 0))
+	bool choosing = table == &app->picker_table;
+	bool wip = !choosing && app->wip_only && app->snapshot->pack_view &&
+		app->snapshot->pack_view->packed;
+	if (!need_rows(table, inventory, count, wip))
 		return;
 	const publisher_repository_version *items =
 		publisher_repository_versions_data(inventory);
@@ -290,10 +304,9 @@ static void repository_rows(gui_app *app, gui_table *table,
 		size_t end = i + 1;
 		while (end < count && !strcmp(items[i].name, items[end].name))
 			end++;
-		bool choosing = table == &app->picker_table;
 		size_t first = i;
-		while (first < end && choosing &&
-			!picker_eligible(app, items + first))
+		while (first < end && !visible_version(app, choosing, wip,
+				items + first))
 			first++;
 		if (first == end) {
 			i = end;
@@ -303,7 +316,7 @@ static void repository_rows(gui_app *app, gui_table *table,
 			table->filter);
 		int version_match = 0;
 		for (size_t j = i; !version_match && j < end; ++j)
-			if (!choosing || picker_eligible(app, items + j))
+			if (visible_version(app, choosing, wip, items + j))
 				version_match = gui_filter_matches(
 					items[j].version, table->filter);
 		if (!name_match && !version_match) {
@@ -321,8 +334,8 @@ static void repository_rows(gui_app *app, gui_table *table,
 		if (gui_keys_contains(expanded, items[i].name) ||
 			(*table->filter && version_match)) {
 			for (size_t j = i; j < end; ++j) {
-				if (choosing &&
-					!picker_eligible(app, items + j))
+				if (!visible_version(app, choosing, wip,
+						items + j))
 					continue;
 				if (!name_match && !gui_filter_matches(
 					items[j].version, table->filter))
@@ -1164,6 +1177,11 @@ static void repository_details(gui_app *app, const gui_row *row)
 				NK_TEXT_LEFT, retired_color);
 		else
 			label(app, pack_status_text(row));
+		if (!row->group && row->wip &&
+			row->pack_status == PX_PACK_AVAILABLE &&
+			action_row(app, GUI_ICON_CHECK, "Promote version...",
+				GUI_ACTION_PRIMARY, !app->busy))
+			open_pack_review(app, PX_PACK_PROMOTE, row->version);
 		if (!row->group && row->pack_status == PX_PACK_AVAILABLE &&
 			action_row(app, GUI_ICON_REMOVE_FILE,
 				"Retire version...", GUI_ACTION_DANGER,
@@ -1650,8 +1668,8 @@ void draw_files(gui_app *app, float height)
 		app->snapshot->pack_view->packed;
 	if (packed) {
 		const char *maintenance[] = {"Pack pending versions",
-			"Consolidate"};
-		gui_toolbar_row(app, maintenance, 2);
+			"Consolidate", "WIP only"};
+		gui_toolbar_row(app, maintenance, 3);
 		if (gui_toolbar_button(app, GUI_ICON_BASKET, maintenance[0],
 			GUI_ACTION_NORMAL, !app->busy &&
 				app->snapshot->pending_pack_count > 0,
@@ -1660,6 +1678,7 @@ void draw_files(gui_app *app, float height)
 		if (gui_toolbar_button(app, GUI_ICON_SETTINGS, maintenance[1],
 			GUI_ACTION_NORMAL, !app->busy))
 			open_pack_review(app, PX_PACK_CONSOLIDATE);
+		gui_checkbox(app, maintenance[2], &app->wip_only);
 	}
 	float scale = app->render.scale;
 	float width = nk_window_get_content_region_size(ctx).x;
@@ -2572,6 +2591,27 @@ void draw_releases(gui_app *app, float height)
 	if (gui_toolbar_button(app, GUI_ICON_REFRESH, actions[5],
 		GUI_ACTION_QUIET, !app->busy))
 		command(app, GUI_REFRESH);
+	if (app->snapshot->pack_view && app->snapshot->pack_view->packed) {
+		const char *export_action[] = {"Export WIP build..."};
+		gui_toolbar_row(app, export_action, 1);
+		if (gui_toolbar_button(app, GUI_ICON_FOLDER, export_action[0],
+				GUI_ACTION_NORMAL,
+				!app->busy && release_selected,
+				"Select a published release first.")) {
+			SDL_strlcpy(app->edit_release_name,
+				app->releases_table.focus,
+				sizeof(app->edit_release_name));
+			int n = SDL_snprintf(app->export_path,
+				sizeof(app->export_path), "%s/wip/%s",
+				app->snapshot->repository,
+				app->edit_release_name);
+			if (n < 0 || (size_t)n >= sizeof(app->export_path))
+				app->export_path[0] = 0;
+			app->pack_error = {};
+			open_modal(app, MODAL_EXPORT_WIP);
+		}
+		height -= unit;
+	}
 	float panes = release_navigation_height(app, height - unit);
 	nk_layout_row_dynamic(ctx, panes, 2);
 	if (nk_group_begin(ctx, "published-releases", NK_WINDOW_BORDER)) {
@@ -2619,6 +2659,8 @@ void draw_releases(gui_app *app, float height)
 static const char *operation_name(gui_command command)
 {
 	switch (command) {
+	case GUI_EXPORT_WIP:
+		return "Export WIP build";
 	case GUI_PACK_REPOSITORY:
 		return "File repository maintenance";
 	case GUI_ADD:

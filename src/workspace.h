@@ -21,6 +21,9 @@ publisher_status px_workspace_init_packed(const char *path,
 	*/
 publisher_status px_workspace_has_draft(publisher_workspace *workspace,
 	int *out, publisher_error *error);
+publisher_status px_workspace_read_version(publisher_workspace *workspace,
+	const char *name, const char *version, publisher_progress_fn progress,
+	void *state, publisher_version **out, publisher_error *error);
 /* Copy loaded connections without reloading settings or performing I/O.
 	* The owned snapshot uses the public connection accessors and free.
 	* out is required and clears on failure; serialize workspace operations.

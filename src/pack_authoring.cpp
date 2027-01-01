@@ -1,5 +1,5 @@
 #include "pack_authoring.hpp"
-#include "packed_read.hpp"
+#include "authoring_store.hpp"
 #include "util.h"
 
 #include <mbedtls/sha256.h>
@@ -20,6 +20,8 @@
 #endif
 
 struct pack_options {
+	const char *input;
+	struct pack_catalog *source;
 	const char *repository;
 	const char *output;
 	const char *drop_list;
@@ -47,6 +49,7 @@ struct object_record {
 	size_t order;
 	size_t pack_order;
 	int live;
+	bool imported;
 };
 
 struct version_record {
@@ -641,7 +644,9 @@ static publisher_status stage_object(pg_archive_builder *builder,
 {
 	char relative[sizeof("objects/") + 64];
 	snprintf(relative, sizeof(relative), "objects/%s", record->id);
-	char *path = options->compact ? pack_path(options->output, record->pack)
+	const char *input_root = options->input ? options->input :
+		options->output;
+	char *path = options->compact ? pack_path(input_root, record->pack)
 		: px_join(options->repository, relative);
 	if (!path)
 		return memory_error(error);
@@ -652,7 +657,8 @@ static publisher_status stage_object(pg_archive_builder *builder,
 		&size, error);
 	free(path);
 	const pack_record *pack = options->compact ?
-		find_pack(catalog, record->pack) : NULL;
+		find_pack(options->source ? options->source : catalog,
+			record->pack) : NULL;
 	if (status == PUBLISHER_OK && (options->compact ?
 		!pack || size != pack->size : size != record->size))
 		status = px_fail(error, PUBLISHER_INTEGRITY,
@@ -1261,7 +1267,8 @@ publisher_status px_pack_init(const char *root, publisher_error *error)
 	return status;
 }
 
-publisher_status px_pack_capture_open(const char *root, char **staging,
+publisher_status px_pack_capture_open(const char *root, bool wip,
+	char **staging,
 	px_pack_capture **guard, publisher_error *error)
 {
 	*staging = NULL;
@@ -1270,6 +1277,12 @@ publisher_status px_pack_capture_open(const char *root, char **staging,
 	publisher_status status = px_pack_managed(root, &managed, error);
 	if (status != PUBLISHER_OK)
 		return status;
+	if (wip && !managed) {
+		px_log("error", "capture_wip", "unmanaged_repository",
+			PUBLISHER_INVALID, root);
+		return px_fail(error, PUBLISHER_INVALID,
+			"WIP requires a managed packed repository");
+	}
 	if (!managed) {
 		char *catalog = px_join(root, px_catalog_path);
 		status = catalog ? px_inspect(catalog, 0, error) :
@@ -1297,6 +1310,33 @@ publisher_status px_pack_capture_open(const char *root, char **staging,
 		}
 		*guard = writer;
 	}
+	if (wip) {
+		/* The pack count is in the fixed header for both layouts. */
+		char *catalog = px_join(root, px_catalog_path);
+		FILE *file = NULL;
+		char observation[256];
+		uint64_t size = 0;
+		unsigned char header[12];
+		status = catalog ? px_open_source(catalog, &file, observation,
+			&size, error) : memory_error(error);
+		free(catalog);
+		if (status == PUBLISHER_OK &&
+			fread(header, 1, sizeof(header), file) !=
+				sizeof(header))
+			status = catalog_error(error);
+		if (file)
+			fclose(file);
+		if (status == PUBLISHER_OK && !little_endian(header + 8, 4))
+			status = px_fail(error, PUBLISHER_CONFLICT,
+				"Pack the base before capturing WIP versions");
+		if (status != PUBLISHER_OK) {
+			px_log("error", "capture_wip", "base_unavailable",
+				status, root);
+			px_pack_capture_close(guard);
+			free(path);
+			return status;
+		}
+	}
 	*staging = path;
 	return PUBLISHER_OK;
 }
@@ -1308,6 +1348,43 @@ void px_pack_capture_close(px_pack_capture **guard)
 	unlock_repository(&(*guard)->lock);
 	free(*guard);
 	*guard = NULL;
+}
+
+void px_store_clear(px_authoring_store *store)
+{
+	px_packed_clear(&store->published);
+	px_packed_clear(&store->temporary);
+	free(store->local);
+}
+
+publisher_status px_store_read(px_authoring_store *store, const char *root,
+	const char *name, const char *version, publisher_progress_fn progress,
+	void *state, publisher_version **out, publisher_error *error,
+	bool *temporary)
+{
+	auto status = px_read_version_cached(&root, root ? 1 : 0, name,
+		version, progress, state, out, error, &store->published);
+	if (status != PUBLISHER_NOT_FOUND || !store->published.catalog)
+		return status;
+	if (!store->checked) {
+		bool managed = false;
+		status = px_pack_managed(root, &managed, error);
+		if (status != PUBLISHER_OK)
+			return status;
+		if (managed) {
+			store->local = px_join(root, px_wip_path);
+			if (!store->local)
+				return memory_error(error);
+		}
+		store->checked = true;
+	}
+	if (!store->local || px_packed_is_retired(&store->published, version))
+		return PUBLISHER_NOT_FOUND;
+	if (temporary)
+		*temporary = true;
+	const char *path = store->local;
+	return px_read_version_cached(&path, 1, name, version, progress, state,
+		out, error, &store->temporary);
 }
 
 publisher_status px_pack_read_history(const char *root, const char *version,
@@ -1432,6 +1509,12 @@ publisher_status px_pack_inventory(const char *root,
 	publisher_status status = px_pack_managed(root, &view->packed, error);
 	if (status == PUBLISHER_OK && view->packed)
 		status = read_catalog(&catalog, root, true, error);
+	view->has_base = catalog.pack_count > 0;
+	pack_catalog temporary = {};
+	char *path = px_join(root, px_wip_path);
+	if (status == PUBLISHER_OK && view->packed)
+		status = path ? read_catalog(&temporary, path, false, error)
+			: memory_error(error);
 	const publisher_repository_version *items =
 		publisher_repository_versions_data(inventory);
 	view->count = publisher_repository_versions_count(inventory);
@@ -1447,18 +1530,27 @@ publisher_status px_pack_inventory(const char *root,
 		if (!view->packed || find_version(&catalog, entry->version,
 				catalog.version_count))
 			continue;
+		entry->wip = inventory->wip[i] &&
+			!is_retired(&catalog, entry->version);
+		if (entry->wip && find_version(&temporary, entry->version,
+				temporary.version_count))
+			continue;
 		entry->status = PX_PACK_PENDING;
-		if (is_retired(&catalog, entry->version)) {
+		if (is_retired(entry->wip ? &temporary : &catalog,
+				entry->version)) {
+			const char *store = entry->wip ? path : root;
 			bool queued = false;
-			status = retirement_time(root, entry->version,
+			status = retirement_time(store, entry->version,
 				&entry->retired_unix_ms, error);
 			if (status == PUBLISHER_OK)
-				status = queued_restore(root, entry->version,
+				status = queued_restore(store, entry->version,
 					&queued, error);
 			if (!queued)
 				entry->status = PX_PACK_RETIRED;
 		}
 	}
+	free(path);
+	clear_catalog(&temporary);
 	clear_catalog(&catalog);
 	if (status == PUBLISHER_OK) {
 		if (view->count > 1)
@@ -1511,11 +1603,10 @@ static void remove_retired_record(pack_catalog *catalog, const char *version)
 }
 
 static publisher_status load_pending(pack_catalog *catalog, const char *root,
-	const char *staging, px_pack_result *out, publisher_error *error)
+	const char *staging, const publisher_repository_versions *inventory,
+	pack_catalog *permanent, px_pack_result *out, publisher_error *error)
 {
-	publisher_repository_versions *inventory = NULL;
-	publisher_status status = publisher_list_versions(staging, &inventory,
-		error);
+	publisher_status status = PUBLISHER_OK;
 	const publisher_repository_version *items =
 		publisher_repository_versions_data(inventory);
 	size_t count = publisher_repository_versions_count(inventory);
@@ -1523,6 +1614,14 @@ static publisher_status load_pending(pack_catalog *catalog, const char *root,
 	size_t old_objects = catalog->object_count;
 	for (size_t i = 0; status == PUBLISHER_OK && i < count; ++i) {
 		const char *version = items[i].version;
+		if (permanent && (!inventory->wip[i] ||
+				find_version(permanent, version,
+					permanent->version_count) ||
+				is_retired(permanent, version)))
+			continue;
+		if (!permanent && inventory->wip[i] &&
+				!is_retired(catalog, version))
+			continue;
 		if (find_version(catalog, version, old_versions))
 			continue;
 		if (is_retired(catalog, version)) {
@@ -1563,15 +1662,15 @@ static publisher_status load_pending(pack_catalog *catalog, const char *root,
 		publisher_buffer_free(&canonical);
 		publisher_version_free(&file);
 	}
-	publisher_repository_versions_free(&inventory);
-	out->versions_added = catalog->version_count - old_versions;
+	out->versions_added += catalog->version_count - old_versions;
 	return status == PUBLISHER_OK ? deduplicate_objects(catalog, error)
 		: status;
 }
 
 static publisher_status preview_revision(const char *root,
 	const pack_catalog *catalog, const px_pack_request *request,
-	px_pack_result *out, publisher_error *error)
+	px_pack_result *out, publisher_error *error,
+	const pack_catalog *wip = NULL)
 {
 	mbedtls_sha256_context hash;
 	mbedtls_sha256_init(&hash);
@@ -1581,6 +1680,10 @@ static publisher_status preview_revision(const char *root,
 		mbedtls_sha256_update(&hash,
 			(const unsigned char *)catalog->digest,
 			strlen(catalog->digest) + 1);
+	if (wip)
+		failed = failed || mbedtls_sha256_update(&hash,
+			(const unsigned char *)wip->digest,
+			strlen(wip->digest) + 1);
 	char parameters[64];
 	snprintf(parameters, sizeof(parameters), "%d/%" PRIu64 "/%" PRIu64,
 		(int)request->action, request->small_bytes,
@@ -1904,8 +2007,9 @@ static publisher_status restore_managed(pack_catalog *catalog,
 			"Version is absent from retirement history");
 	}
 	publisher_version *file = NULL;
-	publisher_status status = px_pack_read_history(root, request->version,
-		&file, options->progress, options->state, error);
+	publisher_status status = publisher_read_version(&staging, 1, NULL,
+		request->version, options->progress, options->state, &file,
+		error);
 	const publisher_file_info *info = publisher_version_info(file);
 	if (status != PUBLISHER_OK)
 		return status;
@@ -2248,18 +2352,12 @@ static publisher_status reuse_dormant_object(pack_catalog *catalog,
 	return status;
 }
 
-static publisher_status seal_managed(pack_catalog *catalog, const char *root,
-	const char *staging, const pack_options *options,
-	const px_pack_request *request, px_pack_result *out,
-	publisher_error *error)
+static publisher_status seal_layer(pack_catalog *catalog, const char *root,
+	const pack_options *options, const px_pack_request *request,
+	px_pack_result *out, publisher_error *error)
 {
 	bool has_retired = catalog->retired_count != 0;
-	publisher_status status = load_pending(catalog, root, staging, out,
-		error);
-	if (status == PUBLISHER_OK)
-		status = preview_revision(root, catalog, request, out, error);
-	if (status == PUBLISHER_OK)
-		status = mark_retained(catalog, error);
+	publisher_status status = mark_retained(catalog, error);
 	if (status != PUBLISHER_OK || !out->versions_added)
 		return status;
 	object_record **items = (object_record **)malloc(
@@ -2288,19 +2386,71 @@ static publisher_status seal_managed(pack_catalog *catalog, const char *root,
 		out->payload_bytes += item->size;
 		items[count++] = item;
 	}
-	if (count) {
-		out->layers_written = 1;
-		out->pack_bytes = hogg_overhead + out->payload_bytes +
-			count * 128;
+	if (status == PUBLISHER_OK && count) {
+		++out->layers_written;
 		if (request->apply) {
+			char *path = px_join(root, "packs");
+			status = path ? px_mkdirs(path, error)
+				: memory_error(error);
+			free(path);
+		}
+		if (status == PUBLISHER_OK && request->apply) {
 			pack_summary summary = {};
 			qsort(items, count, sizeof(*items), compare_order);
 			status = build_pack(catalog, options, items, count,
 				catalog->pack_count == 0, &summary, error);
-			out->pack_bytes = summary.written;
+			out->pack_bytes += summary.written;
+		} else if (!request->apply) {
+			out->pack_bytes += hogg_overhead + count * 128;
+			for (size_t i = 0; i < count; ++i)
+				out->pack_bytes += items[i]->size;
 		}
 	}
 	free(items);
+	return status;
+}
+
+/* Both layers share the inventory, writer lock and reviewed revision. */
+static publisher_status seal_managed(pack_catalog *catalog, const char *root,
+	pack_catalog *wip, const char *private_root, const char *staging,
+	const pack_options *options, const px_pack_request *request,
+	px_pack_result *out, publisher_error *error)
+{
+	publisher_repository_versions *inventory = NULL;
+	publisher_status status = publisher_list_versions(staging, &inventory,
+		error);
+	if (status == PUBLISHER_OK)
+		status = load_pending(wip, private_root, staging, inventory,
+			catalog, out, error);
+	size_t temporary = out->versions_added;
+	if (status == PUBLISHER_OK && temporary && !catalog->pack_count)
+		status = px_fail(error, PUBLISHER_CONFLICT,
+			"Pack the permanent base before adding WIP versions");
+	if (status == PUBLISHER_OK)
+		status = load_pending(catalog, root, staging, inventory,
+			NULL, out, error);
+	publisher_repository_versions_free(&inventory);
+	if (status == PUBLISHER_OK)
+		status = preview_revision(root, catalog, request, out, error,
+			wip);
+	pack_options local = *options;
+	local.output = private_root;
+	if (status == PUBLISHER_OK && temporary)
+		status = seal_layer(wip, private_root, &local, request,
+			out, error);
+	if (status == PUBLISHER_OK && out->versions_added > temporary)
+		status = seal_layer(catalog, root, options, request, out,
+			error);
+	if (status != PUBLISHER_OK || !request->apply)
+		return status;
+	if (temporary)
+		status = write_catalog(wip, private_root, error, true);
+	if (status == PUBLISHER_OK && out->versions_added > temporary)
+		status = write_catalog(catalog, root, error, true);
+	if (status == PUBLISHER_OK && (wip->existing || temporary))
+		status = cleanup_seal(private_root, staging, wip, out, error);
+	if (status == PUBLISHER_OK)
+		status = cleanup_seal(root, staging, catalog, out, error);
 	return status;
 }
 
@@ -2331,6 +2481,229 @@ static publisher_status expire_managed(pack_catalog *catalog, const char *root,
 	return status;
 }
 
+/* Repack only selected objects. Their old offsets belong to the private
+ * catalog, even when the result is written to the permanent repository. */
+static publisher_status copy_selected(pack_catalog *target, pack_catalog *wip,
+	const char *private_root, const pack_options *options,
+	px_pack_result *out, publisher_error *error)
+{
+	auto **items = (object_record **)calloc(target->object_count,
+		sizeof(object_record *));
+	if (target->object_count && !items)
+		return memory_error(error);
+	size_t count = 0;
+	for (size_t i = 0; i < target->object_count; ++i) {
+		auto *item = target->objects + i;
+		if (!item->live || (wip != target && !item->imported))
+			continue;
+		items[count++] = item;
+		out->payload_bytes += item->size;
+	}
+	publisher_status status = PUBLISHER_OK;
+	if (count) {
+		out->layers_written = 1;
+		out->pack_bytes = hogg_overhead + out->payload_bytes +
+			count * 128;
+	}
+	if (count && options->apply) {
+		pack_options copy = *options;
+		copy.compact = true;
+		copy.input = private_root;
+		copy.source = wip;
+		pack_summary summary = {};
+		qsort(items, count, sizeof(*items), compare_order);
+		status = build_pack(target, &copy, items, count, false,
+			&summary, error);
+		out->pack_bytes = summary.written;
+	}
+	free(items);
+	return status;
+}
+
+static publisher_status promote(pack_catalog *catalog, pack_catalog *wip,
+	const char *private_root, const pack_options *options,
+	const px_pack_request *request, px_pack_result *out,
+	publisher_error *error)
+{
+	const char *id = request->version;
+	if (find_version(catalog, id, catalog->version_count))
+		return PUBLISHER_OK;
+	auto *row = find_version(wip, id, wip->version_count);
+	if (!row || is_retired(catalog, id))
+		return px_fail(error, PUBLISHER_NOT_FOUND,
+			"Choose a packed, available WIP version to promote");
+	publisher_version *file = NULL;
+	auto status = publisher_version_decode(row->json, row->size, id,
+		&file, error);
+	if (status != PUBLISHER_OK)
+		return status;
+	const auto *info = publisher_version_info(file);
+	const char *digests[] = {info->sha256, info->header_sha256};
+	size_t old = catalog->object_count;
+	for (const char *digest : digests) {
+		if (!digest || find_object(catalog, digest, old))
+			continue;
+		auto *obj = find_object(wip, digest, wip->object_count);
+		if (!obj) {
+			status = catalog_error(error);
+			break;
+		}
+		status = add_object(catalog, digest, obj->pack, obj->offset,
+			obj->size, error);
+		if (status != PUBLISHER_OK)
+			break;
+		catalog->objects[catalog->object_count - 1].imported = true;
+	}
+	publisher_version_free(&file);
+	if (status == PUBLISHER_OK)
+		status = deduplicate_objects(catalog, error);
+	if (status == PUBLISHER_OK)
+		status = add_version(catalog, id, row->json, row->size, NULL,
+			error);
+	if (status == PUBLISHER_OK)
+		status = mark_retained(catalog, error);
+	if (status == PUBLISHER_OK)
+		status = copy_selected(catalog, wip, private_root, options,
+			out, error);
+	if (status == PUBLISHER_OK)
+		out->versions_added = 1;
+	return status;
+}
+
+static publisher_status select_temporary(pack_catalog *catalog,
+	pack_catalog *wip, const publisher_release_info *info,
+	publisher_error *error)
+{
+	for (size_t i = 0; i < wip->version_count; ++i)
+		wip->versions[i].retired = 1;
+	for (size_t i = 0; i < info->entry_count; ++i) {
+		const char *id = info->entries[i].version;
+		if (find_version(catalog, id, catalog->version_count))
+			continue;
+		auto *row = find_version(wip, id, wip->version_count);
+		if (!row || is_retired(catalog, id))
+			return px_fail(error, PUBLISHER_NOT_FOUND,
+				"Pack or restore all snapshot dependencies "
+				"in this repository before exporting");
+		row->retired = 0;
+	}
+	wip->retired_count = 0;
+	auto status = mark_retained(wip, error);
+	for (size_t i = 0; status == PUBLISHER_OK && i < wip->object_count;
+			++i) {
+		auto *object = wip->objects + i;
+		if (!object->live)
+			continue;
+		const auto *shared = find_object(catalog, object->id,
+			catalog->object_count);
+		if (shared && shared->size != object->size)
+			return catalog_error(error);
+		/* The second provider supplies permanent objects. */
+		if (shared)
+			object->live = 0;
+	}
+	return status;
+}
+
+static publisher_status write_build(const char *output,
+	const publisher_release *release, publisher_error *error)
+{
+	publisher_buffer *snapshot = NULL;
+	auto status = px_snapshot_encode(release, &snapshot, error);
+	char *path = px_join(output, "snapshot.bin");
+	if (status == PUBLISHER_OK)
+		status = path ? px_write(path, publisher_buffer_data(snapshot),
+			publisher_buffer_size(snapshot), 0, NULL, NULL, error)
+			: memory_error(error);
+	free(path);
+	publisher_buffer_free(&snapshot);
+	if (status != PUBLISHER_OK)
+		return status;
+	char index[256];
+	int size = snprintf(index, sizeof(index),
+		"{\"schema\":\"publisher.launcher-index/2\","
+		"\"file_repositories\":[\"./\",\"../../\"],"
+		"\"snapshots\":{\"%s\":\"snapshot.bin\"}}\n",
+		publisher_release_info_get(release)->name);
+	if (size < 0 || (size_t)size >= sizeof(index))
+		return px_fail(error, PUBLISHER_INVALID,
+			"Invalid WIP snapshot name");
+	path = px_join(output, "index.json");
+	status = path ? px_write(path, index, size, 0, NULL, NULL, error)
+		: memory_error(error);
+	free(path);
+	return status;
+}
+
+publisher_status px_export_wip(const char *root, const char *releases,
+	const char *name, const char *output, publisher_progress_fn progress,
+	void *state, publisher_error *error)
+{
+	bool managed = false;
+	auto status = px_pack_managed(root, &managed, error);
+	if (status != PUBLISHER_OK)
+		return status;
+	if (!managed || !output || !*output || strstr(output, "://"))
+		return px_fail(error, PUBLISHER_INVALID,
+			"Choose a managed repository and new output directory");
+	pack_lock lock = {};
+	status = lock_pack_root(root, &lock, error);
+	if (status != PUBLISHER_OK)
+		return status;
+	publisher_release *release = NULL;
+	status = publisher_read_release(releases, name, progress, state,
+		&release, error);
+	pack_catalog catalog = {}, wip = {};
+	char *path = px_join(root, px_wip_path);
+	if (status == PUBLISHER_OK)
+		status = read_catalog(&catalog, root, true, error);
+	if (status == PUBLISHER_OK)
+		status = path ? read_catalog(&wip, path, false, error)
+			: memory_error(error);
+	if (status == PUBLISHER_OK)
+		status = select_temporary(&catalog, &wip,
+			publisher_release_info_get(release), error);
+	if (status == PUBLISHER_OK) {
+		status = px_inspect(output, 1, error);
+		if (status == PUBLISHER_OK)
+			status = px_fail(error, PUBLISHER_CONFLICT,
+				"Choose a new WIP build directory");
+		else if (status == PUBLISHER_NOT_FOUND) {
+			px_clear(error);
+			char *packs = px_join(output, "packs");
+			status = packs ? px_mkdirs(packs, error)
+				: memory_error(error);
+			free(packs);
+		}
+	}
+	pack_options options = {};
+	options.output = output;
+	options.progress = progress;
+	options.state = state;
+	options.apply = 1;
+	px_pack_result result = {};
+	if (status == PUBLISHER_OK)
+		status = copy_selected(&wip, &wip, path, &options, &result,
+			error);
+	if (status == PUBLISHER_OK) {
+		wip.existing = 0;
+		status = write_catalog(&wip, output, error);
+	}
+	if (status == PUBLISHER_OK)
+		status = write_build(output, release, error);
+	if (status != PUBLISHER_OK) {
+		px_log("error", "export_wip", "export_failed", status,
+			output, "publisher", 0, 0, name);
+		px_error_context(error, "Export WIP snapshot", name);
+	}
+	publisher_release_free(&release);
+	free(path);
+	clear_catalog(&wip);
+	clear_catalog(&catalog);
+	unlock_repository(&lock);
+	return status;
+}
+
 static publisher_status run_managed(const char *root, const char *staging,
 	const px_pack_request *request, const pack_options *options,
 	px_pack_result *out, publisher_error *error)
@@ -2343,24 +2716,46 @@ static publisher_status run_managed(const char *root, const char *staging,
 		base_count += catalog.packs[i].base != 0;
 	if (status == PUBLISHER_OK && pack_count && base_count != 1)
 		status = catalog_error(error);
-	if (status == PUBLISHER_OK && (request->action == PX_PACK_RETIRE ||
-		request->action == PX_PACK_RESTORE))
-		status = preview_revision(root, &catalog, request, out, error);
+	pack_catalog wip = {};
+	char *path = px_join(root, px_wip_path);
+	bool seal = request->action == PX_PACK_SEAL;
+	bool promote_one = request->action == PX_PACK_PROMOTE;
+	bool exact = promote_one || request->action == PX_PACK_RETIRE ||
+		request->action == PX_PACK_RESTORE;
+	if (status == PUBLISHER_OK && (seal || exact))
+		status = path ? read_catalog(&wip, path, false, error)
+			: memory_error(error);
+	if (seal)
+		pack_count += wip.pack_count;
+	bool local = exact && !promote_one &&
+		!find_version(&catalog, request->version, catalog.version_count)
+		&& !is_retired(&catalog, request->version) &&
+		(find_version(&wip, request->version, wip.version_count) ||
+		 is_retired(&wip, request->version));
+	pack_catalog *target = local ? &wip : &catalog;
+	const char *store = local ? path : root;
+	if (status == PUBLISHER_OK && exact)
+		status = preview_revision(root, &catalog, request, out, error,
+			&wip);
 	if (status == PUBLISHER_OK)
 		status = px_progress(options->progress, options->state,
 			"pack repository", root, 0, 0, error);
 	if (status == PUBLISHER_OK) {
 		switch (request->action) {
 		case PX_PACK_SEAL:
-			status = seal_managed(&catalog, root, staging, options,
+			status = seal_managed(&catalog, root, &wip, path,
+				staging, options, request, out, error);
+			break;
+		case PX_PACK_PROMOTE:
+			status = promote(&catalog, &wip, path, options,
 				request, out, error);
 			break;
 		case PX_PACK_RETIRE:
-			status = retire_managed(&catalog, root, request, out,
+			status = retire_managed(target, store, request, out,
 				error);
 			break;
 		case PX_PACK_RESTORE:
-			status = restore_managed(&catalog, root, staging,
+			status = restore_managed(target, store, staging,
 				options, request, out, error);
 			break;
 		case PX_PACK_CONSOLIDATE:
@@ -2375,22 +2770,21 @@ static publisher_status run_managed(const char *root, const char *staging,
 			break;
 		}
 	}
-	bool changes = request->action != PX_PACK_EXPIRE &&
+	bool changes = !seal && request->action != PX_PACK_EXPIRE &&
 		(out->versions_added || out->versions_dropped ||
 		 out->layers_written || out->layers_removed);
 	if (status == PUBLISHER_OK && changes && request->apply) {
-		status = mark_retained(&catalog, error);
+		status = mark_retained(target, error);
 		if (status == PUBLISHER_OK)
 			status = px_progress(options->progress, options->state,
-				"publish pack catalog", root, 0, 0, error);
+				"publish pack catalog", store, 0, 0, error);
 		if (status == PUBLISHER_OK)
-			status = write_catalog(&catalog, root, error, true);
+			status = write_catalog(target, store, error, true);
 	}
-	if (status == PUBLISHER_OK && request->apply &&
-		request->action == PX_PACK_SEAL)
-		status = cleanup_seal(root, staging, &catalog, out, error);
 	out->layers_after = pack_count + out->layers_written -
 		(request->action == PX_PACK_EXPIRE ? 0 : out->layers_removed);
+	free(path);
+	clear_catalog(&wip);
 	clear_catalog(&catalog);
 	return status;
 }
@@ -2402,10 +2796,11 @@ publisher_status px_pack_run(const char *root, const px_pack_request *request,
 	if (out)
 		*out = {};
 	if (!request || !out || request->action < PX_PACK_SEAL ||
-		request->action > PX_PACK_EXPIRE)
+		request->action > PX_PACK_PROMOTE)
 		return px_fail(error, PUBLISHER_INVALID,
 			"Invalid pack operation");
 	if (request->action == PX_PACK_RETIRE ||
+		request->action == PX_PACK_PROMOTE ||
 		request->action == PX_PACK_RESTORE) {
 		if (!request->version || strlen(request->version) != 128 ||
 			!px_digest_valid(request->version, 128))
@@ -2443,6 +2838,9 @@ publisher_status px_pack_run(const char *root, const px_pack_request *request,
 	}
 	if (locked)
 		unlock_repository(&lock);
+	if (status != PUBLISHER_OK && request->action == PX_PACK_PROMOTE)
+		px_log("error", "promote", "promotion_failed", status, root,
+			"publisher", 0, 0, NULL, request->version);
 	free(staging);
 	free(absolute);
 	return status;

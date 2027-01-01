@@ -12,11 +12,13 @@ enum px_pack_status {
 struct px_pack_entry {
 	char version[PUBLISHER_FINGERPRINT_TEXT_CAPACITY];
 	px_pack_status status;
+	bool wip;
 	int64_t retired_unix_ms;
 };
 
 struct px_pack_view {
 	bool packed;
+	bool has_base;
 	size_t count;
 	px_pack_entry *entries;
 };
@@ -26,7 +28,8 @@ enum px_pack_action {
 	PX_PACK_RETIRE,
 	PX_PACK_RESTORE,
 	PX_PACK_CONSOLIDATE,
-	PX_PACK_EXPIRE
+	PX_PACK_EXPIRE,
+	PX_PACK_PROMOTE
 };
 
 struct px_pack_request {
@@ -54,12 +57,29 @@ struct px_pack_result {
 
 struct px_pack_capture;
 
+inline constexpr char px_wip_path[] = ".publisher/wip";
+
+publisher_status px_capture_file(bool wip, const char *files_root,
+	const char *source, const char *canonical_name,
+	const publisher_header_recipe *recipe,
+	publisher_compression_policy compression,
+	publisher_progress_fn progress, void *state, publisher_version **out,
+	publisher_error *error);
+publisher_status px_tree_add(bool wip, publisher_tree *tree,
+	const publisher_tree_request *inputs, size_t count, int no_cache,
+	publisher_progress_fn progress, void *state, publisher_ingestions **out,
+	publisher_error *error);
+publisher_status px_export_wip(const char *root, const char *releases,
+	const char *name, const char *output, publisher_progress_fn progress,
+	void *state, publisher_error *error);
+
 /* Create a fresh managed repository. */
 publisher_status px_pack_init(const char *root, publisher_error *error);
 
 /* On success staging owns a path. A managed capture holds the repository
 	* writer lock through close. Unmanaged captures have a NULL guard. */
-publisher_status px_pack_capture_open(const char *root, char **staging,
+publisher_status px_pack_capture_open(const char *root, bool wip,
+	char **staging,
 	px_pack_capture **guard, publisher_error *error);
 void px_pack_capture_close(px_pack_capture **guard);
 

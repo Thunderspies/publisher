@@ -2,7 +2,7 @@
 #include "low_level.hpp"
 #include "database.h"
 #include "pack_authoring.hpp"
-#include "packed_read.hpp"
+#include "authoring_store.hpp"
 #include "util.h"
 #include <inttypes.h>
 #include <stdio.h>
@@ -461,7 +461,7 @@ static publisher_status object_present(const char *repository,
 }
 
 static publisher_status memo_lookup(tree_memo *memo, publisher_tree *tree,
-	const char *staging, pack_repository *packed,
+	const char *staging, px_authoring_store *packed,
 	const tree_request *request, const char *observation,
 	publisher_progress_fn progress, void *state, publisher_version **out,
 	publisher_error *error)
@@ -484,10 +484,22 @@ static publisher_status memo_lookup(tree_memo *memo, publisher_tree *tree,
 				"Invalid requested tree-cache row");
 		else if (!strcmp(saved, observation)) {
 			const char *repositories[] = {tree->repository};
-			status = px_read_version_cached(repositories, 1,
-				request->name, version, progress, state, out,
-				error, packed);
-			bool sealed = status == PUBLISHER_OK && packed;
+			bool local = false;
+			if (packed)
+				status = px_store_read(packed, tree->repository,
+					request->name, version, progress,
+					state, out, error, &local);
+			else
+				status = publisher_read_version(repositories, 1,
+					request->name, version, progress,
+					state, out, error);
+			pack_repository *sealed = NULL;
+			if (status == PUBLISHER_OK && packed) {
+				sealed = local ? &packed->temporary :
+					&packed->published;
+				if (local)
+					repositories[0] = packed->local;
+			}
 			if (status == PUBLISHER_NOT_FOUND && packed) {
 				px_clear(error);
 				repositories[0] = staging;
@@ -503,7 +515,7 @@ static publisher_status memo_lookup(tree_memo *memo, publisher_tree *tree,
 			if (status == PUBLISHER_OK && packed)
 				status = px_verify_version_cached(repositories,
 					1, *out, progress, state, error,
-					sealed ? packed : NULL);
+					sealed);
 			if (status == PUBLISHER_OK && !packed)
 				status = object_present(tree->repository,
 					info->sha256, info->stored_size, error);
@@ -545,8 +557,8 @@ static publisher_status memo_save(tree_memo *memo, publisher_tree *tree,
 	return status;
 }
 
-static publisher_status ingest_one(publisher_tree *tree,
-	const char *staging, pack_repository *packs,
+static publisher_status ingest_one(bool wip, publisher_tree *tree,
+	const char *staging, px_authoring_store *packs,
 	const tree_request *request, tree_memo *memo,
 	publisher_progress_fn progress, void *state, publisher_ingestion *out,
 	int *capture_attempted, publisher_error *error)
@@ -583,7 +595,7 @@ static publisher_status ingest_one(publisher_tree *tree,
 			status = memory(error);
 	}
 	if (status == PUBLISHER_OK)
-		status = px_repository_record(staging, info, error);
+		status = px_repository_record(staging, wip, info, error);
 	publisher_version_free(&version);
 	if (status != PUBLISHER_OK)
 		px_error_context(error, "Add", request->source);
@@ -591,6 +603,15 @@ static publisher_status ingest_one(publisher_tree *tree,
 }
 
 publisher_status publisher_tree_add(publisher_tree *tree,
+	const publisher_tree_request *inputs, size_t count, int no_cache,
+	publisher_progress_fn progress, void *state, publisher_ingestions **out,
+	publisher_error *error)
+{
+	return px_tree_add(false, tree, inputs, count, no_cache, progress,
+		state, out, error);
+}
+
+publisher_status px_tree_add(bool wip, publisher_tree *tree,
 	const publisher_tree_request *inputs, size_t count, int no_cache,
 	publisher_progress_fn progress, void *state, publisher_ingestions **out,
 	publisher_error *error)
@@ -625,20 +646,20 @@ publisher_status publisher_tree_add(publisher_tree *tree,
 	tree_memo memo = {};
 	char *staging = NULL;
 	px_pack_capture *guard = NULL;
-	pack_repository packed = {};
+	px_authoring_store packed = {};
 	int capture_attempted = 0;
 	size_t completed = 0;
 	if (status == PUBLISHER_OK)
-		status = px_pack_capture_open(tree->repository, &staging,
-			&guard, error);
+		status = px_pack_capture_open(tree->repository, wip,
+			&staging, &guard, error);
 	if (status == PUBLISHER_OK && !no_cache)
 		status = memo_open(tree, &memo, error);
-	pack_repository *catalog = guard ? &packed : NULL;
+	px_authoring_store *catalog = guard ? &packed : NULL;
 	for (size_t i = 0; status == PUBLISHER_OK && i < count; ++i) {
 		status = px_progress(progress, state, "add", requests[i].name,
 			i, count, error);
 		if (status == PUBLISHER_OK)
-			status = ingest_one(tree, staging, catalog,
+			status = ingest_one(wip, tree, staging, catalog,
 				requests + i, &memo, progress, state,
 				result->items + i, &capture_attempted, error);
 		if (status == PUBLISHER_OK)
@@ -655,7 +676,7 @@ publisher_status publisher_tree_add(publisher_tree *tree,
 	sqlite3_finalize(memo.save);
 	if (memo.db)
 		sqlite3_close(memo.db);
-	px_packed_clear(&packed);
+	px_store_clear(&packed);
 	px_pack_capture_close(&guard);
 	free(staging);
 	if (requests)

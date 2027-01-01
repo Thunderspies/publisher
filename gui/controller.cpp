@@ -258,6 +258,7 @@ static publisher_status request_copy(const gui_request *input,
 		gui_add_request *copy = additions + i;
 		copy->compression = item->compression;
 		copy->header_policy = item->header_policy;
+		copy->wip = item->wip;
 		if (!item->source)
 			status = px_fail(error, PUBLISHER_INVALID,
 				"An Add source must not be NULL");
@@ -559,6 +560,7 @@ static publisher_status add_files(gui_controller *controller,
 		row->name = name ? px_strdup(name) : nullptr;
 		row->compression = request->additions[i].compression;
 		row->header_policy = request->additions[i].header_policy;
+		row->wip = request->additions[i].wip;
 		if (!row->source || (name && !row->name))
 			return memory(error);
 	}
@@ -653,7 +655,7 @@ static publisher_status add_files(gui_controller *controller,
 			const publisher_header_recipe *header =
 				addition->header_policy == GUI_HEADER_NEVER
 				? &none : nullptr;
-			status = publisher_capture_version(repository,
+			status = px_capture_file(addition->wip, repository,
 				inputs[i].path, inputs[i].name,
 				header, addition->compression, progress,
 				controller, &version, error);
@@ -910,29 +912,10 @@ static publisher_status workspace_version(gui_controller *controller,
 {
 	const gui_request *request = &controller->request;
 	gui_snapshot *result = controller->completion;
-	publisher_repository_connections *connections = nullptr;
-	publisher_status status = px_workspace_repositories(workspace,
-		&connections, error);
-	size_t count = publisher_repository_connections_count(connections);
-	const char **roots = nullptr;
-	if (status == PUBLISHER_OK && count) {
-		roots = (const char **)calloc(count, sizeof(*roots));
-		if (!roots)
-			status = memory(error);
-	}
-	const publisher_repository_connection *items =
-		publisher_repository_connections_data(connections);
-	for (size_t i = 0; roots && i < count; ++i)
-		roots[i] = items[i].path;
 	const char *name = px_reference_digest(request->name, request->version)
 		? nullptr : request->name;
-	if (status == PUBLISHER_OK)
-		status = publisher_read_version(roots, count, name,
-			request->version, progress, controller,
-			&result->inspected_version, error);
-	free(roots);
-	publisher_repository_connections_free(&connections);
-	return status;
+	return px_workspace_read_version(workspace, name, request->version,
+		progress, controller, &result->inspected_version, error);
 }
 
 static publisher_status pack_repository(gui_controller *controller,
@@ -948,10 +931,11 @@ static publisher_status pack_repository(gui_controller *controller,
 			return px_fail(error, PUBLISHER_INVALID,
 				"Review repository changes before applying");
 	} else if ((request->pack_action != PX_PACK_RETIRE &&
+		request->pack_action != PX_PACK_PROMOTE &&
 		request->pack_action != PX_PACK_RESTORE) ||
 		!request->pack_apply || !request->version) {
 		return px_fail(error, PUBLISHER_INVALID,
-			"Choose an exact version to retire or restore");
+			"Choose an exact version to maintain");
 	}
 	px_pack_request pack = {};
 	pack.action = request->pack_action;
@@ -1065,6 +1049,13 @@ static publisher_status execute(gui_controller *controller,
 	if (status != PUBLISHER_OK)
 		return status;
 	switch (request->command) {
+	case GUI_EXPORT_WIP:
+		if (!controller->repository || !request->release)
+			return px_fail(error, PUBLISHER_INVALID,
+				"Choose a packed repository and release");
+		return px_export_wip(controller->repository, current->releases,
+			request->release, request->path, progress, controller,
+			error);
 	case GUI_PACK_REPOSITORY:
 		return pack_repository(controller, error);
 	case GUI_ARCHIVE_ADD:

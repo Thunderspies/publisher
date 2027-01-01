@@ -1312,3 +1312,22 @@ THEN("^the second fallback supplies the cached header$")
 	EXPECT_NE(s->cli.output.find("\"header\":2}"), std::string::npos)
 		<< s->cli.output;
 }
+
+WHEN("^I capture a work in progress revision of the same file$")
+{
+	ScenarioScope<Scenario> scenario;
+	auto source = scenario->temporary.path / "game.exe";
+	publisher_test::write(source, "work in progress");
+	scenario->cli = publisher_acceptance::run_cli({
+		"--json", "add", source.u8string(), "--wip",
+		"--repository", scenario->repository.u8string()
+	}, scenario->temporary.path);
+	scenario->remember();
+}
+
+WHEN("^I promote the tested revision$")
+{
+	ScenarioScope<Scenario> scenario;
+	scenario->command({"repository", "promote", scenario->version});
+	ASSERT_EQ(scenario->cli.exit_code, 0) << scenario->cli.error;
+}

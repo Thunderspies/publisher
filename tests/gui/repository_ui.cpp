@@ -2384,3 +2384,58 @@ TEST_F(GuiRepositoryUi, ReorderingAnOpenChannelPopupCannotChangeAnotherRow)
 	EXPECT_STREQ(channel_target("stable"), "alpha");
 	EXPECT_EQ(app->modal, MODAL_NONE);
 }
+
+TEST_F(GuiRepositoryUi, WipFilterTracksPromotionOfAnExactVersion)
+{
+	gui_add_request addition = {"one.bin", PUBLISHER_COMPRESSION_AUTO};
+	gui_request request = {};
+	request.command = GUI_REPOSITORY_CREATE;
+	request.name = "packed";
+	request.additions = &addition;
+	request.addition_count = 1;
+	ASSERT_NO_FATAL_FAILURE(run(request));
+	auto pack = [&]() {
+		open_pack_review(app, PX_PACK_SEAL);
+		ASSERT_NO_FATAL_FAILURE(finish());
+		frame();
+		ASSERT_NO_FATAL_FAILURE(click("Pack versions"));
+		ASSERT_NO_FATAL_FAILURE(finish());
+	};
+	ASSERT_NO_FATAL_FAILURE(pack());
+	publisher_test::write(temporary.path / "game/one.bin", "experimental");
+	addition.wip = 1;
+	request.command = GUI_ADD;
+	request.name = nullptr;
+	ASSERT_NO_FATAL_FAILURE(run(request));
+	ASSERT_NO_FATAL_FAILURE(pack());
+	app->wip_only = 1;
+	frame();
+	ASSERT_EQ(app->added_table.count, 1u);
+	auto *row = app->added_table.rows;
+	ASSERT_TRUE(row->wip);
+	ASSERT_EQ(row->pack_status, PX_PACK_AVAILABLE);
+	std::string version = row->version;
+	ASSERT_NO_FATAL_FAILURE(select_exact(version));
+	ASSERT_NO_FATAL_FAILURE(publish("experiment"));
+	app->tab = GUI_TAB_PUBLISHED;
+	ASSERT_NO_FATAL_FAILURE(focus_release("experiment"));
+	ASSERT_NO_FATAL_FAILURE(settle());
+	frame();
+	ASSERT_NO_FATAL_FAILURE(click("Export WIP build..."));
+	frame();
+	ASSERT_NO_FATAL_FAILURE(click("Export build"));
+	ASSERT_NO_FATAL_FAILURE(finish());
+	EXPECT_TRUE(std::filesystem::exists(
+		std::filesystem::u8path(app->export_path) / "index.json"));
+	app->tab = GUI_TAB_FILES;
+	open_pack_review(app, PX_PACK_PROMOTE, version.c_str());
+	frame();
+	ASSERT_NO_FATAL_FAILURE(click("Promote version"));
+	ASSERT_NO_FATAL_FAILURE(finish());
+	frame();
+	EXPECT_EQ(app->added_table.count, 0u);
+	app->wip_only = 0;
+	frame();
+	ASSERT_EQ(app->added_table.count, 1u);
+	EXPECT_FALSE(app->added_table.rows->wip);
+}

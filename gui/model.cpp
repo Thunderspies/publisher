@@ -476,6 +476,7 @@ publisher_status gui_additions_add(gui_additions *additions,
 	item->compression = compression;
 	item->header_policy = header_policy;
 	item->name = logical;
+	item->wip = 0;
 	return PUBLISHER_OK;
 }
 
@@ -792,6 +793,7 @@ publisher_status gui_activity_append(gui_activity *activity,
 			}
 			item->compression = input->compression;
 			item->header_policy = input->header_policy;
+			item->wip = input->wip;
 			item->state = input->state;
 			item->attempted = input->attempted;
 			item->error = input->error;
@@ -862,6 +864,8 @@ publisher_status gui_activity_retry_additions(const gui_activity_record *record,
 		publisher_status status = gui_additions_add(&retry, item->label,
 			item->compression, item->header_policy,
 			item->capture_name);
+		if (status == PUBLISHER_OK)
+			retry.items[retry.count - 1].wip = item->wip;
 		if (status != PUBLISHER_OK) {
 			gui_additions_clear(&retry);
 			return status;
