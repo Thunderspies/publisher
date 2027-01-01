@@ -1719,7 +1719,13 @@ static void basket_form(gui_app *app, int creating = 0)
 				"Copy source path");
 			SDL_free(source);
 			review_capture_name(app, (size_t)i);
-			rows(app, 2);
+			bool packed = !creating && app->snapshot &&
+				app->snapshot->pack_view &&
+				app->snapshot->pack_view->has_base;
+			rows(app, packed ? 3 : 2);
+			if (packed)
+				gui_checkbox(app, "Work in progress",
+					&item->wip);
 			static const char *policies[] = {"Auto compression",
 				"Never compress"};
 			int policy = item->compression ==
@@ -1975,20 +1981,52 @@ static bool draw_pack_preview(gui_app *app, bool seal)
 	return true;
 }
 
+static void export_wip_form(gui_app *app)
+{
+	rows(app, 1);
+	label(app, app->edit_release_name);
+	field(app, "New build directory",
+		"Deploy under wip/BUILD/ at the permanent repository root.",
+		app->export_path, sizeof(app->export_path));
+	if (app->pack_error.status != PUBLISHER_OK) {
+		nk_layout_row_dynamic(&app->render.context,
+			row_height(app) * 2, 1);
+		nk_label_wrap(&app->render.context, app->pack_error.message);
+	}
+	const char *actions[] = {"Export build", "Cancel"};
+	dialog_actions(app, actions, 2);
+	if (gui_toolbar_button(app, GUI_ICON_FOLDER, actions[0],
+			GUI_ACTION_PRIMARY, *app->export_path && !app->busy)) {
+		gui_request request = {};
+		request.command = GUI_EXPORT_WIP;
+		request.release = app->edit_release_name;
+		request.path = app->export_path;
+		submit(app, &request, &app->pack_error);
+	}
+	if (gui_toolbar_button(app, GUI_ICON_CLOSE, actions[1],
+			GUI_ACTION_QUIET))
+		app->modal = MODAL_NONE;
+}
+
 static void pack_repository_form(gui_app *app)
 {
 	struct nk_context *ctx = &app->render.context;
 	bool seal = app->pack_action == PX_PACK_SEAL;
 	bool retire = app->pack_action == PX_PACK_RETIRE;
-	bool exact = retire || app->pack_action == PX_PACK_RESTORE;
+	bool promote = app->pack_action == PX_PACK_PROMOTE;
+	bool exact = promote || retire || app->pack_action == PX_PACK_RESTORE;
 	const char *apply = seal ? "Pack versions" : retire ? "Retire version"
+		: promote ? "Promote version"
 		: exact ? "Restore version" : "Apply consolidation";
 	rows(app, 1);
 	label(app, app->pack_repository);
 	bool can_apply = exact;
 	if (exact) {
 		nk_layout_row_dynamic(ctx, row_height(app) * 2, 1);
-		nk_label_wrap(ctx, retire ?
+		nk_label_wrap(ctx, promote ?
+			"Make this version permanent and eligible for "
+			"consolidation. Other WIP versions stay temporary." :
+			retire ?
 			"Remove this version from the repository catalog." :
 			"Restore this exact version to the repository catalog. "
 			"Versions needing a new layer are queued for packing.");
@@ -2047,7 +2085,8 @@ void draw_dialog(gui_app *app)
 		"Publish release", "Channel",
 		"Review selected files", "New release", "File repositories",
 		"New file repo", "Add HOGG", "Remove HOGG", "Edit display",
-		"File repository maintenance", "Edit release"};
+		"File repository maintenance", "Edit release",
+		"Export WIP build"};
 	const char *title = app->modal == MODAL_CHANNEL
 		? (app->channel_create ? "Create channel" : "Assign release")
 		: titles[app->modal];
@@ -2101,6 +2140,9 @@ void draw_dialog(gui_app *app)
 			break;
 		case MODAL_REMOVE_HOGG:
 			remove_hogg_form(app);
+			break;
+		case MODAL_EXPORT_WIP:
+			export_wip_form(app);
 			break;
 		case MODAL_PACK_REPOSITORY:
 			pack_repository_form(app);

@@ -690,7 +690,7 @@ publisher_status px_capture(const char *files_root, const char *source,
 		compression, progress, state, out, error);
 }
 
-static publisher_status capture_version(const char *files_root,
+static publisher_status capture_version(bool wip, const char *files_root,
 	const char *source, stream_source *reader, const char *canonical_name,
 	const publisher_header_recipe *recipe,
 	publisher_compression_policy compression,
@@ -714,12 +714,13 @@ static publisher_status capture_version(const char *files_root,
 		status = px_fail(error, PUBLISHER_INVALID,
 			"Source must be outside the file repository");
 	if (status == PUBLISHER_OK)
-		status = px_pack_capture_open(files, &staging, &guard, error);
+		status = px_pack_capture_open(files, wip, &staging, &guard,
+			error);
 	if (status == PUBLISHER_OK)
 		status = capture(staging, input, reader, canonical_name,
 			recipe, compression, progress, state, out, error);
 	if (status == PUBLISHER_OK) {
-		status = px_repository_record(staging,
+		status = px_repository_record(staging, wip,
 			publisher_version_info(*out), error);
 		if (status != PUBLISHER_OK)
 			px_error_context(error,
@@ -743,7 +744,18 @@ publisher_status publisher_capture_version(const char *files_root,
 	publisher_progress_fn progress, void *state, publisher_version **out,
 	publisher_error *error)
 {
-	return capture_version(files_root, source, NULL, canonical_name,
+	return px_capture_file(false, files_root, source, canonical_name,
+		recipe, compression, progress, state, out, error);
+}
+
+publisher_status px_capture_file(bool wip, const char *files_root,
+	const char *source, const char *canonical_name,
+	const publisher_header_recipe *recipe,
+	publisher_compression_policy compression,
+	publisher_progress_fn progress, void *state, publisher_version **out,
+	publisher_error *error)
+{
+	return capture_version(wip, files_root, source, NULL, canonical_name,
 		recipe, compression, progress, state, out, error);
 }
 
@@ -764,7 +776,7 @@ publisher_status publisher_capture_stream(const char *files_root,
 		status = px_fail(error, PUBLISHER_INVALID,
 			"Stream reader, SHA-256 and version output required");
 	} else
-		status = capture_version(files_root, NULL, &reader,
+		status = capture_version(false, files_root, NULL, &reader,
 			canonical_name, recipe, compression, progress, state,
 			out, error);
 	if (status != PUBLISHER_OK) {

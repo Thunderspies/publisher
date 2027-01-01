@@ -45,6 +45,7 @@ struct publisher_launch_settings {
 
 struct publisher_repository_versions {
 	publisher_repository_version *items;
+	bool *wip;
 	size_t count;
 };
 
@@ -151,7 +152,7 @@ publisher_status px_capture(const char *files_root, const char *source,
 publisher_status px_named_documents(const char *root, const char *child,
 	const char *extension,
 	publisher_strings **out, publisher_error *error);
-publisher_status px_repository_record(const char *root,
+publisher_status px_repository_record(const char *root, bool wip,
 	const publisher_file_info *info, publisher_error *error);
 
 /* Serialize channel mutations and in-place snapshot edits on this host. */

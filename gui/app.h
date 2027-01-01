@@ -19,7 +19,8 @@ enum gui_modal {
 	MODAL_REFERENCE, MODAL_LAUNCH, MODAL_REVIEW, MODAL_CHANNEL,
 	MODAL_BASKET, MODAL_NEW_RELEASE, MODAL_REPOSITORIES,
 	MODAL_NEW_REPOSITORY, MODAL_ADD_HOGG, MODAL_REMOVE_HOGG,
-	MODAL_CHANNEL_DISPLAY, MODAL_PACK_REPOSITORY, MODAL_EDIT_RELEASE
+	MODAL_CHANNEL_DISPLAY, MODAL_PACK_REPOSITORY, MODAL_EDIT_RELEASE,
+	MODAL_EXPORT_WIP
 };
 enum gui_display_mode {
 	GUI_DISPLAY_UNSET, GUI_DISPLAY_TEXT, GUI_DISPLAY_URL
@@ -79,6 +80,7 @@ struct gui_row {
 	publisher_file_kind kind;
 	uint64_t last_added_unix_ms;
 	px_pack_status pack_status;
+	bool wip;
 	bool restore_pending;
 	int group;
 	int part;
@@ -156,6 +158,8 @@ struct gui_app {
 	char pack_version[PUBLISHER_FINGERPRINT_TEXT_CAPACITY];
 	publisher_error pack_error;
 	bool pack_review_ready;
+	int wip_only;
+	char export_path[GUI_PATH_CAPACITY];
 	char new_repository_name[65];
 	int new_repository_page;
 	char base_file[GUI_PATH_CAPACITY];

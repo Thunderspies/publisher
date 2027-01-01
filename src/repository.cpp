@@ -20,7 +20,7 @@ static publisher_status catalog_schema(sqlite3 *db, int write,
 			error);
 	if (status != PUBLISHER_OK)
 		return status;
-	if (application == 1347764788 && version == 2)
+	if (application == 1347764788 && (version == 2 || version == 3))
 		return PUBLISHER_OK;
 	if (!application && !version) {
 		status = px_db_integer(db,
@@ -121,12 +121,29 @@ static publisher_status next_sequence(sqlite3 *db, int64_t *out,
 	return status;
 }
 
-publisher_status px_repository_record(const char *root,
+publisher_status px_repository_record(const char *root, bool wip,
 	const publisher_file_info *info, publisher_error *error)
 {
 	sqlite3 *db = NULL;
 	publisher_status status = catalog_open(root, 1, &db, error);
 	int64_t sequence = 0;
+	/* Older writers must reject WIP inventories, otherwise they would
+	 * publish every pending version into the permanent catalog. */
+	if (status == PUBLISHER_OK && wip)
+		status = px_db_execute(db, "CREATE TABLE IF NOT EXISTS "
+			"wip(version TEXT PRIMARY KEY);"
+			"PRAGMA user_version=3", error);
+	if (status == PUBLISHER_OK && wip) {
+		sqlite3_stmt *mark = NULL;
+		status = px_db_prepare(db, "INSERT INTO wip SELECT ?1 "
+			"WHERE NOT EXISTS(SELECT 1 FROM versions "
+			"WHERE version=?1)", &mark, error);
+		status = px_db_bind_text(db, mark, 1, info->version,
+			status, error);
+		if (status == PUBLISHER_OK && sqlite3_step(mark) != SQLITE_DONE)
+			status = px_db_error(db, error);
+		sqlite3_finalize(mark);
+	}
 	if (status == PUBLISHER_OK)
 		status = next_sequence(db, &sequence, error);
 	int64_t now = 0;
@@ -226,9 +243,16 @@ publisher_status publisher_list_versions(const char *root,
 			status = memory(error);
 	}
 	sqlite3_stmt *statement = NULL;
+	int schema = 0;
 	if (status == PUBLISHER_OK && !missing)
-		status = px_db_prepare(db,
-			"SELECT name,version,last_added_unix_ms,sequence "
+		status = px_db_integer(db, "PRAGMA user_version", &schema,
+			error);
+	if (status == PUBLISHER_OK && !missing)
+		status = px_db_prepare(db, schema == 3 ?
+			"SELECT name,version,last_added_unix_ms,sequence,"
+			"version IN (SELECT version FROM wip) "
+			"FROM versions ORDER BY name,sequence DESC" :
+			"SELECT name,version,last_added_unix_ms,sequence,0 "
 			"FROM versions ORDER BY name,sequence DESC",
 			&statement, error);
 	size_t capacity = 0;
@@ -254,8 +278,16 @@ publisher_status publisher_list_versions(const char *root,
 				break;
 			}
 			result->items = (publisher_repository_version *)items;
+			auto *flags = (bool *)realloc(result->wip,
+				next * sizeof(bool));
+			if (!flags) {
+				status = memory(error);
+				break;
+			}
+			result->wip = flags;
 			capacity = next;
 		}
+		result->wip[result->count] = sqlite3_column_int(statement, 4);
 		publisher_repository_version *item = result->items +
 			result->count++;
 		memset(item, 0, sizeof(*item));
@@ -295,6 +327,7 @@ void publisher_repository_versions_free(publisher_repository_versions **out)
 		free((void *)versions->items[i].version);
 	}
 	free(versions->items);
+	free(versions->wip);
 	free(versions);
 	*out = NULL;
 }

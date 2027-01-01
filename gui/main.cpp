@@ -60,6 +60,7 @@ int submit(gui_app *app, const gui_request *request,
 	gui_request bound = *request;
 	int repository_bound = request->command == GUI_ADD ||
 		request->command == GUI_PACK_REPOSITORY ||
+		request->command == GUI_EXPORT_WIP ||
 		(request->command == GUI_VERSION &&
 		 request->version_scope == GUI_VERSION_ACTIVE) ||
 		request->command == GUI_SELECT ||
@@ -647,6 +648,11 @@ static void complete_controller_snapshot(gui_app *app, gui_snapshot *snapshot)
 	launch_choices_clear(app);
 	gui_snapshot_free(&app->snapshot);
 	app->snapshot = snapshot;
+	if (snapshot->command == GUI_EXPORT_WIP) {
+		app->pack_error = snapshot->error;
+		if (success)
+			app->modal = MODAL_NONE;
+	}
 	if (snapshot->command == GUI_PACK_REPOSITORY &&
 		app->modal == MODAL_PACK_REPOSITORY) {
 		app->pack_error = snapshot->error;
@@ -739,6 +745,9 @@ static void complete_controller_snapshot(gui_app *app, gui_snapshot *snapshot)
 		message_error(app, &snapshot->error);
 		if (snapshot->command != GUI_VERSION)
 			app->activity_expanded = 1;
+	} else if (snapshot->command == GUI_EXPORT_WIP) {
+		SDL_strlcpy(app->message, "Exported WIP build",
+			sizeof(app->message));
 	} else if (snapshot->command == GUI_PACK_REPOSITORY) {
 		const char *message = "Repository changes reviewed";
 		if (app->submitted.pack_apply) {
@@ -748,6 +757,9 @@ static void complete_controller_snapshot(gui_app *app, gui_snapshot *snapshot)
 				break;
 			case PX_PACK_CONSOLIDATE:
 				message = "Consolidated patch layers";
+				break;
+			case PX_PACK_PROMOTE:
+				message = "Promoted WIP version";
 				break;
 			case PX_PACK_RETIRE:
 				message = "Retired file version";

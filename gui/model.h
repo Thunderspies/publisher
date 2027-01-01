@@ -178,6 +178,7 @@ struct gui_activity_item {
 	char *capture_name;
 	publisher_compression_policy compression;
 	gui_header_policy header_policy;
+	int wip;
 	gui_add_state state;
 	int attempted;
 	publisher_error error;

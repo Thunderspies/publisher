@@ -36,6 +36,7 @@ enum gui_command {
 	GUI_SELECT_DESTINATION,
 	GUI_CHANNEL_DISPLAY,
 	GUI_PACK_REPOSITORY,
+	GUI_EXPORT_WIP,
 	GUI_EDIT_RELEASE
 };
 
@@ -75,6 +76,7 @@ struct gui_add_request {
 	publisher_compression_policy compression;
 	gui_header_policy header_policy;
 	const char *name;
+	int wip;
 };
 
 /* Inputs are borrowed only through submit(), which copies them. Source
@@ -182,6 +184,7 @@ struct gui_add_result {
 	size_t capture_index;
 	gui_header_policy header_policy;
 	char *name;
+	int wip;
 };
 
 enum gui_item_state {

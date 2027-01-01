@@ -294,6 +294,59 @@ publisher --workspace releases-work commit test001
 stays packed in the repository. Deploy the packs and catalog before sharing
 the snapshot.
 
+### Share a work-in-progress patch
+
+After packing the base, use `--wip` for builds you want testers to try
+before choosing a permanent version. Each pack puts pending WIP versions
+in private storage, separate from permanent patches. Consolidation skips
+them. Re-adding identical content preserves the version's current status.
+
+The first WIP capture upgrades the private inventory. Use a WIP-aware
+Publisher on every machine that maintains this repository. Existing
+launchers can still install the exported builds.
+
+For example, add a changed executable and use the full fingerprint printed
+by `add` in place of `VERSION`. Run `repository wip` to list WIP versions
+and their status.
+
+```sh
+publisher add ../i24/Game.exe --repository releases-work/files --wip
+publisher --workspace releases-work repository pack
+publisher --workspace releases-work repository wip
+publisher --workspace releases-work select game.exe VERSION --loose
+publisher --workspace releases-work commit test002
+publisher --workspace releases-work repository export-wip test002 \
+  --output deploy/wip/test002
+```
+
+Use a new output directory for each build. The selected repository must
+contain every version in the snapshot. Upload the directory contents to
+`wip/test002/` directly under the permanent repository root, with
+`index.json` last. The index looks for temporary content in `./` and
+permanent content in `../../`. Leave the existing `catalog.bin` and
+`packs/` in place. Each build works independently of earlier test builds.
+
+For hosted builds, we recommend an R2 or S3 lifecycle rule that expires
+**only the repository's `wip/` prefix**, for example after 30 days.
+Configure it with your storage provider. Expired builds may become
+unavailable to testers. Local WIP versions remain available for promotion
+or export to a fresh prefix.
+
+When a version is ready, promote its exact fingerprint. Promotion makes
+that version eligible for consolidation and leaves other WIP versions
+alone. Deploy the new permanent packs before the updated root catalog.
+For a lasting release, promote all its WIP dependencies and publish the
+snapshot outside the expiring prefix.
+
+```sh
+publisher --workspace releases-work repository promote VERSION
+```
+
+In the GUI, check **Work in progress** when adding files. Use **Export WIP
+build** on **Published releases** to prepare a test build. On **File
+repository**, filter by **WIP only**, expand the file, and choose
+**Promote version** on the revision you want to keep.
+
 ### Consolidate small patches when you're done
 
 You decide when to consolidate. Start with the defaults and review which
@@ -383,9 +436,10 @@ Retain old packs while old catalogs may still be in use. Hosting and transfer
 tools remain external. Do not publish `.publisher`.
 Back up source data, tree connection settings, release-workspace state, and
 public output. Back up the repository's private inventory as well to preserve
-Last added dates and recency; managed packed stores also need their private
-staging state. The inventory is independent of the disposable tree memo; it
-does not declare ownership for verification. Missing private inventories list
+Last added dates and recency. For managed packed stores, preserve the whole
+private `.publisher/` directory, including staging and any local WIP packs
+under `.publisher/wip/`. The inventory is independent of the disposable tree
+memo and does not declare ownership for verification. Missing inventories list
 no versions and are not reconstructed by scanning public files.
 Explicit re-additions record new dates without changing immutable identities.
 Stop authoring while making a consistent backup. A release draft is
